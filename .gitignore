@@ -1,0 +1,10 @@
+build/
+out/
+vcpkg_installed/
+.vs/
+.vscode/
+.idea/
+*.user
+*.spv
+*.blend1
+CMakeUserPresets.json
