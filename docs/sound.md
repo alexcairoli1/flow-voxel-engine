@@ -82,3 +82,18 @@ Moving from a tunnel into a chamber glides the reverb over about a third of a se
   corners (the reverb send stands in for it).
 - Stereo only (no HRTF); headphones give the best sense of direction.
 - Footsteps and the player's own body make no sound yet (the camera flies).
+
+## Results (RTX 3070 Laptop, 2560x1440 headless, 6bfeafc, no snapshots)
+
+Flow tick = liquid + gas, now including the sound counting; ms.
+
+| Run | Liquid | Gas | Light | March | GPU total (settled) | Slowest tick |
+| --- | --- | --- | --- | --- | --- | --- |
+| 128 m gate, sound off | 0.89 | 0.17 | 0.39 | 2.63 | 4.08 | 2.11 |
+| 128 m gate, sound rendered | 0.88 | 0.16 | 0.39 | 2.54 | 3.96 | 1.99 |
+| 128 x 64 m, ceiling blast, sound | 0.77 | 0.13 | 0.30 | 1.99 | 3.19 | 1.05 |
+| 256 m, sound | 1.23 | 0.09 | 0.33 | 2.14 | 3.80 | 2.68 |
+
+**Gate kept:** 1.04 ms per tick at 128 m with sound (1.06 without); the probe and the
+counting cost nothing measurable. The windowed game opens the audio device and runs.
+All three worlds' starting views are big chambers, so their decay time sits at the 4 s cap.
