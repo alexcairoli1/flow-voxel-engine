@@ -57,7 +57,19 @@ paused, while thin films dry out: the world holds less water at 30 s than at 10 
 the water arrives in a few heavy columns and settles into pools, so the awake set stays
 at about half the budget.
 
-RTX 3070 timings: see the pull request.
+## Results on the RTX 3070 Laptop (50d1a1d, 2560x1440 headless, settled light)
+
+| World | Liquid | Gas | Liquid + gas | main (flows.md) | GPU total | Awake bricks at end | Water / pooled |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 128 m (gate), 900 frames | 0.65 | 0.16 | **0.81** | 0.97 | 3.25 | 9956 | 6545 m3 / 57% |
+| 256 m, 600 frames | 1.03 | 0.19 | **1.22** | 1.23 | 3.91 | 13112 | 1171 m3 / 76% |
+| 128 x 64 m, 900 frames | 0.41 | 0.13 | 0.54 | - | 2.47 | 6302 | 3930 m3 / 71% |
+
+Gate kept: under 1.5 ms a tick at 128 m, and cheaper than main. The slowest 128 m tick
+(4.27 ms) is frame 7, the start-up flood when every brick is checked once. At 256 m the
+awake set reaches the budget by 10 s (shafts there are up to 100 m tall and their falling
+columns keep many bricks awake), so the inlets run throttled and the world holds less water
+at 20 s than the 128 m one; pools there were still about 30 m3 each.
 
 ## Known limits
 
