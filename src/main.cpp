@@ -19,8 +19,19 @@
 #include "gpu.h"
 #include "profile.h"
 #include "swapchain.h"
+#include "tools.h"
 
 namespace {
+
+// A scripted tool action for headless tests, at a given frame.
+struct ScriptEvent {
+    enum Kind { Dig, Charge, Detonate, Use } kind;
+    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge
+    int holdFrames = 1;   // Use: frames to hold the button
+    int frame = 0;
+    float position[3] = {};  // metres
+    float radius = 0.5f;     // metres (dig only)
+};
 
 struct Options {
     bool headless = false;
@@ -47,6 +58,8 @@ struct Options {
     float camera[5] = {};  // x, y, z (metres), yaw, pitch (degrees)
     // Headless: more views of the final state, saved next to --screenshot.
     std::vector<std::array<float, 5>> extraCameras;
+    std::vector<ScriptEvent> script;
+    std::vector<int> snapFrames;  // headless: also save these frames
 };
 
 void printUsage() {
@@ -74,8 +87,16 @@ void printUsage() {
         "  --sonar-range-m N   sonar reach in metres (default 40)\n"
         "  --sonar-m N         headless: show a sonar pulse frozen at radius N metres from the camera\n"
         "  --no-fog            do not draw gas (G toggles it in the window)\n"
+        "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
+        "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
+        "  --snap F            headless: also save frame F, named after --screenshot plus _fF (repeatable)\n"
+        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill or charge,\n"
+        "                      holding the button for N frames (default 1)\n"
+        "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse,\n"
-        "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n");
+        "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
+        "Tools:    1 pickaxe, 2 drill, 3 charges; left mouse uses the tool (hold to keep swinging or drilling,\n"
+        "          click to place a charge); right mouse or X sets off every charge\n");
 }
 
 // Parses "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
@@ -89,6 +110,26 @@ bool parseCamera(const std::string& value, float out[5]) {
         pos = comma + 1;
     }
     return count == 5;
+}
+
+// Parses "F:x,y,z[,r]".
+bool parseScript(const std::string& value, ScriptEvent::Kind kind, ScriptEvent& out) {
+    const size_t colon = value.find(':');
+    if (colon == std::string::npos) return false;
+    out.kind = kind;
+    out.frame = std::atoi(value.substr(0, colon).c_str());
+    float v[4] = {0.0f, 0.0f, 0.0f, out.radius};
+    int count = 0;
+    size_t pos = colon + 1;
+    while (count < 4 && pos <= value.size()) {
+        const size_t comma = value.find(',', pos);
+        v[count++] = float(std::atof(value.substr(pos, comma - pos).c_str()));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    for (int i = 0; i < 3; ++i) out.position[i] = v[i];
+    out.radius = v[3];
+    return count >= 3;
 }
 
 Options parseOptions(int argc, char** argv) {
@@ -127,6 +168,32 @@ Options parseOptions(int argc, char** argv) {
         } else if (a == "--also-camera") {
             std::array<float, 5> c{};
             if (parseCamera(next(), c.data())) o.extraCameras.push_back(c);
+        } else if (a == "--dig" || a == "--charge") {
+            ScriptEvent ev;
+            if (!parseScript(next(), a == "--dig" ? ScriptEvent::Dig : ScriptEvent::Charge, ev)) {
+                std::fprintf(stderr, "Bad value for %s (want F:x,y,z)\n", a.c_str());
+                std::exit(2);
+            }
+            o.script.push_back(ev);
+        } else if (a == "--snap") {
+            o.snapFrames.push_back(std::atoi(next()));
+        } else if (a == "--use") {
+            const std::string v = next();
+            const size_t colon = v.find(':');
+            ScriptEvent ev;
+            ev.kind = ScriptEvent::Use;
+            ev.frame = std::atoi(v.substr(0, colon).c_str());
+            std::string rest = colon == std::string::npos ? "" : v.substr(colon + 1);
+            const size_t comma = rest.find(',');
+            const std::string name = rest.substr(0, comma);
+            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : 0);
+            if (comma != std::string::npos) ev.holdFrames = std::max(1, std::atoi(rest.substr(comma + 1).c_str()));
+            o.script.push_back(ev);
+        } else if (a == "--detonate") {
+            ScriptEvent ev;
+            ev.kind = ScriptEvent::Detonate;
+            ev.frame = std::atoi(next());
+            o.script.push_back(ev);
         } else if (a == "--help" || a == "-h") {
             printUsage();
             std::exit(0);
@@ -250,6 +317,12 @@ int runHeadless(const Options& o) {
     VkFence fence = VK_NULL_HANDLE;
     VK_CHECK(vkCreateFence(gpu.device(), &fenceInfo, nullptr, &fence));
 
+    Tools tools(engine.voxelSize());
+    tools.showCrosshair = false;
+    uint64_t gasBlasts = 0;
+    double worstTick = 0.0;
+    int worstTickFrame = 0;
+
     double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
     double settledSim = 0, settledGas = 0, settledLight = 0, settledMarch = 0;
@@ -262,10 +335,29 @@ int runHeadless(const Options& o) {
                           s.lightMs, s.marchMs);
             engine.setOverlayText({"HEADLESS TEST", l1});
         }
+        const float time = float(frame) / 30.0f;
+        bool held = false, pressed = false;
+        for (const ScriptEvent& ev : o.script) {
+            if (ev.kind == ScriptEvent::Use && frame >= ev.frame && frame < ev.frame + ev.holdFrames) {
+                tools.select(ev.tool == 1 ? Tools::Tool::Drill : (ev.tool == 2 ? Tools::Tool::Charge : Tools::Tool::Pickaxe));
+                held = true;
+                pressed = pressed || frame == ev.frame;
+            }
+            if (ev.frame != frame || ev.kind == ScriptEvent::Use) continue;
+            if (ev.kind == ScriptEvent::Dig) tools.digAt(engine, ev.position, ev.radius);
+            if (ev.kind == ScriptEvent::Charge) tools.placeCharge(ev.position);
+            if (ev.kind == ScriptEvent::Detonate) tools.detonateAll(time);
+            std::printf("frame %4d | %s\n", frame,
+                        ev.kind == ScriptEvent::Dig ? "dig" : (ev.kind == ScriptEvent::Charge ? "charge placed" : "detonate"));
+        }
+        const int firedBefore = tools.detonations();
+        tools.update(engine, time, 1.0f / 30.0f, held, pressed);
+        if (tools.detonations() != firedBefore) {
+            std::printf("frame %4d | %d charge(s) went off\n", frame, tools.detonations() - firedBefore);
+        }
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
-        const float time = float(frame) / 30.0f;
         engine.recordFrame(cmd, 0,
                            toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, fx), time,
                            1);
@@ -278,6 +370,21 @@ int runHeadless(const Options& o) {
         VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
         engine.collectStats(0);
         const FrameStats& s = engine.stats();
+        gasBlasts += s.gasBlasts;
+        if (!o.screenshot.empty() && std::find(o.snapFrames.begin(), o.snapFrames.end(), frame) != o.snapFrames.end()) {
+            const std::string path = o.screenshot.substr(0, o.screenshot.rfind('.')) + "_f" + std::to_string(frame) + ".ppm";
+            engine.saveScreenshot(path);
+            std::printf("Saved %s\n", path.c_str());
+        }
+        if (s.gasBlasts > 0) {
+            const float vs = engine.voxelSize();
+            std::printf("frame %4d | burning gas blew out rock in %u places (first at %.1f, %.1f, %.1f m)\n", frame,
+                        s.gasBlasts, s.firstGasBlast[0] * vs, s.firstGasBlast[1] * vs, s.firstGasBlast[2] * vs);
+        }
+        if (frame >= 2 && s.simMs + s.gasMs > worstTick) {
+            worstTick = s.simMs + s.gasMs;
+            worstTickFrame = frame;
+        }
         if (frame >= 2) {
             sumSim += s.simMs;
             sumGas += s.gasMs;
@@ -299,6 +406,20 @@ int runHeadless(const Options& o) {
                         s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.marchMs);
         }
     }
+    {
+        const PickResult& pk = engine.pick();
+        const float vs = engine.voxelSize();
+        if (pk.valid) {
+            std::printf("Crosshair on material %u at %.1f, %.1f, %.1f m (normal %.0f, %.0f, %.0f), %.1f m away\n",
+                        pk.material, pk.position[0] * vs, pk.position[1] * vs, pk.position[2] * vs, pk.normal[0],
+                        pk.normal[1], pk.normal[2], pk.distance * vs);
+        } else {
+            std::printf("Crosshair on nothing\n");
+        }
+    }
+    std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),
+                static_cast<unsigned long long>(gasBlasts));
+    std::printf("Slowest flow tick (liquid + gas, edits included): %.2f ms at frame %d\n", worstTick, worstTickFrame);
     if (counted > 0) {
         std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
                     counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
@@ -413,6 +534,9 @@ int runWindowed(const Options& o) {
     bool fullscreen = false;
     bool running = true;
     bool needResize = false;
+    Tools tools(engine->voxelSize());
+    bool usePressed = false;
+    bool detonatePressed = false;
 
     FrameTimer timer;
     const uint64_t freq = SDL_GetPerformanceFrequency();
@@ -436,11 +560,19 @@ int runWindowed(const Options& o) {
                 if (!mouseCaptured) {
                     mouseCaptured = true;
                     SDL_SetWindowRelativeMouseMode(window, true);
+                } else if (e.button.button == SDL_BUTTON_LEFT) {
+                    usePressed = true;
+                } else if (e.button.button == SDL_BUTTON_RIGHT) {
+                    detonatePressed = true;
                 }
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_ESCAPE) running = false;
                 if (e.key.key == SDLK_L) fx.lamp = !fx.lamp;
+                if (e.key.key == SDLK_1) tools.select(Tools::Tool::Pickaxe);
+                if (e.key.key == SDLK_2) tools.select(Tools::Tool::Drill);
+                if (e.key.key == SDLK_3) tools.select(Tools::Tool::Charge);
+                if (e.key.key == SDLK_X) detonatePressed = true;
                 if (e.key.key == SDLK_G) fx.gasFog = !fx.gasFog;
                 if (e.key.key == SDLK_M) fx.microM = fx.microM > 0.0f ? 0.0f : (microOn > 0.0f ? microOn : 12.0f);
                 if (e.key.key == SDLK_Q) {
@@ -493,6 +625,15 @@ int runWindowed(const Options& o) {
         VkSemaphore imageAvailable = imageAvailables[slot];
         VK_CHECK(vkWaitForFences(gpu->device(), 1, &fence, VK_TRUE, UINT64_MAX));
         engine->collectStats(slot);
+
+        {
+            const double nowSeconds = double(now - start) / double(freq);
+            const bool held = mouseCaptured && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
+            if (detonatePressed) tools.detonateAll(nowSeconds);
+            tools.update(*engine, nowSeconds, float(dt), held, usePressed && mouseCaptured);
+            usePressed = false;
+            detonatePressed = false;
+        }
 
         if (needResize) {
             SDL_GetWindowSizeInPixels(window, &pixelW, &pixelH);
@@ -583,7 +724,7 @@ int runWindowed(const Options& o) {
             SDL_SetWindowTitle(window, title);
 
             if (showStats) {
-                char l1[128], l2[128], l3[128], l4[128];
+                char l1[128], l2[128], l3[128], l4[128], l5[128];
                 std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
                               1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
                 std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f  MARCH %.2f  TOTAL %.2f",
@@ -599,7 +740,14 @@ int runWindowed(const Options& o) {
                               swapchain->presentModeName());
                 std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  G GAS %s  L LAMP  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
                               fx.microM > 0.0f ? "ON" : "OFF", fx.gasFog ? "ON" : "OFF");
-                engine->setOverlayText({l1, l2, l3, l4});
+                const PickResult& pick = engine->pick();
+                char aim[48] = "NOTHING";
+                if (pick.valid) {
+                    std::snprintf(aim, sizeof(aim), "%.1f M", pick.distance * engine->voxelSize());
+                }
+                std::snprintf(l5, sizeof(l5), "TOOL %s   AIM %s   CHARGES %zu   1 PICK  2 DRILL  3 CHARGE  LMB USE  RMB/X DETONATE",
+                              tools.toolName(), aim, tools.chargeCount());
+                engine->setOverlayText({l1, l2, l3, l4, l5});
             }
             timer.resetWindow();
             lastTitle = now;
