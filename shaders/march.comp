@@ -140,27 +140,19 @@ vec2 boxIntersect(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
     return vec2(max(max(tNear.x, tNear.y), tNear.z), min(min(tFar.x, tFar.y), tFar.z));
 }
 
-Hit trace(vec3 ro, vec3 rd) {
-    Hit hit;
+// Walks the ray from tStart to the first solid voxel, gathering water on the
+// way (water already in hit is kept). rd must have gone through safeDirection.
+// Kept free of the sub-voxel trace on purpose: this loop is the hot path and
+// anything inlined into it costs registers, and so occupancy, for every pixel.
+void trace(vec3 ro, vec3 rd, float tStart, inout Hit hit) {
     hit.solid = false;
-    hit.water = false;
-    hit.waterDepth = 0.0;
-    hit.t = 1e30;
-    hit.micro = false;
-    hit.recessed = false;
-    hit.cell = ivec3(0);
-    // Per-voxel jitter of the micro radius keeps the LOD boundary from
-    // showing as a clean sphere.
-    float microRadius = float(pc.dims.w);
-
-    rd = safeDirection(rd);
     vec3 invDir = 1.0 / rd;
     vec3 dims = vec3(pc.dims.xyz);
     vec2 span = boxIntersect(ro, invDir, vec3(0.0), dims);
-    if (span.y < max(span.x, 0.0)) {
-        return hit;
+    if (span.y < max(span.x, tStart)) {
+        return;
     }
-    float t = max(span.x, 0.0) + 1e-3;
+    float t = max(span.x, tStart) + 1e-3;
     ivec3 stepDir = ivec3(sign(rd));
 
     for (int i = 0; i < MAX_STEPS && t < span.y; ++i) {
@@ -191,23 +183,12 @@ Hit trace(vec3 ro, vec3 rd) {
             vec3 n = vec3(0.0);
             n[axis] = -float(stepDir[axis]);
             if (m != MAT_AIR) {
-                if (tEnter < microRadius * (0.9 + 0.2 * hash01(v))) {
-                    if (microTrace(ro, rd, invDir, stepDir, v, tEnter, n, hit)) {
-                        hit.solid = true;
-                        hit.micro = true;
-                        hit.material = m;
-                        hit.voxel = v;
-                        return hit;
-                    }
-                    // Eroded all the way through on this path: on to the next voxel.
-                } else {
-                    hit.solid = true;
-                    hit.t = tEnter;
-                    hit.normal = n;
-                    hit.material = m;
-                    hit.voxel = v;
-                    return hit;
-                }
+                hit.solid = true;
+                hit.t = tEnter;
+                hit.normal = n;
+                hit.material = m;
+                hit.voxel = v;
+                return;
             } else if (imageLoad(waterA, v).r >= WATER_VISIBLE) {
                 if (!hit.water) {
                     hit.water = true;
@@ -227,6 +208,37 @@ Hit trace(vec3 ro, vec3 rd) {
         }
         // max() guarantees progress when a ray runs exactly along a cell boundary.
         t = max(tEnter, t + 0.01) + 1e-3;
+    }
+}
+
+Hit traceScene(vec3 ro, vec3 rd) {
+    Hit hit;
+    hit.solid = false;
+    hit.water = false;
+    hit.waterDepth = 0.0;
+    hit.t = 1e30;
+    hit.micro = false;
+    hit.recessed = false;
+    hit.cell = ivec3(0);
+    vec3 invDir = 1.0 / rd;
+    ivec3 stepDir = ivec3(sign(rd));
+    float microRadius = float(pc.dims.w);
+    float tStart = 0.0;
+    // Near voxels are re-traced as sub-voxels. A voxel eroded all the way
+    // through on this ray's path lets the march carry on behind it; after a
+    // few of those the next voxel is taken as a plain cube.
+    for (int k = 0; k < 4; ++k) {
+        trace(ro, rd, tStart, hit);
+        // Per-voxel jitter of the radius keeps the LOD edge from showing as a clean sphere.
+        if (!hit.solid || k == 3 || hit.t >= microRadius * (0.9 + 0.2 * hash01(hit.voxel))) {
+            break;
+        }
+        if (microTrace(ro, rd, invDir, stepDir, hit.voxel, hit.t, hit.normal, hit)) {
+            hit.micro = true;
+            break;
+        }
+        hit.solid = false;
+        tStart = boxExit(ro, invDir, vec3(hit.voxel), vec3(hit.voxel + 1));
     }
     return hit;
 }
@@ -341,7 +353,8 @@ void main() {
     vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * tanHalf * aspect + pc.camUp.xyz * ndc.y * tanHalf);
     vec3 ro = pc.camPos.xyz;
 
-    Hit hit = trace(ro, rd);
+    rd = safeDirection(rd);
+    Hit hit = traceScene(ro, rd);
     float time = pc.params.x;
     vec3 colour = vec3(0.0);
     float distT = 4000.0;
