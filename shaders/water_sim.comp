@@ -36,6 +36,11 @@ layout(binding = 10, std430) buffer ActiveList {
 const uint MIN_SPREAD = 12u;
 // How much a spring adds per tick, at most.
 const uint SPRING_RATE = 48u;
+// Springs pause while more bricks than pc.dims.w are awake (groupsX holds this
+// tick's awake count). Water already flowing keeps going and settles, bricks
+// fall asleep, and the springs resume, so the cost stays near the budget.
+bool springsOn() { return groupsX < uint(pc.dims.w); }
+
 
 const int TILE = 10;
 shared uint tile[TILE * TILE * TILE];  // (material << 8) | water
@@ -49,6 +54,16 @@ int tileIndex(ivec3 t) { return t.x + TILE * (t.y + TILE * t.z); }
 uint mat(ivec3 t) { return tile[tileIndex(t)] >> 8; }
 uint water(ivec3 t) { return tile[tileIndex(t)] & 0xffu; }
 bool open(ivec3 t) { return mat(t) == MAT_AIR; }
+
+// A thin film is isolated when no horizontal neighbour holds enough water to
+// spread into it. Such films can never move again, so they dry out instead of
+// sitting in a brick forever. Lake edges next to deeper water are kept.
+bool isolatedFilm(ivec3 t) {
+    uint w = water(t);
+    if (w == 0u || w >= MIN_SPREAD) return false;
+    return water(t + ivec3(1, 0, 0)) < MIN_SPREAD && water(t - ivec3(1, 0, 0)) < MIN_SPREAD &&
+           water(t + ivec3(0, 0, 1)) < MIN_SPREAD && water(t - ivec3(0, 0, 1)) < MIN_SPREAD;
+}
 
 // Flow from an upper cell into the cell below it.
 uint fallFlow(ivec3 upper) {
@@ -109,9 +124,14 @@ void main() {
             uint down = fallFlow(t);
             uint in_ = fallFlow(t + ivec3(0, 1, 0));
             if (mat(t + ivec3(0, 1, 0)) == MAT_SPRING) {
-                in_ = min(SPRING_RATE, WATER_CAP - before); // springs feed the cell under them
+                // Springs feed the cell under them.
+                in_ = springsOn() ? min(SPRING_RATE, WATER_CAP - before) : 0u;
             }
             result = int(before) - int(down) + int(in_);
+            if (down == 0u && in_ == 0u && isolatedFilm(t)) {
+                result -= 1; // still, isolated film: dries out
+                moved = true;
+            }
             if (mat(t - ivec3(0, 1, 0)) == MAT_LAVA && result > 0) {
                 result -= min(result, 24); // boils off on lava
                 moved = true;

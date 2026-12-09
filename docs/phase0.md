@@ -61,7 +61,7 @@ needed for 10 cm voxels at full size, come in Phase 1.
 | Light sources | `light_init.comp` | once |
 | Water active list | `water_list.comp` | each 30 Hz tick |
 | Water flow (fall, then spread) | `water_sim.comp` | each tick, 2 passes, indirect |
-| Light propagation | `light_propagate.comp` | 8 iterations per frame |
+| Light propagation | `light_propagate.comp` | 8 iterations per frame until settled (768 steps after a change), then off |
 | Ray march and shade (water streaks and ripples) | `march.comp` | per frame |
 | Stats text | `overlay.comp` | per frame, when shown |
 
@@ -69,6 +69,12 @@ Water moves as flows between pairs of cells computed from the previous state, so
 conservative and needs no atomics. A brick sleeps when it did not move water last tick and no
 moving neighbour can pass water across their shared face, so still pools and dry air beside a
 waterfall cost nothing.
+
+Two rules keep the water cost bounded however long the world runs. Springs pause while more
+bricks are awake than `--spring-budget` (default 48000), so flowing water settles, bricks sleep and
+the springs resume. A thin film that no neighbour can spread into dries out by one unit a tick, so it
+stops holding its brick awake. Light only depends on lava, which is static, so propagation stops
+once it has converged; `Engine::invalidateLight()` restarts it after terrain edits.
 
 ## Known limits (accepted for the spike)
 

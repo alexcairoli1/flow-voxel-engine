@@ -33,6 +33,8 @@ struct Options {
     uint32_t height = 0;
     float renderScale = 1.0f;
     int lightIterations = 8;
+    int lightConverge = 768;
+    int springBudget = 48000;
     bool hasCamera = false;
     float camera[5] = {};  // x, y, z (metres), yaw, pitch (degrees)
 };
@@ -45,7 +47,9 @@ void printUsage() {
         "  --height-m N        world height in metres (default 128)\n"
         "  --width N --height N   window size (default 1600x900) or headless size (default 2560x1440)\n"
         "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
-        "  --light-iters N     light propagation steps per frame (default 8)\n"
+        "  --light-iters N     light propagation steps per frame while converging (default 8)\n"
+        "  --light-converge N  light steps after a change before light stops updating (default 768)\n"
+        "  --spring-budget N   springs pause while more water bricks than this are awake (default 48000)\n"
         "  --vsync             cap to display refresh (default uncapped)\n"
         "  --validation        enable Vulkan validation layers\n"
         "  --headless          render offscreen, no window\n"
@@ -79,6 +83,8 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--height") o.height = uint32_t(std::atoi(next()));
         else if (a == "--render-scale") o.renderScale = float(std::atof(next()));
         else if (a == "--light-iters") o.lightIterations = std::atoi(next());
+        else if (a == "--light-converge") o.lightConverge = std::atoi(next());
+        else if (a == "--spring-budget") o.springBudget = std::atoi(next());
         else if (a == "--camera") {
             // Parse "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
             std::string value = next();
@@ -157,6 +163,8 @@ int runHeadless(const Options& o) {
     config.renderHeight = std::max(8u, uint32_t(float(o.height) * o.renderScale));
     config.shaderDir = shaderDirectory();
     config.lightIterations = o.lightIterations;
+    config.lightConvergeSteps = o.lightConverge;
+    config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
     Engine engine(gpu, config);
     printWorld(gpu, engine, o);
     engine.generateWorld();
@@ -176,6 +184,8 @@ int runHeadless(const Options& o) {
 
     double sumSim = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
+    double settledSim = 0, settledLight = 0, settledMarch = 0;
+    int settled = 0;
     for (int frame = 0; frame < o.frames; ++frame) {
         if (frame == o.frames - 1 && !o.screenshot.empty()) {
             const FrameStats& s = engine.stats();
@@ -204,16 +214,27 @@ int runHeadless(const Options& o) {
             sumLight += s.lightMs;
             sumMarch += s.marchMs;
             ++counted;
+            if (s.lightStepsLeft == 0) {
+                settledSim += s.simMs;
+                settledLight += s.lightMs;
+                settledMarch += s.marchMs;
+                ++settled;
+            }
         }
         if (frame % 30 == 0 || frame == o.frames - 1) {
-            std::printf("frame %4d | sim %.2f ms (%u bricks) | light %.2f ms | march %.2f ms\n", frame, s.simMs,
-                        s.activeBricks, s.lightMs, s.marchMs);
+            std::printf("frame %4d | sim %.2f ms (%u bricks) | light %.2f ms (%d steps left) | march %.2f ms\n",
+                        frame, s.simMs, s.activeBricks, s.lightMs, s.lightStepsLeft, s.marchMs);
         }
     }
     if (counted > 0) {
         std::printf("Average over %d frames: sim %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n", counted,
                     sumSim / counted, sumLight / counted, sumMarch / counted,
                     (sumSim + sumLight + sumMarch) / counted);
+    }
+    if (settled > 0) {
+        std::printf("After light settled (%d frames): sim %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
+                    settled, settledSim / settled, settledLight / settled, settledMarch / settled,
+                    (settledSim + settledLight + settledMarch) / settled);
     }
     if (!o.screenshot.empty()) {
         engine.saveScreenshot(o.screenshot);
@@ -251,6 +272,8 @@ int runWindowed(const Options& o) {
     config.renderHeight = render.height;
     config.shaderDir = shaderDirectory();
     config.lightIterations = o.lightIterations;
+    config.lightConvergeSteps = o.lightConverge;
+    config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
     auto engine = std::make_unique<Engine>(*gpu, config);
     printWorld(*gpu, *engine, o);
     engine->generateWorld();
@@ -436,10 +459,16 @@ int runWindowed(const Options& o) {
                 char l1[128], l2[128], l3[128], l4[128];
                 std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
                               1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
-                std::snprintf(l2, sizeof(l2), "GPU MS   WATER %.2f   LIGHT %.2f   MARCH %.2f   TOTAL %.2f", s.simMs,
+                std::snprintf(l2, sizeof(l2), "GPU MS   WATER/TICK %.2f   LIGHT %.2f   MARCH %.2f   TOTAL %.2f", s.simMs,
                               s.lightMs, s.marchMs, s.gpuTotalMs);
-                std::snprintf(l3, sizeof(l3), "WATER BRICKS AWAKE %u   %uX%u %s", s.activeBricks, render.width,
-                              render.height, swapchain->presentModeName());
+                char lightState[32];
+                if (s.lightStepsLeft > 0) {
+                    std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLING %d", s.lightStepsLeft);
+                } else {
+                    std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLED");
+                }
+                std::snprintf(l3, sizeof(l3), "WATER BRICKS AWAKE %u   %s   %uX%u %s", s.activeBricks, lightState,
+                              render.width, render.height, swapchain->presentModeName());
                 std::snprintf(l4, sizeof(l4), "F1 STATS  F11 FULLSCREEN  L LAMP  TAB MOUSE  ESC QUIT");
                 engine->setOverlayText({l1, l2, l3, l4});
             }

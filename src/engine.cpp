@@ -42,7 +42,8 @@ enum Query : uint32_t { QueryStart = 0, QuerySim = 1, QueryLight = 2, QueryMarch
 } // namespace
 
 Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config) {
-    config_.lightIterations &= ~1;
+    config_.lightIterations = std::max(2, config_.lightIterations & ~1);
+    config_.lightConvergeSteps = std::max(0, config_.lightConvergeSteps & ~1);
     // Grid sizes must be multiples of 32 (one coarse occupancy cell).
     const float metres[3] = {config_.extent, config_.height, config_.extent};
     for (int i = 0; i < 3; ++i) {
@@ -278,6 +279,7 @@ Engine::PushConstants Engine::basePush(float timeSeconds) const {
     pc.dims[0] = dims_[0];
     pc.dims[1] = dims_[1];
     pc.dims[2] = dims_[2];
+    pc.dims[3] = int32_t(config_.springBrickBudget);
     pc.params[0] = timeSeconds;
     pc.params[1] = config_.voxelSize;
     pc.params[2] = config_.lightDecay;
@@ -317,6 +319,7 @@ void Engine::generateWorld() {
         computeBarrier(cmd);
     });
     parity_ = 0;
+    invalidateLight();
 }
 
 void Engine::recordWaterTick(VkCommandBuffer cmd, PushConstants& pc) {
@@ -371,8 +374,12 @@ void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float t
     }
 
     // Light: an even number of ping-pong steps so the result lands in lightA.
+    // Only while converging after a change; a settled light volume is free.
     const uint32_t lx = uint32_t(dims_[0] / 4), ly = uint32_t(dims_[1] / 4), lz = uint32_t(dims_[2] / 4);
-    for (int i = 0; i < config_.lightIterations; ++i) {
+    const int lightSteps = std::min(config_.lightIterations, lightStepsLeft_);
+    lightStepsLeft_ -= lightSteps;
+    lastLightSteps_ = lightSteps;
+    for (int i = 0; i < lightSteps; ++i) {
         pc.misc[1] = uint32_t(i & 1);
         dispatch(cmd, LightPropagate, pc, groups(lx, 4), groups(ly, 4), groups(lz, 4));
         computeBarrier(cmd);
@@ -413,6 +420,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float t
 
 void Engine::collectStats() {
     stats_.simTicks = lastTicks_;
+    stats_.lightStepsLeft = lightStepsLeft_;
     if (lastTicks_ > 0) {
         std::memcpy(&stats_.activeBricks, readback_.mapped, sizeof(uint32_t));
     }
@@ -425,7 +433,11 @@ void Engine::collectStats() {
         return;
     }
     auto ms = [&](uint64_t a, uint64_t b) { return double(b - a) * timestampPeriodNs_ * 1e-6; };
-    stats_.simMs = ms(ts[QueryStart], ts[QuerySim]);
+    // Water ticks run at 30 Hz, so most frames have none: keep the last
+    // tick's cost instead of showing 0.
+    if (lastTicks_ > 0) {
+        stats_.simMs = ms(ts[QueryStart], ts[QuerySim]) / lastTicks_;
+    }
     stats_.lightMs = ms(ts[QuerySim], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);

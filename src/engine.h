@@ -13,7 +13,13 @@ struct EngineConfig {
     uint32_t renderWidth = 1920;
     uint32_t renderHeight = 1080;
     std::string shaderDir;
-    int lightIterations = 8;  // light propagation steps per frame (kept even)
+    int lightIterations = 8;  // light propagation steps per frame while converging (kept even)
+    // Total steps after a light change before propagation stops. Lava is
+    // static, so once the light volume has converged it costs nothing.
+    int lightConvergeSteps = 768;
+    // Springs pause while more bricks than this are awake, so the water cost
+    // stays bounded however long the world runs. 0 disables springs.
+    uint32_t springBrickBudget = 48000;
     float lightDecay = 0.996f;
     float exposure = 1.2f;
 };
@@ -36,6 +42,7 @@ struct FrameStats {
     double gpuTotalMs = 0.0;
     uint32_t activeBricks = 0;
     int simTicks = 0;
+    int lightStepsLeft = 0;  // 0 once the light volume has converged
 };
 
 // Owns the voxel world on the GPU and records every compute pass:
@@ -64,6 +71,8 @@ public:
     uint64_t gpuBytes() const;
     float voxelSize() const { return config_.voxelSize; }
     void setLightIterations(int n) { config_.lightIterations = n & ~1; }
+    // Re-runs light propagation, e.g. after terrain edits.
+    void invalidateLight() { lightStepsLeft_ = config_.lightConvergeSteps; }
 
     void saveScreenshot(const std::string& path);
 
@@ -101,6 +110,8 @@ private:
     uint32_t frameIndex_ = 0;
     uint32_t tickIndex_ = 0;
     int lastTicks_ = 0;
+    int lightStepsLeft_ = 0;
+    int lastLightSteps_ = 0;
 
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
