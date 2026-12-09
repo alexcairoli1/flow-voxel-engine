@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "noise.glsl"
 
 // Primary visibility by hierarchical ray marching, one invocation per pixel.
 // Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
@@ -26,6 +27,7 @@ struct Hit {
     uint material;
     ivec3 voxel;
     bool water;
+    ivec3 waterVoxel;
     float waterT;
     vec3 waterNormal;
     float waterDepth;
@@ -110,6 +112,7 @@ Hit trace(vec3 ro, vec3 rd) {
                 if (!hit.water) {
                     hit.water = true;
                     hit.waterT = tEnter;
+                    hit.waterVoxel = v;
                     hit.waterNormal = n;
                 }
                 hit.waterDepth += 1.0;
@@ -166,6 +169,34 @@ vec3 headLamp(vec3 pos, vec3 n, vec3 rd, float t) {
     return vec3(1.0, 0.95, 0.85) * 1.3 * cone * fall * max(dot(n, -rd), 0.0);
 }
 
+uint waterAt(ivec3 v) { return inVolume(v) ? imageLoad(waterA, v).r : 0u; }
+
+// Moving surface detail for water, in [-1, 1], plus a foam amount in [0, 1].
+// Falling water and side faces get streaks sliding downward; pools get
+// ripples drifting along the flow, estimated from the water-level slope.
+vec2 waterPattern(ivec3 v, vec3 pos, vec3 n, float time) {
+    vec3 m = pos * pc.params.y;  // metres
+    ivec3 below = v - ivec3(0, 1, 0);
+    bool falling = inVolume(below) && imageLoad(materialImg, below).r == MAT_AIR && waterAt(below) < WATER_CAP - 4u;
+    if (falling || abs(n.y) < 0.5) {
+        float streak = snoise(vec3(m.x * 2.5, m.y * 0.6 + time * 2.2, m.z * 2.5)) * 0.65 +
+                       snoise(vec3(m.x * 6.0, m.y * 1.5 + time * 3.5, m.z * 6.0)) * 0.35;
+        float foam = falling ? smoothstep(0.35, 0.9, streak) : 0.0;
+        return vec2(streak, foam);
+    }
+    float gx = float(waterAt(v - ivec3(1, 0, 0))) - float(waterAt(v + ivec3(1, 0, 0)));
+    float gz = float(waterAt(v - ivec3(0, 0, 1))) - float(waterAt(v + ivec3(0, 0, 1)));
+    vec2 slope = vec2(gx, gz);
+    float speed = clamp(length(slope) / 48.0, 0.15, 1.0);
+    vec2 dir = length(slope) > 0.5 ? normalize(slope) : vec2(0.7, 0.7);
+    vec2 uv = m.xz - dir * time * 0.9 * speed;
+    float ripple = snoise(vec3(uv * 1.4, time * 0.25)) * 0.6 + snoise(vec3(uv * 3.8, time * 0.45)) * 0.4;
+    // Water landing from above churns white.
+    bool landing = waterAt(v + ivec3(0, 1, 0)) > 0u;
+    float foam = landing ? smoothstep(0.1, 0.8, ripple + 0.3) : 0.0;
+    return vec2(ripple, foam);
+}
+
 vec3 tonemap(vec3 x) {
     // ACES fitted (Narkowicz), then gamma 2.2.
     x *= pc.camUp.w;
@@ -207,10 +238,15 @@ void main() {
         vec3 wpos = ro + rd * hit.waterT;
         vec3 light = sampleLight(wpos, hit.waterNormal) + headLamp(wpos, hit.waterNormal, rd, hit.waterT);
         float depth = hit.waterDepth * pc.params.y;
-        vec3 absorb = exp(-vec3(0.45, 0.12, 0.08) * depth * 2.0);
+        vec3 absorb = exp(-vec3(0.45, 0.12, 0.08) * depth * 5.0);
         float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, hit.waterNormal), 0.0), 5.0);
-        vec3 surface = vec3(0.05, 0.09, 0.11) * light + fresnel * light * 0.6;
-        colour = colour * absorb * (1.0 - fresnel) + surface;
+        vec2 pattern = waterPattern(hit.waterVoxel, wpos, hit.waterNormal, time);
+        float shimmer = 1.0 + 0.6 * pattern.x;
+        vec3 surface = vec3(0.09, 0.15, 0.17) * light * shimmer + fresnel * light * 0.6 * shimmer;
+        surface += vec3(0.6, 0.65, 0.68) * light * pattern.y * 0.5;
+        // Even a thin sheet of water hides some of what is behind it.
+        float cover = 0.25 + 0.2 * clamp(pattern.x, 0.0, 1.0);
+        colour = mix(colour * absorb * (1.0 - fresnel), surface, cover) + surface * (1.0 - cover) * 0.5;
         distT = hit.waterT;
     }
 

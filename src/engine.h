@@ -4,10 +4,12 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 struct EngineConfig {
     float voxelSize = 0.2f;   // metres per voxel
-    float extent = 128.0f;    // world size in metres along each axis
+    float extent = 256.0f;    // world size in metres across (x and z)
+    float height = 128.0f;    // world size in metres vertically (y)
     uint32_t renderWidth = 1920;
     uint32_t renderHeight = 1080;
     std::string shaderDir;
@@ -65,8 +67,14 @@ public:
 
     void saveScreenshot(const std::string& path);
 
+    // Stats text drawn in the top-left corner. Empty hides the overlay.
+    void setOverlayText(const std::vector<std::string>& lines);
+
 private:
-    enum Pass { CaveGen, OccBrick, OccCoarse, LightInit, LightPropagate, WaterList, WaterSim, March, PassCount };
+    enum Pass { CaveGen, OccBrick, OccCoarse, LightInit, LightPropagate, WaterList, WaterSim, March, Overlay, PassCount };
+
+    static constexpr uint32_t kOverlayLines = 4;
+    static constexpr uint32_t kOverlayLineLength = 96;
 
     struct PushConstants {
         float camPos[4];
@@ -96,7 +104,8 @@ private:
 
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
-    GpuBuffer changed_, activeList_, readback_;
+    GpuBuffer changed_, activeList_, readback_, overlay_;
+    uint32_t overlayLines_ = 0;
     VkSampler lightSampler_ = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;

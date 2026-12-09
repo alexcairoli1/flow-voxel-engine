@@ -25,17 +25,18 @@ Goal: prove the renderer and a simple flow simulation fit the frame budget befor
 Build in Release (see the README), then run from the build folder:
 
 ```powershell
-.\fve.exe                                     # 128 m at 20 cm (640^3 voxels), 2560x1440 window
-.\fve.exe --voxel-cm 10 --extent-m 64         # 10 cm voxels, 64 m world (same voxel count)
+.\fve.exe                                     # 256 x 128 x 256 m at 20 cm, 1600x900 window (F11 fullscreen)
+.\fve.exe --extent-m 128                      # the original 128 m world
 .\fve.exe --render-scale 0.5                  # half-resolution rendering, upscaled
 .\fve.exe --headless --frames 300             # offscreen benchmark, prints average pass times
 ```
 
-The title bar shows fps, frame time (average and worst in the last half second), GPU time for the
+The stats panel in the top-left (F1 toggles it; the title bar shows the same) has fps, frame time (average and worst in the last half second), GPU time for the
 simulation, light and ray-march passes, and how many water bricks are active. Fly to a few places
 (a big chamber, near a waterfall, over a lava pool) and note the numbers.
 
-Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Tab release the mouse, Esc quit.
+Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Tab release the mouse,
+F1 stats, F11 fullscreen, Esc quit.
 
 ## Frame budget (guess, to be measured)
 
@@ -49,8 +50,8 @@ Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lam
 
 ## How it works
 
-All voxel data lives in dense 3D images on the GPU for this spike. At 20 cm and 128 m that is
-640^3 voxels: material (1 byte), water A and B (1 byte each), about 0.8 GB in total. Sparse bricks,
+All voxel data lives in dense 3D images on the GPU for this spike. At 20 cm and 256 x 128 x 256 m
+that is 1280 x 640 x 1280 voxels: material (1 byte), water A and B (1 byte each), about 3.2 GB in total. Sparse bricks,
 needed for 10 cm voxels at full size, come in Phase 1.
 
 | Pass | Shader | Runs |
@@ -61,7 +62,8 @@ needed for 10 cm voxels at full size, come in Phase 1.
 | Water active list | `water_list.comp` | each 30 Hz tick |
 | Water flow (fall, then spread) | `water_sim.comp` | each tick, 2 passes, indirect |
 | Light propagation | `light_propagate.comp` | 8 iterations per frame |
-| Ray march and shade | `march.comp` | per frame |
+| Ray march and shade (water streaks and ripples) | `march.comp` | per frame |
+| Stats text | `overlay.comp` | per frame, when shown |
 
 Water moves as flows between pairs of cells computed from the previous state, so each pass is
 conservative and needs no atomics. A brick sleeps when it did not move water last tick and no

@@ -1,5 +1,6 @@
 #include "engine.h"
 
+#include "font.h"
 #include "profile.h"
 
 #include <algorithm>
@@ -24,12 +25,14 @@ enum Binding : uint32_t {
     BindChanged = 9,
     BindActiveList = 10,
     BindLightSampler = 11,
-    BindingCount = 12,
+    BindOverlay = 12,
+    BindingCount = 13,
 };
 
 const char* kShaderFiles[] = {
     "cave_gen.comp.spv",   "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
     "light_propagate.comp.spv", "water_list.comp.spv", "water_sim.comp.spv",       "march.comp.spv",
+    "overlay.comp.spv",
 };
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
@@ -41,9 +44,10 @@ enum Query : uint32_t { QueryStart = 0, QuerySim = 1, QueryLight = 2, QueryMarch
 Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config) {
     config_.lightIterations &= ~1;
     // Grid sizes must be multiples of 32 (one coarse occupancy cell).
-    for (int& d : dims_) {
-        int voxels = static_cast<int>(std::lround(config_.extent / config_.voxelSize));
-        d = std::max(32, (voxels / 32) * 32);
+    const float metres[3] = {config_.extent, config_.height, config_.extent};
+    for (int i = 0; i < 3; ++i) {
+        int voxels = static_cast<int>(std::lround(metres[i] / config_.voxelSize));
+        dims_[i] = std::max(32, (voxels / 32) * 32);
     }
     brickCount_ = uint32_t(dims_[0] / 8) * uint32_t(dims_[1] / 8) * uint32_t(dims_[2] / 8);
 
@@ -76,6 +80,7 @@ Engine::~Engine() {
     gpu_.destroyBuffer(changed_);
     gpu_.destroyBuffer(activeList_);
     gpu_.destroyBuffer(readback_);
+    gpu_.destroyBuffer(overlay_);
 }
 
 uint64_t Engine::gpuBytes() const {
@@ -111,6 +116,14 @@ void Engine::createResources() {
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                     false);
     readback_ = gpu_.createBuffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    overlay_ = gpu_.createBuffer((256 + 4 + kOverlayLines * kOverlayLineLength) * sizeof(uint32_t),
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    {
+        auto* words = static_cast<uint32_t*>(overlay_.mapped);
+        packFont(words);
+        words[256] = 0;  // line count
+        words[257] = kOverlayLineLength;
+    }
 
     VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     samplerInfo.magFilter = VK_FILTER_LINEAR;
@@ -165,7 +178,7 @@ void Engine::createPipelines() {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        if (i == BindChanged || i == BindActiveList) {
+        if (i == BindChanged || i == BindActiveList || i == BindOverlay) {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         } else if (i == BindLightSampler) {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -188,7 +201,7 @@ void Engine::createPipelines() {
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 9},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -232,6 +245,14 @@ void Engine::writeDescriptors() {
     }
     VkDescriptorBufferInfo bufferInfos[2] = {{changed_.buffer, 0, VK_WHOLE_SIZE},
                                              {activeList_.buffer, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo overlayInfo{overlay_.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet& o = writes[BindOverlay];
+    o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    o.dstSet = descriptorSet_;
+    o.dstBinding = BindOverlay;
+    o.descriptorCount = 1;
+    o.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    o.pBufferInfo = &overlayInfo;
     for (uint32_t i = 0; i < 2; ++i) {
         VkWriteDescriptorSet& w = writes[BindChanged + i];
         w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -375,6 +396,12 @@ void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float t
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
     pc.misc[1] = 0;
     dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
+    if (overlayLines_ > 0) {
+        computeBarrier(cmd);
+        const uint32_t w = std::min(config_.renderWidth, kOverlayLineLength * 12 + 32);
+        const uint32_t h = std::min(config_.renderHeight, overlayLines_ * 20 + 32);
+        dispatch(cmd, Overlay, pc, groups(w, 8), groups(h, 8), 1);
+    }
     imageLayoutBarrier(cmd, output_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -402,6 +429,20 @@ void Engine::collectStats() {
     stats_.lightMs = ms(ts[QuerySim], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
+}
+
+void Engine::setOverlayText(const std::vector<std::string>& lines) {
+    auto* words = static_cast<uint32_t*>(overlay_.mapped);
+    overlayLines_ = std::min<uint32_t>(kOverlayLines, uint32_t(lines.size()));
+    words[256] = overlayLines_;
+    uint32_t* text = words + 260;
+    for (uint32_t l = 0; l < kOverlayLines; ++l) {
+        for (uint32_t c = 0; c < kOverlayLineLength; ++c) {
+            char ch = (l < overlayLines_ && c < lines[l].size()) ? lines[l][c] : ' ';
+            if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+            text[l * kOverlayLineLength + c] = static_cast<unsigned char>(ch);
+        }
+    }
 }
 
 void Engine::saveScreenshot(const std::string& path) {

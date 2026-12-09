@@ -27,9 +27,10 @@ struct Options {
     int frames = 120;
     std::string screenshot;
     float voxelCm = 20.0f;
-    float extentM = 128.0f;
-    uint32_t width = 2560;
-    uint32_t height = 1440;
+    float extentM = 256.0f;
+    float heightM = 128.0f;
+    uint32_t width = 0;   // 0: 1600x900 window, 2560x1440 headless
+    uint32_t height = 0;
     float renderScale = 1.0f;
     int lightIterations = 8;
     bool hasCamera = false;
@@ -40,8 +41,9 @@ void printUsage() {
     std::printf(
         "Usage: fve [options]\n"
         "  --voxel-cm N        voxel size in centimetres (default 20)\n"
-        "  --extent-m N        world size in metres per axis (default 128)\n"
-        "  --width N --height N   window or output size (default 2560x1440)\n"
+        "  --extent-m N        world size across in metres (default 256)\n"
+        "  --height-m N        world height in metres (default 128)\n"
+        "  --width N --height N   window size (default 1600x900) or headless size (default 2560x1440)\n"
         "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
         "  --light-iters N     light propagation steps per frame (default 8)\n"
         "  --vsync             cap to display refresh (default uncapped)\n"
@@ -50,7 +52,8 @@ void printUsage() {
         "  --frames N          frames to run in headless mode (default 120)\n"
         "  --screenshot PATH   save the last headless frame as a .ppm\n"
         "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
-        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Tab release mouse, Esc quit\n");
+        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Tab release mouse,\n"
+        "          F1 stats overlay, F11 fullscreen, Esc quit\n");
 }
 
 Options parseOptions(int argc, char** argv) {
@@ -71,6 +74,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--screenshot") o.screenshot = next();
         else if (a == "--voxel-cm") o.voxelCm = float(std::atof(next()));
         else if (a == "--extent-m") o.extentM = float(std::atof(next()));
+        else if (a == "--height-m") o.heightM = float(std::atof(next()));
         else if (a == "--width") o.width = uint32_t(std::atoi(next()));
         else if (a == "--height") o.height = uint32_t(std::atoi(next()));
         else if (a == "--render-scale") o.renderScale = float(std::atof(next()));
@@ -96,6 +100,10 @@ Options parseOptions(int argc, char** argv) {
             std::exit(2);
         }
     }
+    if (o.width == 0 || o.height == 0) {
+        o.width = o.headless ? 2560 : 1600;
+        o.height = o.headless ? 1440 : 900;
+    }
     return o;
 }
 
@@ -118,8 +126,8 @@ std::string shaderDirectory() {
 
 void printWorld(const Gpu& gpu, const Engine& engine, const Options& o) {
     std::printf("GPU: %s\n", gpu.deviceName());
-    std::printf("World: %d x %d x %d voxels (%.0f cm, %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
-                engine.dimX(), engine.dimY(), engine.dimZ(), o.voxelCm, o.extentM,
+    std::printf("World: %d x %d x %d voxels (%.0f cm, %.0f x %.0f x %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
+                engine.dimX(), engine.dimY(), engine.dimZ(), o.voxelCm, o.extentM, o.heightM, o.extentM,
                 double(engine.voxelCount()) / 1e6, double(engine.gpuBytes()) / (1024.0 * 1024.0));
 }
 
@@ -144,6 +152,7 @@ int runHeadless(const Options& o) {
     EngineConfig config;
     config.voxelSize = o.voxelCm / 100.0f;
     config.extent = o.extentM;
+    config.height = o.heightM;
     config.renderWidth = std::max(8u, uint32_t(float(o.width) * o.renderScale));
     config.renderHeight = std::max(8u, uint32_t(float(o.height) * o.renderScale));
     config.shaderDir = shaderDirectory();
@@ -168,6 +177,13 @@ int runHeadless(const Options& o) {
     double sumSim = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
     for (int frame = 0; frame < o.frames; ++frame) {
+        if (frame == o.frames - 1 && !o.screenshot.empty()) {
+            const FrameStats& s = engine.stats();
+            char l1[128];
+            std::snprintf(l1, sizeof(l1), "GPU MS   WATER %.2f   LIGHT %.2f   MARCH %.2f", s.simMs, s.lightMs,
+                          s.marchMs);
+            engine.setOverlayText({"HEADLESS TEST", l1});
+        }
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
@@ -230,6 +246,7 @@ int runWindowed(const Options& o) {
     EngineConfig config;
     config.voxelSize = o.voxelCm / 100.0f;
     config.extent = o.extentM;
+    config.height = o.heightM;
     config.renderWidth = render.width;
     config.renderHeight = render.height;
     config.shaderDir = shaderDirectory();
@@ -258,6 +275,8 @@ int runWindowed(const Options& o) {
     SDL_SetWindowRelativeMouseMode(window, true);
     bool mouseCaptured = true;
     bool lamp = true;
+    bool showStats = true;
+    bool fullscreen = false;
     bool running = true;
     bool needResize = false;
 
@@ -288,6 +307,14 @@ int runWindowed(const Options& o) {
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_ESCAPE) running = false;
                 if (e.key.key == SDLK_L) lamp = !lamp;
+                if (e.key.key == SDLK_F1) {
+                    showStats = !showStats;
+                    if (!showStats) engine->setOverlayText({});
+                }
+                if (e.key.key == SDLK_F11) {
+                    fullscreen = !fullscreen;
+                    SDL_SetWindowFullscreen(window, fullscreen);
+                }
                 if (e.key.key == SDLK_TAB) {
                     mouseCaptured = !mouseCaptured;
                     SDL_SetWindowRelativeMouseMode(window, mouseCaptured);
@@ -404,6 +431,18 @@ int runWindowed(const Options& o) {
                           s.lightMs, s.marchMs, s.activeBricks, render.width, render.height,
                           swapchain->presentModeName());
             SDL_SetWindowTitle(window, title);
+
+            if (showStats) {
+                char l1[128], l2[128], l3[128], l4[128];
+                std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
+                              1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
+                std::snprintf(l2, sizeof(l2), "GPU MS   WATER %.2f   LIGHT %.2f   MARCH %.2f   TOTAL %.2f", s.simMs,
+                              s.lightMs, s.marchMs, s.gpuTotalMs);
+                std::snprintf(l3, sizeof(l3), "WATER BRICKS AWAKE %u   %uX%u %s", s.activeBricks, render.width,
+                              render.height, swapchain->presentModeName());
+                std::snprintf(l4, sizeof(l4), "F1 STATS  F11 FULLSCREEN  L LAMP  TAB MOUSE  ESC QUIT");
+                engine->setOverlayText({l1, l2, l3, l4});
+            }
             timer.resetWindow();
             lastTitle = now;
         }

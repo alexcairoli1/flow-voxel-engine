@@ -18,10 +18,10 @@ struct FlyCamera {
         right[0] = cy;
         right[1] = 0.0f;
         right[2] = -sy;
-        // up = right x fwd
-        up[0] = right[1] * fwd[2] - right[2] * fwd[1];
-        up[1] = right[2] * fwd[0] - right[0] * fwd[2];
-        up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+        // up = fwd x right, so looking level gives up = +y (world up).
+        up[0] = fwd[1] * right[2] - fwd[2] * right[1];
+        up[1] = fwd[2] * right[0] - fwd[0] * right[2];
+        up[2] = fwd[0] * right[1] - fwd[1] * right[0];
     }
 
     void look(float dx, float dy, float sensitivity) {
