@@ -735,10 +735,14 @@ void Engine::saveScreenshot(const std::string& path) {
     });
     std::ofstream out(path, std::ios::binary);
     out << "P6\n" << w << " " << h << "\n255\n";
+    // One write: per-pixel writes took long enough for the GPU to drop its
+    // clocks, which showed up as slow frames after every headless snapshot.
     const auto* px = static_cast<const uint8_t*>(staging.mapped);
-    for (uint64_t i = 0; i < uint64_t(w) * h; ++i) {
-        out.write(reinterpret_cast<const char*>(px + i * 4), 3);
+    std::vector<char> rgb(size_t(w) * h * 3);
+    for (size_t i = 0; i < size_t(w) * h; ++i) {
+        std::memcpy(rgb.data() + i * 3, px + i * 4, 3);
     }
+    out.write(rgb.data(), std::streamsize(rgb.size()));
     gpu_.destroyBuffer(staging);
 }
 

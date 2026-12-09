@@ -102,7 +102,31 @@ Nothing else heavy on the GPU. Flow tick = liquid + gas, edits included; ms.
 | 256 m, 600 frames | 1.21 | 0.08 | 0.22 | 2.10 | 3.61 | 2.22 |
 
 **Gate kept:** 1.01 ms per tick at 128 m (main: 0.97). The edit passes cost nothing
-measurable when idle. Blasts that free magma briefly wake many lava bricks (12,000 awake,
-2.4 ms, ten frames after the ceiling blast): two blast runs had one tick of about 6 ms.
-At 30 Hz ticks that is one frame of about 9 ms, not a stall, but it is the next thing to
-cap (freed lava is not under the source budget).
+measurable when idle.
+
+### The "6 ms tick after a blast" was the benchmark, not the blast
+
+The two blast runs above had one tick of about 6 ms. Both were the only runs that saved
+snapshots mid-run (`--snap`); the 16-charge run, which frees more magma, saved none and
+stayed at 1.48 ms. The awake brick count did not jump either (about 12,200, as before the
+blast). Saving an 11 MB snapshot leaves the GPU idle for a moment, the laptop GPU drops its
+clocks, and the next frames run slow on every pass, march and light included.
+
+Headless runs now print every tick over 2.5 ms (or twice the running average) with all
+pass times, flag the ones within 30 frames of a snapshot, and report the slowest tick away
+from snapshots separately. Snapshots are also written in one go instead of per pixel.
+
+Re-run on the RTX 3070 Laptop (8ec5ca3, nothing else on the GPU), ms:
+
+| Run | Snapshots | Slowest tick | Slowest away from snapshots | Liquid | Gas | Light | March | GPU total (settled) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Ceiling blast frees magma | 2 | 3.86 (after a snapshot; march 5.7 ms then) | 2.04 | 0.88 | 0.14 | 0.18 | 2.27 | 3.47 |
+| Ceiling blast frees magma | none | **1.91** | | 0.79 | 0.13 | 0.16 | 2.04 | 3.12 |
+| Same, repeated | none | 1.85 | | 0.80 | 0.13 | 0.16 | 2.04 | 3.13 |
+| Gas fire sets off 2 charges | 2 | 3.94 (after a snapshot; march 9.3 ms then) | 2.01 | 0.87 | 0.14 | 0.17 | 2.51 | 3.70 |
+| Gas fire sets off 2 charges | none | **1.81** | | 0.79 | 0.13 | 0.17 | 2.21 | 3.30 |
+
+Without snapshots no run had a spike: the worst single tick is 1.8 to 1.9 ms (about the
+gate run's 1.59 ms worst plus noise), and the average stays at 0.9 ms. So freed lava does
+not need its own budget yet; the source budget already bounds the awake set. Benchmark
+spikes with `--snap` in the command line are expected and are marked in the output.
