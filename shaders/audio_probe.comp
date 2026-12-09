@@ -1,0 +1,172 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "audio.glsl"
+
+// What the listener hears, gathered once a frame for src/soundscape.cpp:
+//   - AUDIO_RAYS rays from the listener (pc.camPos) to the first surface,
+//     up to 60 m: distance and what was hit. Their spread gives the size and
+//     shape of the space, so the reverb fits it.
+//   - The audio grid cells in a window around the listener that made sound
+//     last tick, with where in the cell and how much rock lies in between.
+//   - How much rock lies between the listener and each point the CPU asked
+//     about (one-shot sounds: blasts, tools, drips), so they muffle too.
+// One invocation per ray, query or window cell.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
+layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
+
+struct AudioEmitter {
+    vec4 pos;    // xyz: voxels; w: rock between it and the listener (voxels)
+    uvec4 a;     // AUD_WATER_FLOW, AUD_WATER_FALL, AUD_LAVA, AUD_BOIL
+    uvec4 b;     // AUD_VENT, AUD_FIRE, 0, 0
+};
+
+layout(binding = 21, std430) buffer AudioProbe {
+    uvec4 header;  // x: emitters written
+    vec4 rays[AUDIO_RAYS];        // x: distance (voxels); y: material hit, 255 none; z: 1 if water
+    vec4 queries[AUDIO_QUERIES];  // in: xyz voxels, w < 0 unused; out: w rock between (voxels)
+    AudioEmitter emitters[AUDIO_MAX_EMITTERS];
+};
+
+const float RAY_MAX = 300.0;      // voxels (60 m)
+const float SOLID_CAP = 60.0;     // stop counting rock past this (12 m)
+const uint RAY_FREE = 255u;
+
+bool solidAt(ivec3 v) {
+    if (!inVolume(v)) return true;
+    uint m = imageLoad(materialImg, v).r;
+    return m != MAT_AIR;
+}
+
+// Walks voxels from a towards b. mode 0: counts solid voxels on the way
+// (stops 2 voxels short of b, so a source inside lava or rock is not
+// blocked by its own cell). mode 1: stops at the first surface; returns its
+// distance and writes what it is.
+float walk(vec3 a, vec3 dir, float maxT, int mode, out uint hitMat, out bool hitWater) {
+    hitMat = RAY_FREE;
+    hitWater = false;
+    vec3 d = dir;
+    d = vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+    vec3 inv = 1.0 / d;
+    ivec3 v = ivec3(floor(a));
+    ivec3 stepDir = ivec3(sign(d));
+    vec3 tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
+    vec3 tDelta = abs(inv);
+    float t = 0.0;
+    float solid = 0.0;
+    for (int i = 0; i < 600 && t < maxT; ++i) {
+        // Skip empty bricks quickly.
+        if (inVolume(v)) {
+            ivec3 b = v >> 3;
+            uint occ = imageLoad(brickOcc, b).r;
+            if ((occ & (OCC_SOLID | OCC_WATER)) == 0u) {
+                vec3 lo = vec3(b * 8), hi = lo + 8.0;
+                vec3 t0 = (lo - a) * inv, t1 = (hi - a) * inv;
+                float exitT = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+                if (exitT > t + 1.0) {
+                    t = exitT + 1e-3;
+                    vec3 p = a + d * t;
+                    v = ivec3(floor(p));
+                    tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
+                    continue;
+                }
+            }
+        } else {
+            if (mode == 1) {
+                hitMat = MAT_ROCK;
+                return t;
+            }
+            break;
+        }
+        uint m = imageLoad(materialImg, v).r;
+        if (mode == 1) {
+            if (m != MAT_AIR) {
+                hitMat = m;
+                return t;
+            }
+            if (imageLoad(waterA, v).r >= 128u) {
+                hitMat = MAT_AIR;
+                hitWater = true;
+                return t;
+            }
+        } else if (m != MAT_AIR && t < maxT - 2.0) {
+            solid += 1.0;
+            if (solid >= SOLID_CAP) return SOLID_CAP;
+        }
+        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            t = tMax.x;
+            tMax.x += tDelta.x;
+            v.x += stepDir.x;
+        } else if (tMax.y < tMax.z) {
+            t = tMax.y;
+            tMax.y += tDelta.y;
+            v.y += stepDir.y;
+        } else {
+            t = tMax.z;
+            tMax.z += tDelta.z;
+            v.z += stepDir.z;
+        }
+    }
+    return mode == 1 ? RAY_MAX : solid;
+}
+
+float rockBetween(vec3 from, vec3 to) {
+    vec3 delta = to - from;
+    float len = length(delta);
+    if (len < 1.0) return 0.0;
+    uint m;
+    bool w;
+    return walk(from, delta / len, len, 0, m, w);
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    vec3 ear = pc.camPos.xyz;
+
+    if (id < AUDIO_RAYS) {
+        // Fibonacci sphere: evenly spread directions.
+        float k = float(id) + 0.5;
+        float y = 1.0 - 2.0 * k / float(AUDIO_RAYS);
+        float r = sqrt(max(0.0, 1.0 - y * y));
+        float phi = k * 2.39996323;
+        vec3 dir = vec3(cos(phi) * r, y, sin(phi) * r);
+        uint m;
+        bool water;
+        float dist = walk(ear, dir, RAY_MAX, 1, m, water);
+        rays[id] = vec4(dist, float(m), water ? 1.0 : 0.0, 0.0);
+        return;
+    }
+    id -= AUDIO_RAYS;
+
+    if (id < AUDIO_QUERIES) {
+        vec4 q = queries[id];
+        if (q.w >= 0.0) {
+            queries[id].w = rockBetween(ear, q.xyz);
+        }
+        return;
+    }
+    id -= AUDIO_QUERIES;
+
+    const uint windowCells = uint(AUDIO_WINDOW * AUDIO_WINDOW * AUDIO_WINDOW);
+    if (id >= windowCells) return;
+    ivec3 local = ivec3(int(id) % AUDIO_WINDOW, (int(id) / AUDIO_WINDOW) % AUDIO_WINDOW,
+                        int(id) / (AUDIO_WINDOW * AUDIO_WINDOW));
+    ivec3 cell = (ivec3(floor(ear)) >> 5) + local - AUDIO_WINDOW / 2;
+    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, pc.dims.xyz / 32))) return;
+    uint base = audioCell(cell);
+    uint weight = audioGrid[base + AUD_WEIGHT];
+    if (weight == 0u) return;
+    uint slot = atomicAdd(header.x, 1u);
+    if (slot >= AUDIO_MAX_EMITTERS) return;
+    vec3 at = vec3(cell * 32) +
+              vec3(audioGrid[base + AUD_SUM_X], audioGrid[base + AUD_SUM_X + 1u], audioGrid[base + AUD_SUM_X + 2u]) /
+                  float(weight);
+    emitters[slot].pos = vec4(at, rockBetween(ear, at));
+    emitters[slot].a = uvec4(audioGrid[base + AUD_WATER_FLOW], audioGrid[base + AUD_WATER_FALL],
+                             audioGrid[base + AUD_LAVA], audioGrid[base + AUD_BOIL]);
+    emitters[slot].b = uvec4(audioGrid[base + AUD_VENT], audioGrid[base + AUD_FIRE], 0u, 0u);
+}

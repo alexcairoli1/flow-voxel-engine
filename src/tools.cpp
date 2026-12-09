@@ -26,10 +26,20 @@ void Tools::digAt(Engine& engine, const float position[3], float radius) { queue
 bool Tools::placeCharge(const float position[3]) {
     if (charges_.size() >= 16) return false;
     charges_.push_back({nextId_++, {position[0], position[1], position[2]}, -1.0});
+    soundEvents_.push_back({SoundEvent::ChargePlaced, {position[0], position[1], position[2]}});
     return true;
 }
 
+std::vector<std::array<float, 3>> Tools::litCharges() const {
+    std::vector<std::array<float, 3>> out;
+    for (const Charge& c : charges_) {
+        if (c.fuseAt >= 0.0) out.push_back({c.position[0], c.position[1], c.position[2]});
+    }
+    return out;
+}
+
 void Tools::detonateAll(double now) {
+    soundEvents_.push_back({SoundEvent::Detonator, {0.0f, 0.0f, 0.0f}});
     double at = now;
     for (Charge& c : charges_) {
         if (c.fuseAt < 0.0 || c.fuseAt > at) c.fuseAt = at;
@@ -53,6 +63,7 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
     auto surface = [&](float depthVoxels, float out[3]) {
         for (int i = 0; i < 3; ++i) out[i] = (pick.position[i] - pick.normal[i] * depthVoxels) * vs;
     };
+    drillHeld_ = held;
     if (tool_ == Tool::Drill && held) {
         drillTimer_ += dt;
     } else {
@@ -63,6 +74,7 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             float centre[3];
             surface(tuning_.pickRadius / vs * 0.4f, centre);
             queueDig(engine, centre, tuning_.pickRadius, 255);
+            soundEvents_.push_back({SoundEvent::Pick, {centre[0], centre[1], centre[2]}});
             nextSwing_ = now + tuning_.pickInterval;
         } else if (tool_ == Tool::Drill && drillTimer_ >= tuning_.drillInterval && distance <= tuning_.drillReach) {
             // One bite per flow tick; the pick result lags a frame, which only
@@ -71,6 +83,7 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             float centre[3];
             surface(tuning_.drillRadius / vs * 0.5f, centre);
             queueDig(engine, centre, tuning_.drillRadius, tuning_.drillChance);
+            soundEvents_.push_back({SoundEvent::DrillBite, {centre[0], centre[1], centre[2]}});
         } else if (tool_ == Tool::Charge && pressed && distance <= tuning_.chargeReach) {
             float centre[3];
             surface(-1.2f, centre);  // resting on the surface
@@ -89,6 +102,7 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             for (int k = 0; k < 3; ++k) e.centre[k] = c.position[k] / vs;
             e.radius = tuning_.blastRadius / vs;
             engine.queueEdit(e);
+            soundEvents_.push_back({SoundEvent::Blast, {c.position[0], c.position[1], c.position[2]}});
             ++detonations_;
             charges_.erase(charges_.begin() + ptrdiff_t(i));
             const float chain = tuning_.blastRadius * tuning_.chainReach;

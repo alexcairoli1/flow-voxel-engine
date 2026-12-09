@@ -95,6 +95,33 @@ struct PickResult {
     float distance = 0.0f;  // voxels
 };
 
+// What the sound system needs from the world, read back every frame (a frame
+// or two late). Positions and distances are in voxels.
+struct AudioEmitter {
+    // Channels, in order: water flowing sideways, water falling, lava
+    // moving, water boiling, gas vents, explosive gas burning.
+    static constexpr int kChannels = 6;
+    float position[3] = {};
+    float rock = 0.0f;  // solid voxels between it and the listener
+    float amount[kChannels] = {};
+};
+struct AudioRay {
+    float distance = 0.0f;  // to the first surface; 300 (60 m at 20 cm) if none
+    uint32_t material = 0;  // what it hit (255: nothing in reach)
+    bool water = false;     // hit a water surface
+};
+struct AudioQuery {
+    int id = 0;
+    float position[3] = {};  // voxels
+};
+struct AudioView {
+    bool valid = false;
+    float listener[3] = {};
+    std::vector<AudioRay> rays;                   // fixed directions, see audio_probe.comp
+    std::vector<AudioEmitter> emitters;           // flows near the listener
+    std::vector<std::pair<int, float>> queries;   // id, solid voxels between it and the listener
+};
+
 // Owns the voxel world on the GPU and records every compute pass:
 // generation, occupancy, flow simulation (liquids and gases), light
 // propagation and ray marching.
@@ -152,6 +179,11 @@ public:
     // last collected.
     const std::vector<std::pair<int, float>>& chargeFire() const { return chargeFire_; }
 
+    // Points to measure the rock between them and the listener (at most 16),
+    // for one-shot sounds. Results come back in audio().queries.
+    void setAudioQueries(const std::vector<AudioQuery>& queries);
+    const AudioView& audio() const { return audio_; }
+
     // Stats text drawn in the top-left corner. Empty hides the overlay.
     void setOverlayText(const std::vector<std::string>& lines);
 
@@ -169,6 +201,7 @@ private:
         Edit,
         March,
         Overlay,
+        AudioProbe,
         PassCount
     };
 
@@ -197,6 +230,8 @@ private:
     // read back this tick's gas blast count into the slot.
     void recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery, uint32_t slot, bool firstTick,
                         bool lastTick);
+    void recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera, uint32_t slot);
+    void readAudio(uint32_t slot);
     void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
@@ -216,6 +251,11 @@ private:
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
     GpuImage gasA_, gasB_, gasEmit_;
+    GpuBuffer audioGrid_, audioProbe_;
+    std::vector<AudioQuery> audioQueries_;
+    std::vector<int> probedAudio_[kFramesInFlight];
+    bool probeRecorded_[kFramesInFlight]{};
+    AudioView audio_;
     GpuBuffer changed_, activeList_, gasChanged_, gasActiveList_, readback_, overlay_, edits_;
     std::vector<EditRequest> pendingEdits_;
     uint32_t editsThisFrame_ = 0;

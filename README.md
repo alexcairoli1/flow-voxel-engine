@@ -4,13 +4,15 @@ A voxel engine for an underground mining game where flow simulation is the core 
 
 Plan: [Flow-Physics Voxel Engine: Initial Plan](https://claude.ai/artifact/Gk5b7v5RAaEu7iyTNoMhKM)
 
-## Status: digging and explosives
+## Status: sound
 
 Phase 0 passed: a generated cave lit only by lava, with water flowing, renders far above 120 fps at 1440p on an RTX 3070 laptop. See [docs/phase0.md](docs/phase0.md) for how it is built, how to measure it, and the controls, and [docs/micro-voxel-sonar.md](docs/micro-voxel-sonar.md) for the look and the sonar.
 
 Flows: lava flows and cools to basalt, water boils to steam on lava, toxic gas sinks, explosive gas rises and burns. See [docs/flows.md](docs/flows.md). (The plan calls this Phase 2; it was brought ahead of Phase 1's streaming and edits.)
 
-Now: digging and explosives. A pickaxe, a drill and charges change the cave, and the flows follow the new space; burning gas blows out rock and sets off charges. See [docs/digging.md](docs/digging.md).
+Digging and explosives: a pickaxe, a drill and charges change the cave, and the flows follow the new space; burning gas blows out rock and sets off charges. See [docs/digging.md](docs/digging.md).
+
+Now: sound. Every sound is synthesised from the simulation: you hear water, lava, steam, vents and fire where they are, muffled by the rock in between, with reverb worked out from the shape of the space around you; tools, blasts, lit charges, drips and the rock settling as one-shots. F2 mutes. See [docs/sound.md](docs/sound.md).
 
 ## Stack
 
@@ -18,7 +20,8 @@ Now: digging and explosives. A pickaxe, a drill and charges change the cave, and
 - Vulkan 1.3, compute shaders only (install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/), which also provides `glslc`)
 - SDL3 for windowing and input
 - Tracy for profiling (optional)
-- Coming later: Jolt Physics, Steam Audio, FMOD Studio, Dear ImGui
+- Sound: SDL3 audio output, our own synthesis, spatialisation and reverb (no middleware)
+- Coming later: Jolt Physics, Dear ImGui
 
 ## Build (Windows)
 

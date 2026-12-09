@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "reactions.glsl"
+#include "audio.glsl"
 
 // Cellular liquids (water and lava), one workgroup per active 8x8x8 brick.
 //
@@ -71,6 +72,7 @@ shared uint sharedFaces;
 shared uint sharedMatChanged;
 shared uint sharedRefreshLight;
 shared uint sharedEmitted;
+shared uint sharedSound[5];  // audio: water flow, water fall, lava, boil, vent
 shared uint sharedHot[8];
 shared uint sharedAir[8];
 
@@ -195,6 +197,7 @@ void main() {
         sharedMatChanged = 0u;
         sharedEmitted = 0u;
     }
+    if (gl_LocalInvocationIndex < 5u) sharedSound[gl_LocalInvocationIndex] = 0u;
     if (gl_LocalInvocationIndex < 8u) {
         sharedHot[gl_LocalInvocationIndex] = 0u;
         sharedAir[gl_LocalInvocationIndex] = 0u;
@@ -320,6 +323,7 @@ void main() {
             ivec3 voxel = origin + outlet - 1;
             if (open(outlet) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
                 emitGas(voxel, VENT_GAS_RATE, m == MAT_TOXIC_VENT ? EMIT_TOXIC_SHIFT : EMIT_FIRE_SHIFT);
+                atomicAdd(sharedSound[4], 1u);
             }
         }
     }
@@ -339,7 +343,17 @@ void main() {
         imageStore(waterA, p, uvec4(after));
     }
 
-    if (moved || after != before) atomicOr(sharedActivity, 1u);
+    if (moved || after != before) {
+        atomicOr(sharedActivity, 1u);
+        // Sound: what kind of movement this was.
+        bool lavaCell = m == MAT_LAVA || newMat == MAT_LAVA;
+        uint channel = lavaCell ? 2u : (pass == 0u ? 1u : 0u);
+        if (steam > 0u) {
+            atomicAdd(sharedSound[3], steam);
+        } else if (lavaCell || after != before) {
+            atomicAdd(sharedSound[channel], 1u);
+        }
+    }
     if (after != 0u) {
         atomicOr(sharedAnyLiquid, 1u);
         uint faces = (local.x == 7 ? FACE_POS_X : 0u) | (local.x == 0 ? FACE_NEG_X : 0u) |
@@ -361,6 +375,7 @@ void main() {
             uint tiles = uint(gasTileDims().x * gasTileDims().y * gasTileDims().z);
             atomicOr(gasChanged[pc.misc.y * tiles + gasTileIndex(origin >> 5)], CHANGED_BIT | 63u);
         }
+        audioAdd(origin + 4, sharedSound[0], sharedSound[1], sharedSound[2], sharedSound[3], sharedSound[4], 0u);
         if (sharedMatChanged != 0u) {
             atomicAdd(materialChanges, 1u);
             atomicOr(changed[curOffset + brick], MATERIAL_BIT);

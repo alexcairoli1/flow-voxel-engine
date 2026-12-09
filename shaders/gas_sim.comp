@@ -3,6 +3,7 @@
 #include "common.glsl"
 #include "reactions.glsl"
 #include "edits.glsl"
+#include "audio.glsl"
 
 // Gases on a coarse grid (one cell per 4x4x4 voxels, 80 cm at 20 cm voxels),
 // one workgroup per active 8x8x8 gas tile. Each cell holds three gases that
@@ -48,6 +49,8 @@ shared uint sharedAny;
 shared uint sharedVisible;
 shared uint sharedFaces;
 shared uint sharedFire;
+shared uint sharedBurnt;   // audio: explosive gas burnt this tick
+shared uint sharedBurnPos[3];
 
 int tileIndex(ivec3 t) { return t.x + TILE * (t.y + TILE * t.z); }
 uvec4 gas(ivec3 t) {
@@ -95,6 +98,10 @@ void main() {
         sharedVisible = 0u;
         sharedFaces = 0u;
         sharedFire = 0u;
+        sharedBurnt = 0u;
+        sharedBurnPos[0] = 0u;
+        sharedBurnPos[1] = 0u;
+        sharedBurnPos[2] = 0u;
     }
     for (uint i = gl_LocalInvocationIndex; i < uint(TILE * TILE * TILE); i += 512u) {
         ivec3 t = ivec3(int(i) % TILE, (int(i) / TILE) % TILE, int(i) / (TILE * TILE));
@@ -165,6 +172,13 @@ void main() {
                     }
                 }
                 result.r += burnt / int(SMOKE_PER_BURN_DIV);
+                if (burnt > 0) {
+                    atomicAdd(sharedBurnt, uint(burnt));
+                    // Where in the tile it burns (gas cells 0..7), weighted.
+                    atomicAdd(sharedBurnPos[0], uint(local.x) * uint(burnt));
+                    atomicAdd(sharedBurnPos[1], uint(local.y) * uint(burnt));
+                    atomicAdd(sharedBurnPos[2], uint(local.z) * uint(burnt));
+                }
                 result.a = 255;
             } else {
                 result.a = max(int(before.a) - int(FIRE_DECAY), 0);
@@ -211,6 +225,10 @@ void main() {
                 imageAtomicAnd(coarseOcc, c, ~OCC_GAS);
             }
             if (sharedFire != 0u) atomicAdd(fireTiles, 1u);
+            if (sharedBurnt != 0u) {
+                vec3 at = vec3(sharedBurnPos[0], sharedBurnPos[1], sharedBurnPos[2]) / float(sharedBurnt);
+                audioAdd(c * 32 + ivec3(at * 4.0 + 2.0), 0u, 0u, 0u, 0u, 0u, sharedBurnt);
+            }
         }
     }
 }

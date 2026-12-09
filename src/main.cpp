@@ -19,6 +19,7 @@
 #include "gpu.h"
 #include "profile.h"
 #include "swapchain.h"
+#include "soundscape.h"
 #include "tools.h"
 
 namespace {
@@ -60,6 +61,9 @@ struct Options {
     std::vector<std::array<float, 5>> extraCameras;
     std::vector<ScriptEvent> script;
     std::vector<int> snapFrames;  // headless: also save these frames
+    int snapEvery = 0;            // headless: also save every Nth frame
+    std::string audioWav;         // headless: write the sound to this .wav
+    bool mute = false;
 };
 
 void printUsage() {
@@ -90,6 +94,9 @@ void printUsage() {
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --snap F            headless: also save frame F, named after --screenshot plus _fF (repeatable)\n"
+        "  --snap-every N      headless: also save every Nth frame (for making videos)\n"
+        "  --audio-wav PATH    headless: render the sound (30 frames per second) into a .wav\n"
+        "  --mute              start with the sound off (F2 toggles it in the window)\n"
         "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill or charge,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
@@ -146,6 +153,9 @@ Options parseOptions(int argc, char** argv) {
         if (a == "--headless") o.headless = true;
         else if (a == "--list-sources") o.listSources = true;
         else if (a == "--no-fog") o.noFog = true;
+        else if (a == "--mute") o.mute = true;
+        else if (a == "--audio-wav") o.audioWav = next();
+        else if (a == "--snap-every") o.snapEvery = std::atoi(next());
         else if (a == "--validation") o.validation = true;
         else if (a == "--vsync") o.vsync = true;
         else if (a == "--frames") o.frames = std::atoi(next());
@@ -223,6 +233,15 @@ struct ViewEffects {
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
 // by which point the thermal view has faded out (see march.comp).
 constexpr float kSonarSpeed = 30.0f;  // metres per second
+
+Soundscape::Listener listenerOf(const FlyCamera& cam) {
+    Soundscape::Listener l{};
+    l.position[0] = cam.x;
+    l.position[1] = cam.y;
+    l.position[2] = cam.z;
+    cam.basis(l.forward, l.right, l.up);
+    return l;
+}
 
 CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uint32_t h, const ViewEffects& fx) {
     CameraState s{};
@@ -319,6 +338,10 @@ int runHeadless(const Options& o) {
 
     Tools tools(engine.voxelSize());
     tools.showCrosshair = false;
+    audio::AudioMixer mixer(48000.0f);
+    Soundscape soundscape(mixer, engine.voxelSize());
+    std::vector<float> wav;
+    std::vector<float> block(1600 * 2);
     uint64_t gasBlasts = 0;
     double worstTick = 0.0;
     int worstTickFrame = 0;
@@ -378,7 +401,15 @@ int runHeadless(const Options& o) {
         engine.collectStats(0);
         const FrameStats& s = engine.stats();
         gasBlasts += s.gasBlasts;
-        if (!o.screenshot.empty() && std::find(o.snapFrames.begin(), o.snapFrames.end(), frame) != o.snapFrames.end()) {
+        if (!o.audioWav.empty()) {
+            Soundscape::Listener l = listenerOf(cam);
+            soundscape.update(engine, tools, l, 1.0f / 30.0f, false);
+            mixer.render(block.data(), 1600);
+            wav.insert(wav.end(), block.begin(), block.end());
+        }
+        const bool snapNow = std::find(o.snapFrames.begin(), o.snapFrames.end(), frame) != o.snapFrames.end() ||
+                             (o.snapEvery > 0 && frame % o.snapEvery == 0);
+        if (!o.screenshot.empty() && snapNow) {
             const std::string path = o.screenshot.substr(0, o.screenshot.rfind('.')) + "_f" + std::to_string(frame) + ".ppm";
             engine.saveScreenshot(path);
             std::printf("Saved %s\n", path.c_str());
@@ -442,8 +473,20 @@ int runHeadless(const Options& o) {
     }
     std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),
                 static_cast<unsigned long long>(gasBlasts));
+    if (!o.audioWav.empty()) {
+        const auto& p = soundscape.params();
+        std::printf("Sound: room RT60 %.2f s, mean free path %.1f m, open %.0f%%; %d sounding cells; peak %.2f\n",
+                    p.room.rt60, p.room.size, p.room.openness * 100.0f, soundscape.emitterCount(), mixer.takePeak());
+        static const char* kBedNames[] = {"water flow", "water fall", "lava", "boil", "vent", "fire", "drill"};
+        for (int b = 0; b < audio::kBeds; ++b) {
+            const auto& bp = p.beds[b];
+            std::printf("  %-10s gain L %.3f R %.3f  send %.3f  cutoff %5.0f Hz  intensity %.2f\n", kBedNames[b], bp.gainL,
+                        bp.gainR, bp.send, bp.cutoff, bp.intensity);
+        }
+        if (audio::writeWav(o.audioWav.c_str(), wav, 48000)) std::printf("Saved %s\n", o.audioWav.c_str());
+    }
     std::printf("Slowest flow tick (liquid + gas, edits included): %.2f ms at frame %d\n", worstTick, worstTickFrame);
-    if (lastSnapFrame >= 0) {
+    if (lastSnapFrame >= 0 && worstCleanFrame > 0) {
         std::printf("Slowest flow tick away from snapshots (30 frames after each skipped): %.2f ms at frame %d\n",
                     worstCleanTick, worstCleanFrame);
     }
@@ -562,6 +605,12 @@ int runWindowed(const Options& o) {
     bool running = true;
     bool needResize = false;
     Tools tools(engine->voxelSize());
+    audio::AudioMixer mixer(48000.0f);
+    Soundscape soundscape(mixer, engine->voxelSize());
+    audio::AudioOutput speaker;
+    speaker.open(mixer);
+    speaker.setMuted(o.mute);
+    bool sonarPinged = false;
     bool usePressed = false;
     bool detonatePressed = false;
 
@@ -607,7 +656,9 @@ int runWindowed(const Options& o) {
                     fx.sonarOrigin[1] = cam.y;
                     fx.sonarOrigin[2] = cam.z;
                     fx.sonarRadius = 0.01f;
+                    sonarPinged = true;
                 }
+                if (e.key.key == SDLK_F2) speaker.setMuted(!speaker.muted());
                 if (e.key.key == SDLK_F1) {
                     showStats = !showStats;
                     if (!showStats) engine->setOverlayText({});
@@ -660,6 +711,8 @@ int runWindowed(const Options& o) {
             tools.update(*engine, nowSeconds, float(dt), held, usePressed && mouseCaptured);
             usePressed = false;
             detonatePressed = false;
+            soundscape.update(*engine, tools, listenerOf(cam), float(dt), sonarPinged);
+            sonarPinged = false;
         }
 
         if (needResize) {
@@ -765,8 +818,9 @@ int runWindowed(const Options& o) {
                 std::snprintf(l3, sizeof(l3), "AWAKE: LIQUID BRICKS %u  GAS TILES %u  BURNING %u   %s   %uX%u %s",
                               s.activeBricks, s.activeGasTiles, s.fireTiles, lightState, render.width, render.height,
                               swapchain->presentModeName());
-                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  G GAS %s  L LAMP  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
-                              fx.microM > 0.0f ? "ON" : "OFF", fx.gasFog ? "ON" : "OFF");
+                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  G GAS %s  L LAMP  F2 SOUND %s  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
+                              fx.microM > 0.0f ? "ON" : "OFF", fx.gasFog ? "ON" : "OFF",
+                              speaker.isOpen() ? (speaker.muted() ? "OFF" : "ON") : "NONE");
                 const PickResult& pick = engine->pick();
                 char aim[48] = "NOTHING";
                 if (pick.valid) {

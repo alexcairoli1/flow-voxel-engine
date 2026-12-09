@@ -20,6 +20,8 @@ add_executable(fve
     src/engine.cpp
     src/frame_timer.cpp
     src/tools.cpp
+    src/audio.cpp
+    src/soundscape.cpp
 )
 
 target_include_directories(fve PRIVATE src)
