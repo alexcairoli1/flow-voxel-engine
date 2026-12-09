@@ -35,6 +35,9 @@ struct Options {
     int lightIterations = 8;
     int lightConverge = 768;
     int springBudget = 24000;
+    float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
+    float sonarRangeM = 40.0f;
+    float sonarM = 0.0f;     // headless: freeze a sonar pulse at this radius (metres)
     bool hasCamera = false;
     float camera[5] = {};  // x, y, z (metres), yaw, pitch (degrees)
 };
@@ -56,8 +59,11 @@ void printUsage() {
         "  --frames N          frames to run in headless mode (default 120)\n"
         "  --screenshot PATH   save the last headless frame as a .ppm\n"
         "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
-        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Tab release mouse,\n"
-        "          F1 stats overlay, F11 fullscreen, Esc quit\n");
+        "  --micro-m N         radius in metres of real sub-voxel geometry; 0 shades it only (default 12)\n"
+        "  --sonar-range-m N   sonar reach in metres (default 40)\n"
+        "  --sonar-m N         headless: show a sonar pulse frozen at radius N metres from the camera\n"
+        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse,\n"
+        "          M micro-voxels on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n");
 }
 
 Options parseOptions(int argc, char** argv) {
@@ -85,6 +91,9 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--light-iters") o.lightIterations = std::atoi(next());
         else if (a == "--light-converge") o.lightConverge = std::atoi(next());
         else if (a == "--spring-budget") o.springBudget = std::atoi(next());
+        else if (a == "--micro-m") o.microM = float(std::atof(next()));
+        else if (a == "--sonar-range-m") o.sonarRangeM = float(std::atof(next()));
+        else if (a == "--sonar-m") o.sonarM = float(std::atof(next()));
         else if (a == "--camera") {
             // Parse "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
             std::string value = next();
@@ -113,7 +122,20 @@ Options parseOptions(int argc, char** argv) {
     return o;
 }
 
-CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uint32_t h, bool lamp) {
+// Render effects that are not part of the camera, all in metres.
+struct ViewEffects {
+    bool lamp = true;
+    float microM = 12.0f;
+    float sonarOrigin[3] = {};
+    float sonarRadius = 0.0f;  // <= 0: no pulse
+    float sonarRange = 40.0f;
+};
+
+// Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
+// by which point the thermal view has faded out (see march.comp).
+constexpr float kSonarSpeed = 30.0f;  // metres per second
+
+CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uint32_t h, const ViewEffects& fx) {
     CameraState s{};
     s.position[0] = cam.x / voxelSize;
     s.position[1] = cam.y / voxelSize;
@@ -121,7 +143,13 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     cam.basis(s.forward, s.right, s.up);
     s.tanHalfFov = std::tan(cam.fovY * 0.5f);
     s.aspect = float(w) / float(h);
-    s.lamp = lamp;
+    s.lamp = fx.lamp;
+    s.microRadius = fx.microM / voxelSize;
+    for (int i = 0; i < 3; ++i) {
+        s.sonarOrigin[i] = fx.sonarOrigin[i] / voxelSize;
+    }
+    s.sonarRadius = fx.sonarRadius / voxelSize;
+    s.sonarRange = fx.sonarRange / voxelSize;
     return s;
 }
 
@@ -171,6 +199,13 @@ int runHeadless(const Options& o) {
 
     FlyCamera cam;
     placeDefaultCamera(cam, engine, o);
+    ViewEffects fx;
+    fx.microM = o.microM;
+    fx.sonarRange = o.sonarRangeM;
+    fx.sonarRadius = o.sonarM;
+    fx.sonarOrigin[0] = cam.x;
+    fx.sonarOrigin[1] = cam.y;
+    fx.sonarOrigin[2] = cam.z;
 
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = gpu.commandPool();
@@ -199,7 +234,7 @@ int runHeadless(const Options& o) {
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
         const float time = float(frame) / 30.0f;
         engine.recordFrame(cmd, 0,
-                           toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, true), time,
+                           toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, fx), time,
                            1);
         VK_CHECK(vkEndCommandBuffer(cmd));
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -304,7 +339,10 @@ int runWindowed(const Options& o) {
 
     SDL_SetWindowRelativeMouseMode(window, true);
     bool mouseCaptured = true;
-    bool lamp = true;
+    ViewEffects fx;
+    fx.microM = o.microM;
+    fx.sonarRange = o.sonarRangeM;
+    const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
     bool running = true;
@@ -336,7 +374,14 @@ int runWindowed(const Options& o) {
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_ESCAPE) running = false;
-                if (e.key.key == SDLK_L) lamp = !lamp;
+                if (e.key.key == SDLK_L) fx.lamp = !fx.lamp;
+                if (e.key.key == SDLK_M) fx.microM = fx.microM > 0.0f ? 0.0f : (microOn > 0.0f ? microOn : 12.0f);
+                if (e.key.key == SDLK_Q) {
+                    fx.sonarOrigin[0] = cam.x;
+                    fx.sonarOrigin[1] = cam.y;
+                    fx.sonarOrigin[2] = cam.z;
+                    fx.sonarRadius = 0.01f;
+                }
                 if (e.key.key == SDLK_F1) {
                     showStats = !showStats;
                     if (!showStats) engine->setOverlayText({});
@@ -363,6 +408,10 @@ int runWindowed(const Options& o) {
         cam.move(speed * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]),
                  speed * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]),
                  speed * float(keys[SDL_SCANCODE_SPACE] - keys[SDL_SCANCODE_C]));
+        if (fx.sonarRadius > 0.0f) {
+            fx.sonarRadius += kSonarSpeed * float(dt);
+            if (fx.sonarRadius > fx.sonarRange * 1.4f) fx.sonarRadius = 0.0f;
+        }
 
         simAccumulator += dt;
         int ticks = 0;
@@ -408,7 +457,7 @@ int runWindowed(const Options& o) {
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
 
         const float time = float(double(now - start) / double(freq));
-        engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, lamp), time,
+        engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, fx), time,
                             ticks);
 
         VkImage target = swapchain->image(imageIndex);
@@ -480,7 +529,8 @@ int runWindowed(const Options& o) {
                 }
                 std::snprintf(l3, sizeof(l3), "WATER BRICKS AWAKE %u   %s   %uX%u %s", s.activeBricks, lightState,
                               render.width, render.height, swapchain->presentModeName());
-                std::snprintf(l4, sizeof(l4), "F1 STATS  F11 FULLSCREEN  L LAMP  TAB MOUSE  ESC QUIT");
+                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  L LAMP  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
+                              fx.microM > 0.0f ? "ON" : "OFF");
                 engine->setOverlayText({l1, l2, l3, l4});
             }
             timer.resetWindow();

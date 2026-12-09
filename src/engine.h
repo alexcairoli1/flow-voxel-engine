@@ -32,6 +32,14 @@ struct CameraState {
     float tanHalfFov;
     float aspect;
     bool lamp;
+    // Radius in voxels inside which ~20 cm blocks are built from 3x3x3
+    // eroded sub-voxels; beyond it the sub-cells are only shaded. 0 disables.
+    float microRadius;
+    // Sonar pulse: origin in voxel units, shell radius and maximum range in
+    // voxels. radius <= 0 means no pulse. Past the range the reveal fades out.
+    float sonarOrigin[3];
+    float sonarRadius;
+    float sonarRange;
 };
 
 // GPU-side times for the last completed frame, in milliseconds.
@@ -98,7 +106,9 @@ private:
         int32_t dims[4];
         float params[4];
         uint32_t misc[4];
+        float sonar[4];
     };
+    static_assert(sizeof(PushConstants) == 128, "keep push constants within the guaranteed 128 bytes");
 
     void createResources();
     void createPipelines();

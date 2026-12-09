@@ -7,6 +7,17 @@
 // Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
 // only bricks that hold something are walked voxel by voxel (DDA).
 // Lava is the only light in the world; the player carries a head lamp.
+//
+// Micro-voxel look: every 20 cm voxel is a 3x3x3 block of ~6.7 cm sub-voxels.
+// Near the camera (pc.dims.w voxels) the sub-voxels on exposed faces are
+// eroded for real by a second, tiny DDA inside the hit voxel, so edges and
+// corners chip away. Farther out the voxel stays a cube and the same sub-cells
+// are only shaded (grooves, per-cell tint, dark "eroded" cells), fading out as
+// a sub-cell drops below a pixel. The far shading is the LOD of the near one.
+//
+// Sonar: a shell expands from pc.sonar.xyz. Its front outlines voxel edges in
+// cyan; inside it the view switches to a thermal palette driven by the lava
+// light volume (hot rock glows, cold rock goes deep purple).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -31,7 +42,81 @@ struct Hit {
     float waterT;
     vec3 waterNormal;
     float waterDepth;
+    bool micro;     // shaded from real sub-voxel geometry
+    ivec3 cell;     // sub-voxel hit, in sub-voxel units (voxel * 3 + 0..2)
+    bool recessed;  // the visible sub-voxel sits behind an eroded one
 };
+
+const ivec3 FACE_DIRS[6] = ivec3[6](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0), ivec3(0, -1, 0),
+                                    ivec3(0, 0, 1), ivec3(0, 0, -1));
+
+// Bit 2a is the +axis face of voxel v, bit 2a+1 the -axis face; set where
+// the neighbour is open (air or water), so that face can erode.
+uint exposedFaces(ivec3 v) {
+    uint faces = 0u;
+    for (int i = 0; i < 6; ++i) {
+        ivec3 p = v + FACE_DIRS[i];
+        if (inVolume(p) && imageLoad(materialImg, p).r == MAT_AIR) {
+            faces |= 1u << uint(i);
+        }
+    }
+    return faces;
+}
+
+// How many open faces a sub-voxel touches: 0 interior, 1 face, 2 edge, 3 corner.
+int cellExposure(ivec3 s, uint faces) {
+    int e = 0;
+    for (int a = 0; a < 3; ++a) {
+        if (s[a] == 2 && (faces & (1u << uint(2 * a))) != 0u) ++e;
+        if (s[a] == 0 && (faces & (2u << uint(2 * a))) != 0u) ++e;
+    }
+    return e;
+}
+
+// Erosion noise for one sub-voxel: per-cell hash plus a per-voxel bias, so
+// some blocks crumble and their neighbours stay nearly whole.
+float erosionNoise(ivec3 cell) { return 0.65 * hash01(cell) + 0.35 * hash01((cell / 3) + ivec3(911, 0, 0)); }
+
+// Share of exposed sub-voxels removed: faces lose little, corners most.
+float erosionCut(int exposure) { return exposure == 1 ? 0.40 : (exposure == 2 ? 0.62 : 0.82); }
+
+bool cellSolid(ivec3 v, ivec3 s, uint faces) {
+    int e = cellExposure(s, faces);
+    return e == 0 || erosionNoise(v * 3 + s) >= erosionCut(e);
+}
+
+// Second-level DDA through the 3x3x3 sub-voxels of solid voxel v, from where
+// the ray entered it. False if every sub-voxel on the path is eroded, so the
+// ray carries on into the next voxel.
+bool microTrace(vec3 ro, vec3 rd, vec3 invDir, ivec3 stepDir, ivec3 v, float tEnter, vec3 nEnter,
+                inout Hit hit) {
+    uint faces = exposedFaces(v);
+    vec3 local = (ro + rd * tEnter - vec3(v)) * 3.0;
+    ivec3 s = clamp(ivec3(floor(local)), ivec3(0), ivec3(2));
+    vec3 tMax = ((vec3(v * 3 + s) + max(vec3(stepDir), 0.0)) / 3.0 - ro) * invDir;
+    vec3 tDelta = abs(invDir) / 3.0;
+    float t = tEnter;
+    vec3 n = nEnter;
+    for (int i = 0; i < 7; ++i) {
+        if (cellSolid(v, s, faces)) {
+            hit.t = t;
+            hit.normal = n;
+            hit.cell = v * 3 + s;
+            hit.recessed = i > 0 && cellExposure(s, faces) == 0;
+            return true;
+        }
+        int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
+        t = tMax[axis];
+        s[axis] += stepDir[axis];
+        tMax[axis] += tDelta[axis];
+        n = vec3(0.0);
+        n[axis] = -float(stepDir[axis]);
+        if (s[axis] < 0 || s[axis] > 2) {
+            return false;
+        }
+    }
+    return false;
+}
 
 // Keeps every direction component away from zero with its sign intact, so the
 // step direction and 1/d always agree (rays parallel to an axis otherwise leak).
@@ -55,21 +140,19 @@ vec2 boxIntersect(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
     return vec2(max(max(tNear.x, tNear.y), tNear.z), min(min(tFar.x, tFar.y), tFar.z));
 }
 
-Hit trace(vec3 ro, vec3 rd) {
-    Hit hit;
+// Walks the ray from tStart to the first solid voxel, gathering water on the
+// way (water already in hit is kept). rd must have gone through safeDirection.
+// Kept free of the sub-voxel trace on purpose: this loop is the hot path and
+// anything inlined into it costs registers, and so occupancy, for every pixel.
+void trace(vec3 ro, vec3 rd, float tStart, inout Hit hit) {
     hit.solid = false;
-    hit.water = false;
-    hit.waterDepth = 0.0;
-    hit.t = 1e30;
-
-    rd = safeDirection(rd);
     vec3 invDir = 1.0 / rd;
     vec3 dims = vec3(pc.dims.xyz);
     vec2 span = boxIntersect(ro, invDir, vec3(0.0), dims);
-    if (span.y < max(span.x, 0.0)) {
-        return hit;
+    if (span.y < max(span.x, tStart)) {
+        return;
     }
-    float t = max(span.x, 0.0) + 1e-3;
+    float t = max(span.x, tStart) + 1e-3;
     ivec3 stepDir = ivec3(sign(rd));
 
     for (int i = 0; i < MAX_STEPS && t < span.y; ++i) {
@@ -105,10 +188,8 @@ Hit trace(vec3 ro, vec3 rd) {
                 hit.normal = n;
                 hit.material = m;
                 hit.voxel = v;
-                return hit;
-            }
-            uint w = imageLoad(waterA, v).r;
-            if (w >= WATER_VISIBLE) {
+                return;
+            } else if (imageLoad(waterA, v).r >= WATER_VISIBLE) {
                 if (!hit.water) {
                     hit.water = true;
                     hit.waterT = tEnter;
@@ -127,6 +208,37 @@ Hit trace(vec3 ro, vec3 rd) {
         }
         // max() guarantees progress when a ray runs exactly along a cell boundary.
         t = max(tEnter, t + 0.01) + 1e-3;
+    }
+}
+
+Hit traceScene(vec3 ro, vec3 rd) {
+    Hit hit;
+    hit.solid = false;
+    hit.water = false;
+    hit.waterDepth = 0.0;
+    hit.t = 1e30;
+    hit.micro = false;
+    hit.recessed = false;
+    hit.cell = ivec3(0);
+    vec3 invDir = 1.0 / rd;
+    ivec3 stepDir = ivec3(sign(rd));
+    float microRadius = float(pc.dims.w);
+    float tStart = 0.0;
+    // Near voxels are re-traced as sub-voxels. A voxel eroded all the way
+    // through on this ray's path lets the march carry on behind it; after a
+    // few of those the next voxel is taken as a plain cube.
+    for (int k = 0; k < 4; ++k) {
+        trace(ro, rd, tStart, hit);
+        // Per-voxel jitter of the radius keeps the LOD edge from showing as a clean sphere.
+        if (!hit.solid || k == 3 || hit.t >= microRadius * (0.9 + 0.2 * hash01(hit.voxel))) {
+            break;
+        }
+        if (microTrace(ro, rd, invDir, stepDir, hit.voxel, hit.t, hit.normal, hit)) {
+            hit.micro = true;
+            break;
+        }
+        hit.solid = false;
+        tStart = boxExit(ro, invDir, vec3(hit.voxel), vec3(hit.voxel + 1));
     }
     return hit;
 }
@@ -197,6 +309,30 @@ vec2 waterPattern(ivec3 v, vec3 pos, vec3 n, float time) {
     return vec2(ripple, foam);
 }
 
+// Thermal sensor palette, linear HDR: cold deep purple, through magenta and
+// orange, to white-hot.
+vec3 thermalPalette(float x) {
+    const vec3 c0 = vec3(0.008, 0.003, 0.025);
+    const vec3 c1 = vec3(0.045, 0.010, 0.120);
+    const vec3 c2 = vec3(0.300, 0.025, 0.220);
+    const vec3 c3 = vec3(1.600, 0.330, 0.040);
+    const vec3 c4 = vec3(3.600, 2.700, 1.000);
+    x = clamp(x, 0.0, 1.0) * 4.0;
+    if (x < 1.0) return mix(c0, c1, x);
+    if (x < 2.0) return mix(c1, c2, x - 1.0);
+    if (x < 3.0) return mix(c2, c3, x - 2.0);
+    return mix(c3, c4, x - 3.0);
+}
+
+// Distance to the nearest edge of the grid cell that p lies on, measured
+// across the face (the normal axis is ignored). p is in cell units.
+float faceEdgeDistance(vec3 p, vec3 n) {
+    vec3 f = fract(p);
+    vec3 e = min(f, 1.0 - f);
+    vec3 an = abs(n);
+    return min(an.x > 0.5 ? 1.0 : e.x, min(an.y > 0.5 ? 1.0 : e.y, an.z > 0.5 ? 1.0 : e.z));
+}
+
 vec3 tonemap(vec3 x) {
     // ACES fitted (Narkowicz), then gamma 2.2.
     x *= pc.camUp.w;
@@ -217,20 +353,47 @@ void main() {
     vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * tanHalf * aspect + pc.camUp.xyz * ndc.y * tanHalf);
     vec3 ro = pc.camPos.xyz;
 
-    Hit hit = trace(ro, rd);
+    rd = safeDirection(rd);
+    Hit hit = traceScene(ro, rd);
     float time = pc.params.x;
     vec3 colour = vec3(0.0);
     float distT = 4000.0;
+    // Size of one pixel at unit distance, in voxels per voxel of distance.
+    float pixelAngle = 2.0 * pc.camFwd.w / float(size.y);
+    float temperature = 0.0;  // for the sonar's thermal view, 0..1
+    vec3 surfaceNormal = vec3(0.0, 1.0, 0.0);
 
     if (hit.solid) {
         vec3 pos = ro + rd * hit.t;
         distT = hit.t;
+        surfaceNormal = hit.normal;
+        // The sub-voxel under this pixel. Far hits are on the voxel face, so
+        // step half a sub-cell inward to land in the surface layer.
+        ivec3 cell = hit.micro ? hit.cell : clamp(ivec3(floor(pos * 3.0 - hit.normal * 0.5)), hit.voxel * 3,
+                                                  hit.voxel * 3 + 2);
+        // Sub-cell detail fades out as one sub-cell shrinks towards a pixel.
+        float footprint = hit.t * pixelAngle * 3.0 / max(abs(dot(rd, hit.normal)), 0.25);
+        float detail = 1.0 - smoothstep(0.2, 0.6, footprint);
+        float groove = 1.0, cellTint = 1.0, cavity = 1.0;
+        if (detail > 0.0) {
+            float edge = faceEdgeDistance(pos * 3.0, hit.normal);
+            groove = mix(1.0, 0.7 + 0.3 * smoothstep(0.0, 0.1, edge), detail);
+            cellTint = mix(1.0, 0.7 + 0.6 * hash01(cell + ivec3(17, 5, 3)), detail);
+            // Beyond the micro radius eroded sub-cells are not traced; draw them as dark pits.
+            cavity = hit.micro ? (hit.recessed ? 0.5 : 1.0)
+                               : mix(1.0, erosionNoise(cell) < erosionCut(1) ? 0.5 : 1.0, detail);
+        }
+        vec3 lavaLight = sampleLight(pos, hit.normal);
+        temperature = 1.0 - exp(-dot(lavaLight, vec3(0.3, 0.6, 0.1)) * 2.0);
         if (hit.material == MAT_LAVA) {
-            colour = lavaEmission(hit.voxel, time);
+            vec3 e = detail > 0.0 ? mix(lavaEmission(hit.voxel, time), lavaEmission(cell, time), detail)
+                                  : lavaEmission(hit.voxel, time);
+            colour = e * mix(1.0, groove, 0.6);
+            temperature = 0.85 + 0.15 * clamp(e.g / 1.4, 0.0, 1.0);
         } else {
-            vec3 albedo = materialColour(hit.material, hit.voxel);
-            vec3 light = sampleLight(pos, hit.normal) + headLamp(pos, hit.normal, rd, hit.t) + vec3(0.004);
-            colour = albedo * light;
+            vec3 albedo = materialColour(hit.material, hit.voxel) * cellTint;
+            vec3 light = lavaLight + headLamp(pos, hit.normal, rd, hit.t) + vec3(0.004);
+            colour = albedo * light * groove * cavity;
         }
     }
 
@@ -248,12 +411,41 @@ void main() {
         float cover = 0.25 + 0.2 * clamp(pattern.x, 0.0, 1.0);
         colour = mix(colour * absorb * (1.0 - fresnel), surface, cover) + surface * (1.0 - cover) * 0.5;
         distT = hit.waterT;
+        surfaceNormal = hit.waterNormal;
+        // Water reads cool on the thermal view, warmer where lava light reaches it.
+        temperature = 0.15 + 0.5 * (1.0 - exp(-dot(light, vec3(0.3, 0.6, 0.1)) * 3.0));
     }
 
     // Thin dark haze so distance reads in the gloom.
     float metres = distT * pc.params.y;
     float haze = 1.0 - exp(-metres * 0.012);
     colour = mix(colour, vec3(0.004, 0.003, 0.003), haze);
+
+    float sonarRadius = pc.sonar.w;
+    if (sonarRadius > 0.0 && distT < 3999.0) {
+        vec3 p = ro + rd * distT;
+        float d = length(p - pc.sonar.xyz);
+        float range = max(float(pc.misc.x), 1.0);
+        // The thermal view holds until the shell passes its range, then fades.
+        float life = 1.0 - smoothstep(range, range * 1.4, sonarRadius);
+        float front = smoothstep(sonarRadius - 6.0, sonarRadius, d) * (1.0 - smoothstep(sonarRadius, sonarRadius + 0.75, d)) *
+                      (1.0 - smoothstep(range * 0.85, range * 1.1, sonarRadius));
+        float inside = (1.0 - smoothstep(sonarRadius - 1.5, sonarRadius, d)) * life;
+        // Faint grid lingers behind the front for a few metres.
+        float trail = exp(-max(sonarRadius - d, 0.0) * pc.params.y / 1.5) * inside;
+
+        float shape = 0.45 + 0.55 * max(dot(surfaceNormal, -rd), 0.0);
+        colour = mix(colour, thermalPalette(temperature) * shape, inside);
+
+        // Cyan outlines on the 20 cm voxel edges, at least about a pixel wide;
+        // they fade to a flat glow once voxels are only a few pixels across.
+        float voxelFootprint = distT * pixelAngle / max(abs(dot(rd, surfaceNormal)), 0.25);
+        float width = 0.035 + voxelFootprint * 0.75;
+        float line = (1.0 - smoothstep(width * 0.5, width, faceEdgeDistance(p, surfaceNormal))) *
+                     (1.0 - smoothstep(0.25, 0.6, voxelFootprint));
+        vec3 cyan = vec3(0.12, 0.7, 1.25);
+        colour += cyan * (line * (front * 5.0 + trail * 0.35) + front * 0.25);
+    }
 
     imageStore(outputImg, pixel, vec4(tonemap(colour), 1.0));
 }

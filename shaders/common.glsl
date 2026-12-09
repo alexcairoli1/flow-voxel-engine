@@ -6,10 +6,11 @@ layout(push_constant) uniform PushConstants {
     vec4 camFwd;    // xyz: forward; w: tan(fov / 2)
     vec4 camRight;  // xyz: right;   w: aspect ratio
     vec4 camUp;     // xyz: up;      w: exposure
-    ivec4 dims;     // xyz: voxel grid size; w: unused
+    ivec4 dims;     // xyz: voxel grid size; w: spring budget (water), micro-voxel radius in voxels (march)
     vec4 params;    // x: time (s); y: voxel size (m); z: light decay; w: lamp on (0/1)
-    uvec4 misc;     // x: pass; y: parity; z: frame index; w: sim tick
-} pc;
+    uvec4 misc;     // x: pass (water), sonar range in voxels (march); y: parity; z: frame index; w: sim tick
+    vec4 sonar;     // xyz: sonar pulse origin in voxel units; w: shell radius in voxels (<= 0: no pulse)
+} pc;  // 128 bytes, the guaranteed push-constant minimum: keep it there.
 
 const uint MAT_AIR = 0u;
 const uint MAT_ROCK = 1u;

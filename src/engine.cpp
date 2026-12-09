@@ -402,7 +402,13 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     pc.camFwd[3] = camera.tanHalfFov;
     pc.camRight[3] = camera.aspect;
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
+    pc.misc[0] = uint32_t(std::max(0.0f, camera.sonarRange));
     pc.misc[1] = 0;
+    pc.dims[3] = int32_t(std::max(0.0f, camera.microRadius));
+    for (int i = 0; i < 3; ++i) {
+        pc.sonar[i] = camera.sonarOrigin[i];
+    }
+    pc.sonar[3] = camera.sonarRadius;
     dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
     if (overlayLines_ > 0) {
         computeBarrier(cmd);
