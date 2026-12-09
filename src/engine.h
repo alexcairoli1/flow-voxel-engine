@@ -141,6 +141,24 @@ public:
     };
     std::vector<Source> findSources();
 
+    // How much water the world holds and how much of it stands in pools.
+    // Slow: reads the material and water volumes back. For tests.
+    struct WaterStats {
+        double units = 0;          // sum of water amounts (255 = one full cell)
+        uint64_t wetCells = 0;     // cells holding any water
+        uint64_t poolCells = 0;    // nearly full cells resting on rock or on pooled water
+        double poolUnits = 0;      // water in those cells
+        // Biggest pools by 8 m column, largest first: how much pooled water
+        // the column holds and where its centre is, in voxels.
+        struct Pool {
+            double sum[3] = {0, 0, 0};  // centre (weighted sum while counting)
+            double units = 0;
+            int surface[3] = {0, -1, 0};  // highest pooled cell with open air above, in voxels (y -1: none)
+        };
+        std::vector<Pool> pools;
+    };
+    WaterStats waterStats();
+
     // Terrain edits for the next flow tick (at most 64 a tick; more wait).
     void queueEdit(const EditRequest& edit);
     // Charges to draw from the next frame on (at most 16), and whether to

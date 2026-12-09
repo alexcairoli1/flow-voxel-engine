@@ -19,8 +19,9 @@
 //   - lava touching water quenches to basalt;
 //   - water and lava flowing into the same empty cell turn it to basalt;
 //   - thin, still lava crusts to basalt;
-//   - springs and lava vents feed the cell below them; gas vents feed the gas
-//     grid. All sources pause while more bricks than pc.dims.w are awake.
+//   - surface inlets, aquifer seeps and lava vents feed the cell below them;
+//     gas vents feed the gas grid. Sources pause while more bricks than
+//     pc.dims.w are awake (water sources ease off before that).
 // Steam and vent gas go to the gas grid through gasEmit and wake its tile.
 //
 // Material changes (air <-> lava, lava -> basalt) are written in place. A
@@ -60,6 +61,16 @@ layout(binding = 17, std430) buffer GasActiveList { uint gasAwake; };  // last t
 // Gas vents also pause while more than an eighth that many gas tiles are
 // awake (3000 at the default budget), so gas cost stays bounded too.
 bool sourcesOn() { return groupsX < uint(pc.dims.w); }
+// Water sources don't switch off at the budget all at once: they run at full
+// rate up to three quarters of it, then ease off to nothing at the budget, so
+// inlets keep pouring (thinner) instead of the whole map pulsing on and off.
+uint waterSourceScale() {
+    uint budget = uint(pc.dims.w);
+    uint knee = budget - budget / 4u;
+    if (groupsX <= knee) return 256u;
+    if (groupsX >= budget) return 0u;
+    return (budget - groupsX) * 256u / max(budget / 4u, 1u);
+}
 bool ventsOn() { return sourcesOn() && gasAwake < uint(pc.dims.w) / 8u; }
 
 const int TILE = 10;
@@ -238,8 +249,9 @@ void main() {
             } else {
                 uint down = waterFall(t);
                 uint in_ = waterFall(t + UP);
-                if (above == MAT_SPRING) {
-                    in_ = sourcesOn() ? min(SPRING_RATE, WATER_CAP - before) : 0u;
+                if (above == MAT_SPRING || above == MAT_SEEP) {
+                    uint rate = (above == MAT_SPRING ? INLET_RATE : SEEP_RATE) * waterSourceScale() / 256u;
+                    in_ = min(rate, WATER_CAP - before);
                 }
                 result = int(before) - int(down) + int(in_);
                 if (down == 0u && in_ == 0u && isolatedFilm(t)) {

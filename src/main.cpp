@@ -49,6 +49,7 @@ struct Options {
     int lightConverge = 768;
     int springBudget = 12000;
     bool listSources = false;
+    bool waterStats = false;
     bool noFog = false;
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
@@ -77,7 +78,8 @@ void printUsage() {
         "  --vsync             cap to display refresh (default uncapped)\n"
         "  --validation        enable Vulkan validation layers\n"
         "  --headless          render offscreen, no window\n"
-        "  --list-sources      headless: print where springs and vents are, in metres\n"
+        "  --list-sources      headless: print where water inlets, seeps and vents are, in metres\n"
+        "  --water-stats       headless: at the end, print how much water there is and how much stands in pools\n"
         "  --frames N          frames to run in headless mode (default 120)\n"
         "  --screenshot PATH   save the last headless frame as a .ppm\n"
         "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
@@ -145,6 +147,7 @@ Options parseOptions(int argc, char** argv) {
         };
         if (a == "--headless") o.headless = true;
         else if (a == "--list-sources") o.listSources = true;
+        else if (a == "--water-stats") o.waterStats = true;
         else if (a == "--no-fog") o.noFog = true;
         else if (a == "--validation") o.validation = true;
         else if (a == "--vsync") o.vsync = true;
@@ -288,7 +291,7 @@ int runHeadless(const Options& o) {
     printWorld(gpu, engine, o);
     engine.generateWorld();
     if (o.listSources) {
-        const char* names[] = {"", "", "", "", "spring", "", "lava vent", "toxic vent", "explosive vent"};
+        const char* names[] = {"", "", "", "", "inlet", "", "lava vent", "toxic vent", "explosive vent", "seep"};
         const float vs = engine.voxelSize();
         for (const Engine::Source& src : engine.findSources()) {
             std::printf("%-15s %7.1f %7.1f %7.1f\n", names[src.material], src.voxel[0] * vs, src.voxel[1] * vs,
@@ -438,6 +441,24 @@ int runHeadless(const Options& o) {
                         pk.normal[1], pk.normal[2], pk.distance * vs);
         } else {
             std::printf("Crosshair on nothing\n");
+        }
+    }
+    if (o.waterStats) {
+        vkDeviceWaitIdle(gpu.device());
+        const Engine::WaterStats ws = engine.waterStats();
+        const double cell = double(engine.voxelSize()) * engine.voxelSize() * engine.voxelSize();
+        std::printf("Water: %.0f m3 in %llu cells; pooled %.0f m3 (%.0f%%) in %llu still, nearly full cells\n",
+                    ws.units / 255.0 * cell, static_cast<unsigned long long>(ws.wetCells), ws.poolUnits / 255.0 * cell,
+                    ws.units > 0 ? 100.0 * ws.poolUnits / ws.units : 0.0, static_cast<unsigned long long>(ws.poolCells));
+        for (const Engine::WaterStats::Pool& p : ws.pools) {
+            const float vs = engine.voxelSize();
+            std::printf("  pool %6.0f m3, centre at %6.1f %6.1f %6.1f m", p.units / 255.0 * cell, p.sum[0] * vs,
+                        p.sum[1] * vs, p.sum[2] * vs);
+            if (p.surface[1] >= 0) {
+                std::printf(", open surface at %.1f %.1f %.1f m", p.surface[0] * vs, (p.surface[1] + 1) * vs,
+                            p.surface[2] * vs);
+            }
+            std::printf("\n");
         }
     }
     std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),

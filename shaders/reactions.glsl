@@ -6,8 +6,11 @@
 
 // --- Water (20 cm cells) -----------------------------------------------------
 const uint WATER_MIN_SPREAD = 12u;  // thinner water does not spread sideways
-const int WATER_SPREAD_DIV = 5;     // sideways flow = difference / this
-const uint SPRING_RATE = 48u;       // most a spring adds per tick
+const int WATER_SPREAD_DIV = 4;     // sideways flow = difference / this
+// Water enters from above: surface inlets pour, aquifer seeps drip. Most each
+// voxel adds per tick, before the source throttle (liquid_sim.comp).
+const uint INLET_RATE = 255u;
+const uint SEEP_RATE = 24u;
 
 // --- Lava (20 cm cells, same images as water) --------------------------------
 // Viscous: falls slower, needs a thicker layer to spread, spreads slowly.

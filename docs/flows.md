@@ -9,7 +9,7 @@ Gate from the plan: **water meets lava and makes steam; the simulation stays und
 
 | Element | Where it comes from | How it moves | What it does |
 | --- | --- | --- | --- |
-| Water | Springs in upper ceilings | Falls, then levels out sideways (unchanged from Phase 0) | Boils to steam where it touches lava, magma or a lava vent; quenches lava to basalt |
+| Water | From above: surface inlet shafts and aquifer seeps (see [water.md](water.md)) | Falls, then levels out sideways | Boils to steam where it touches lava, magma or a lava vent; quenches lava to basalt |
 | Lava | Pools at the bottom (one flat level, so they start at rest); lava vents in mid-level ceilings | Same rules as water but viscous: falls at most 32/255 a tick, needs a thick layer to spread, spreads slowly | Thin, still lava crusts to basalt; touching water it quenches to basalt; lights its surroundings as it moves |
 | Magma veins | In the rock (were static "lava" in Phase 0) | Never moves | Glows, heats: boils water and ignites gas |
 | Steam | Made by boiling water | Rises about 4 m/s, spreads under ceilings | Condenses away from heat; dims light; drawn as white fog lit by the lava |
@@ -90,7 +90,7 @@ vent's cap and settle; steam always condenses away.
 
 ## Testing tools
 
-- `--list-sources` prints every spring and vent in metres, to aim test cameras.
+- `--list-sources` prints every water inlet, seep and vent in metres, to aim test cameras.
 - `--also-camera x,y,z,yaw,pitch` (repeatable) saves more views of the final headless
   frame, named after `--screenshot` with `_1`, `_2`, ...
 
