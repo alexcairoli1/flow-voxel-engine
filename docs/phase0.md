@@ -110,3 +110,20 @@ Water changes after that run (measured on the software driver at 64 m, 300 frame
 | Thin water (under 12/255) stops spreading; springs capped at 48 per tick | 6,441 | 53 ms |
 | Brick plus border loaded into shared memory once | 6,441 | 54 ms (gain expected on a real GPU only) |
 | Neighbours wake only if water can cross the shared face | 2,680 | 28 ms |
+
+### Optimisation round (4261756), RTX 3070 Laptop, clean GPU
+
+Light stops once settled, springs pause above 24000 awake bricks, two frames in flight.
+Headless runs one water tick every frame; windowed runs ticks at 30 Hz.
+
+| World | Mode | Water ms/tick | Light ms | March ms | GPU total ms | FPS (worst frame) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 m (default) | headless 1440p, settled | 1.68 | 0.01 | 1.59 | 3.28 | |
+| 128 m (gate) | headless 1440p, settled | 0.75 | 0.00 | 1.50 | 2.25 | |
+| 256 m, budget 48000 | headless 1440p, settled | 2.89 | 0.01 | 1.84 | 4.73 | |
+| 256 m (default) | windowed 2560x1440 | ~1.6 | 0.00 | ~1.5 | | 470-566 (worst 4.79 ms) |
+| 128 m (gate) | windowed 2560x1440 | ~1.2 | 0.00 | ~0.3 | | 1885-2016 (worst 3.16 ms) |
+
+Before this round (2f3021f, 256 m): about 69 fps windowed, worst frame 37 ms, light 5-6 ms, water
+3.3 ms and rising with 194k awake bricks. **Gate passed:** the 128 m world runs far above 120 fps at
+1440p with water flowing.
