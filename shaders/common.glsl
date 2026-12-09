@@ -46,6 +46,7 @@ const uint FACE_NEG_Y = 8u;
 const uint FACE_POS_Z = 16u;
 const uint FACE_NEG_Z = 32u;
 const uint CHANGED_BIT = 64u;
+const uint MATERIAL_BIT = 128u;  // liquids: a material changed this tick (light sources need a refresh)
 
 ivec3 brickDims() { return pc.dims.xyz / 8; }
 ivec3 coarseDims() { return pc.dims.xyz / 32; }

@@ -74,7 +74,7 @@ moving neighbour can pass water across their shared face, so still pools and dry
 waterfall cost nothing.
 
 Two rules keep the water cost bounded however long the world runs. Springs pause while more
-bricks are awake than `--spring-budget` (default 24000), so flowing water settles, bricks sleep and
+bricks are awake than `--spring-budget` (default 24000; 12000 since the flows, see flows.md), so flowing water settles, bricks sleep and
 the springs resume. A thin film that no neighbour can spread into dries out by one unit a tick, so it
 stops holding its brick awake. Light only depends on lava, which is static, so propagation stops
 once it has converged; `Engine::invalidateLight()` restarts it after terrain edits.

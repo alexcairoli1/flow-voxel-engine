@@ -72,14 +72,20 @@ comes near. Burning gas adds light; steam and toxic gas dim it.
 
 After the surface is found, `march.comp` walks the ray again through coarse cells flagged
 as holding visible gas (other cells are skipped in one step), sampling the gas volume
-every 3 voxels or more (further out), at most 160 samples. Fog is lit by the lava light
+once per gas cell (4 voxels, more further out, jittered per pixel), at most 128 samples. Fog is lit by the lava light
 volume and the head lamp; flame glows. **G** toggles it, `--no-fog` turns it off headless.
 
 ### Budgets
 
 Sources (springs and lava vents) pause while more than `--spring-budget` liquid bricks
-are awake (24000), as in Phase 0. Gas vents also pause above 3000 awake gas tiles (an
-eighth of that budget). Toxic and explosive gas do not decay, so pockets fill up to the
+are awake. The default is now 12000 (it was 24000): the first RTX 3070 run showed the
+128 m world settling at the old budget, about 24,000 awake bricks and 1.6 ms a tick, and
+main's water alone reaches the same count after about 16 s. The active set overshoots the
+budget by up to a third while flows already under way finish. Gas vents also pause above
+an eighth of the budget in awake gas tiles (1500).
+
+Light sources (emission and openness) are only refreshed for bricks where a material
+changed that tick. Toxic and explosive gas do not decay, so pockets fill up to the
 vent's cap and settle; steam always condenses away.
 
 ## Testing tools
@@ -104,6 +110,14 @@ Good views in the 128 x 64 m world (`--extent-m 128 --height-m 64`) after 300 fr
 - The light only updates near the camera while flows run.
 - Determinism: in-place material writes make lava fronts slightly order-dependent.
 
-## Results
+## Results (RTX 3070 Laptop, 2560x1440 headless, one flow tick per frame)
 
-To fill in from the RTX 3070 run (see the PR).
+First run (4bcf5b7, budget 24000), settled light, ms per tick or frame:
+
+| World | Liquid | Gas | Light | March | GPU total |
+| --- | --- | --- | --- | --- | --- |
+| 256 m | 2.01 | 0.21 | 0.21 | 2.09 (1.84 no fog) | 4.53 |
+| 128 m (gate) | 1.44, rising to 1.6 | 0.20 | 0.22 | 3.08 | 4.93 |
+| 128 x 64 m, steam in view | 0.73 | 0.13 | 0.17 | 2.95 (1.94 no fog) | 3.98 |
+
+Gate missed (1.64 ms at 128 m), from the awake-brick count. After the budget change: see the PR.

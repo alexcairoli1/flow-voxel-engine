@@ -28,9 +28,10 @@
 // which can lose or duplicate a little liquid at a lava front. Accepted: the
 // front is where liquid is being destroyed anyway.
 //
-// Pass 1 also refreshes the brick's occupancy flags and the two light-volume
-// sources (emission and openness) of the 2x2x2 light cells it covers, so lava
-// that moves lights its new surroundings and gas sees new walls.
+// Pass 1 also refreshes the brick's occupancy flags and, when a material
+// changed this tick, the two light-volume sources (emission and openness) of
+// the 2x2x2 light cells it covers, so lava that moves lights its new
+// surroundings and gas sees new walls.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
@@ -68,6 +69,7 @@ shared uint sharedAnyLiquid;
 shared uint sharedAnySolid;
 shared uint sharedFaces;
 shared uint sharedMatChanged;
+shared uint sharedRefreshLight;
 shared uint sharedEmitted;
 shared uint sharedHot[8];
 shared uint sharedAir[8];
@@ -345,12 +347,7 @@ void main() {
                      (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
         if (faces != 0u) atomicOr(sharedFaces, faces);
     }
-    if (pass == 1u) {
-        if (newMat != MAT_AIR) atomicOr(sharedAnySolid, 1u);
-        uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
-        if (isHot(newMat)) atomicAdd(sharedHot[cell], 1u);
-        if (newMat == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
-    }
+    if (pass == 1u && newMat != MAT_AIR) atomicOr(sharedAnySolid, 1u);
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
@@ -366,7 +363,11 @@ void main() {
         }
         if (sharedMatChanged != 0u) {
             atomicAdd(materialChanges, 1u);
+            atomicOr(changed[curOffset + brick], MATERIAL_BIT);
         }
+        // Light sources only change where a material did, in either pass.
+        sharedRefreshLight = (pass == 1u && (sharedMatChanged != 0u ||
+                              (changed[curOffset + brick] & MATERIAL_BIT) != 0u)) ? 1u : 0u;
         if (pass == 1u) {
             ivec3 b = brickCoord(brick);
             uint flags = imageLoad(brickOcc, b).r & OCC_SPRING;
@@ -378,9 +379,17 @@ void main() {
             imageStore(brickOcc, b, uvec4(flags));
         }
     }
+    barrier();
+    if (sharedRefreshLight == 0u) {
+        return;
+    }
+    uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
+    if (isHot(newMat)) atomicAdd(sharedHot[cell], 1u);
+    if (newMat == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
+    barrier();
     // Same rule as light_init.comp: a cell emits if it holds something hot
     // and some air (an exposed surface).
-    if (pass == 1u && gl_LocalInvocationIndex < 8u) {
+    if (gl_LocalInvocationIndex < 8u) {
         uint i = gl_LocalInvocationIndex;
         ivec3 c = (origin >> 2) + ivec3(int(i & 1u), int((i >> 1) & 1u), int(i >> 2));
         float hot = float(sharedHot[i]);

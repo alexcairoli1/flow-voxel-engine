@@ -36,7 +36,7 @@ struct Options {
     float renderScale = 1.0f;
     int lightIterations = 8;
     int lightConverge = 768;
-    int springBudget = 24000;
+    int springBudget = 12000;
     bool listSources = false;
     bool noFog = false;
     float lightWindowM = 76.8f;
@@ -59,7 +59,7 @@ void printUsage() {
         "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
         "  --light-iters N     light propagation steps per frame while converging (default 8)\n"
         "  --light-converge N  light steps after a change before light stops updating (default 768)\n"
-        "  --spring-budget N   springs and vents pause while more liquid bricks than this are awake (default 24000)\n"
+        "  --spring-budget N   springs and vents pause while more liquid bricks than this are awake (default 12000)\n"
         "  --light-window-m N  size of the light update cube around the camera while flows change light (default 77)\n"
         "  --vsync             cap to display refresh (default uncapped)\n"
         "  --validation        enable Vulkan validation layers\n"

@@ -20,7 +20,7 @@ struct EngineConfig {
     // Sources (springs, lava and gas vents) pause while more liquid bricks
     // than this are awake, so the flow cost stays bounded however long the
     // world runs. 0 disables sources.
-    uint32_t springBrickBudget = 24000;
+    uint32_t springBrickBudget = 12000;
     // While flows change the light (lava moving, gas burning or drifting),
     // light propagation runs in a cube of this many light cells (4 voxels
     // each) around the camera, this many steps a frame (kept even).
