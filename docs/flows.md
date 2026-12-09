@@ -120,4 +120,17 @@ First run (4bcf5b7, budget 24000), settled light, ms per tick or frame:
 | 128 m (gate) | 1.44, rising to 1.6 | 0.20 | 0.22 | 3.08 | 4.93 |
 | 128 x 64 m, steam in view | 0.73 | 0.13 | 0.17 | 2.95 (1.94 no fog) | 3.98 |
 
-Gate missed (1.64 ms at 128 m), from the awake-brick count. After the budget change: see the PR.
+Gate missed (1.64 ms at 128 m), from the awake-brick count.
+
+After the budget change (8a731df, budget 12000), settled light:
+
+| World | Liquid | Gas | Liquid + gas | Light | March | GPU total |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 m, 600 frames | 1.15 | 0.08 | 1.23 | 0.21 | 1.97 | 3.42 |
+| 128 m (gate), 900 frames | 0.85 | 0.12 | **0.97** | 0.21 | 2.47 | 3.67 |
+| 128 x 64 m, steam in view | 0.72 | 0.13 | 0.85 | 0.17 | 2.74 (1.96 no fog) | 3.75 |
+
+**Gate passed:** water meets lava and makes steam, and the simulation is under 1.5 ms
+(0.97 ms at 128 m, steady from about 4 s to 30 s). At 256 m the liquid cost cycles between
+about 0.9 and 1.25 ms as sources pause and resume. Looking into thick steam the fog still
+adds about 0.8 ms to the march: the next thing to optimise if it matters in play.
