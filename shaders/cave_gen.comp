@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "noise.glsl"
+
+// Fills the voxel volume with a cave system: large chambers, worm tunnels,
+// a spawn chamber in the centre, lava pools at the bottom, lava veins in the
+// walls and a few water springs in the ceilings.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(binding = 0, r8ui) uniform writeonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform writeonly uimage3D waterA;
+layout(binding = 2, r8ui) uniform writeonly uimage3D waterB;
+
+bool isAir(ivec3 p) {
+    float vs = pc.params.y;
+    vec3 w = vec3(p) * vs;
+    vec3 ext = vec3(pc.dims.xyz) * vs;
+
+    float border = min(min(w.x, ext.x - w.x), min(min(w.y, ext.y - w.y), min(w.z, ext.z - w.z)));
+    if (border < 2.0) {
+        return false;
+    }
+
+    // Chambers: low-frequency density, squashed vertically so caverns are wide.
+    float chambers = fbm(w * vec3(1.0, 1.6, 1.0) / 30.0, 4);
+    // Tunnels: where two noise fields are both near zero, a winding tube forms.
+    float t1 = snoise(w / 16.0 + vec3(11.3, 0.0, 0.0));
+    float t2 = snoise(w / 16.0 + vec3(-7.1, 3.3, 5.5));
+    bool tunnel = abs(t1) < 0.08 && abs(t2) < 0.08;
+
+    vec3 centre = ext * 0.5;
+    bool spawn = length((w - centre) * vec3(1.0, 1.5, 1.0)) < 7.0;
+
+    return chambers > 0.16 || tunnel || spawn;
+}
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    if (!inVolume(p)) {
+        return;
+    }
+    float vs = pc.params.y;
+    vec3 w = vec3(p) * vs;
+    vec3 ext = vec3(pc.dims.xyz) * vs;
+
+    uint mat = MAT_AIR;
+    if (isAir(p)) {
+        // Lava pools fill the lowest air.
+        if (w.y < ext.y * 0.2 + 1.5 * snoise(w / 12.0)) {
+            mat = MAT_LAVA;
+        }
+    } else {
+        mat = MAT_ROCK;
+        float vein = snoise(w / 9.0 + vec3(3.7, 1.1, 8.2));
+        if (abs(vein) < 0.018 && w.y < ext.y * 0.45) {
+            mat = MAT_LAVA;
+        } else if (w.y < ext.y * 0.32 + 4.0 * snoise(w / 18.0)) {
+            mat = MAT_BASALT;
+        }
+        // Springs: on a sparse grid of columns, in ceilings of the upper half.
+        bool column = (p.x % 48) == 24 && (p.z % 48) == 24;
+        if (column && w.y > ext.y * 0.45 && isAir(p - ivec3(0, 1, 0))) {
+            mat = MAT_SPRING;
+        }
+    }
+
+    imageStore(materialImg, p, uvec4(mat));
+    imageStore(waterA, p, uvec4(0u));
+    imageStore(waterB, p, uvec4(0u));
+}

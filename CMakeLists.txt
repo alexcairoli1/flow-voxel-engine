@@ -7,25 +7,54 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Vulkan REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
-find_package(glm CONFIG REQUIRED)
-find_package(Tracy CONFIG REQUIRED)
+find_package(Tracy CONFIG QUIET)
 
-option(FVE_PROFILE "Enable Tracy profiling" ON)
+find_program(GLSLC glslc HINTS "$ENV{VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/Bin" REQUIRED)
+
+option(FVE_PROFILE "Enable Tracy profiling when Tracy is available" ON)
 
 add_executable(fve
     src/main.cpp
+    src/gpu.cpp
+    src/swapchain.cpp
+    src/engine.cpp
     src/frame_timer.cpp
 )
 
 target_include_directories(fve PRIVATE src)
-target_link_libraries(fve PRIVATE Vulkan::Vulkan SDL3::SDL3 glm::glm Tracy::TracyClient)
+target_link_libraries(fve PRIVATE Vulkan::Vulkan SDL3::SDL3)
 
-if(FVE_PROFILE)
-    target_compile_definitions(fve PRIVATE TRACY_ENABLE)
+if(FVE_PROFILE AND Tracy_FOUND)
+    target_link_libraries(fve PRIVATE Tracy::TracyClient)
+    target_compile_definitions(fve PRIVATE FVE_TRACY TRACY_ENABLE)
 endif()
 
 if(MSVC)
     target_compile_options(fve PRIVATE /W4 /permissive-)
 else()
-    target_compile_options(fve PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(fve PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 endif()
+
+# Compile every compute shader to SPIR-V.
+file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/shaders/*.comp")
+file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/shaders/*.glsl")
+set(SHADER_OUTPUTS "")
+foreach(SHADER ${SHADER_SOURCES})
+    get_filename_component(NAME ${SHADER} NAME)
+    set(OUT "${CMAKE_BINARY_DIR}/shaders/${NAME}.spv")
+    add_custom_command(
+        OUTPUT ${OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
+        COMMAND ${GLSLC} -O --target-env=vulkan1.3 -I "${CMAKE_SOURCE_DIR}/shaders" ${SHADER} -o ${OUT}
+        DEPENDS ${SHADER} ${SHADER_INCLUDES}
+        COMMENT "Compiling shader ${NAME}"
+        VERBATIM)
+    list(APPEND SHADER_OUTPUTS ${OUT})
+endforeach()
+add_custom_target(fve_shaders DEPENDS ${SHADER_OUTPUTS})
+add_dependencies(fve fve_shaders)
+
+# Multi-config generators (Visual Studio) put the exe in a Release/ subfolder:
+# copy the compiled shaders next to it.
+add_custom_command(TARGET fve POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/shaders" "$<TARGET_FILE_DIR:fve>/shaders")

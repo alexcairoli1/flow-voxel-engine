@@ -4,18 +4,38 @@ Goal: prove the renderer and a simple flow simulation fit the frame budget befor
 
 ## Deliverables
 
-- [x] Repository, CMake and vcpkg setup, a window with a frame timer
-- [ ] Vulkan device, swapchain and a clear-screen pass
-- [ ] Tracy CPU and GPU zones around every pass
-- [ ] Generate one 128 m cave on the GPU (3D noise), stored as 8x8x8 voxel bricks
-- [ ] Brick ray marching (DDA) with occupancy mips for empty-space skipping
-- [ ] Lava as emissive voxels, the only light source
-- [ ] Water-only cellular simulation at a fixed 30 Hz tick, sleeping bricks skipped
-- [ ] Fly camera
+- [x] Repository, CMake and vcpkg setup
+- [x] Vulkan 1.3 device, swapchain, uncapped present mode for measuring
+- [x] Tracy CPU zones (when built with vcpkg); GPU timestamps per pass in the title bar
+- [x] Generate a cave on the GPU (3D simplex noise): chambers, worm tunnels, a spawn chamber, lava pools, lava veins, water springs
+- [x] Occupancy for skipping: one flag per 8x8x8 brick and per 32x32x32 coarse cell
+- [x] Hierarchical ray marching (skip empty coarse cells and bricks, voxel DDA inside occupied bricks)
+- [x] Lava as the only light, spread by a light-propagation volume at 1/4 resolution; player head lamp
+- [x] Water: cellular simulation at a fixed 30 Hz tick, only in active bricks (indirect dispatch); boils away on lava
+- [x] Fly camera
+- [ ] Measure on the target GPU and fill in Results below
+- [ ] Decide the voxel size (5, 10 or 20 cm)
 
 ## Gate
 
 128 m cave at 120 fps (8.3 ms), 1440p, RTX 3070-class GPU, with water flowing.
+
+## How to measure
+
+Build in Release (see the README), then run from the build folder:
+
+```powershell
+.\fve.exe                                     # 128 m at 20 cm (640^3 voxels), 2560x1440 window
+.\fve.exe --voxel-cm 10 --extent-m 64         # 10 cm voxels, 64 m world (same voxel count)
+.\fve.exe --render-scale 0.5                  # half-resolution rendering, upscaled
+.\fve.exe --headless --frames 300             # offscreen benchmark, prints average pass times
+```
+
+The title bar shows fps, frame time (average and worst in the last half second), GPU time for the
+simulation, light and ray-march passes, and how many water bricks are active. Fly to a few places
+(a big chamber, near a waterfall, over a lava pool) and note the numbers.
+
+Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Tab release the mouse, Esc quit.
 
 ## Frame budget (guess, to be measured)
 
@@ -27,12 +47,37 @@ Goal: prove the renderer and a simple flow simulation fit the frame budget befor
 | Edits, uploads, streaming | 0.5 ms |
 | Post and UI | 0.8 ms |
 
-## Questions this phase answers
+## How it works
 
-- Voxel size: 5, 10 or 20 cm?
-- Does ray marching hold 120 fps, or is greedy meshing needed for distant terrain?
-- What does the water simulation cost per active brick?
+All voxel data lives in dense 3D images on the GPU for this spike. At 20 cm and 128 m that is
+640^3 voxels: material (1 byte), water A and B (1 byte each), about 0.8 GB in total. Sparse bricks,
+needed for 10 cm voxels at full size, come in Phase 1.
+
+| Pass | Shader | Runs |
+| --- | --- | --- |
+| Cave generation | `cave_gen.comp` | once |
+| Brick and coarse occupancy | `occupancy_brick.comp`, `occupancy_coarse.comp` | once (and after edits, later) |
+| Light sources | `light_init.comp` | once |
+| Water active list | `water_list.comp` | each 30 Hz tick |
+| Water flow (fall, then spread) | `water_sim.comp` | each tick, 2 passes, indirect |
+| Light propagation | `light_propagate.comp` | 8 iterations per frame |
+| Ray march and shade | `march.comp` | per frame |
+
+Water moves as flows between pairs of cells computed from the previous state, so each pass is
+conservative and needs no atomics. A brick sleeps when neither it nor its neighbours moved water
+last tick, so still pools cost nothing.
+
+## Known limits (accepted for the spike)
+
+- One queue: simulation and rendering do not overlap yet (async compute is planned).
+- One frame in flight, so CPU and GPU do not overlap.
+- Water crossing into a sleeping brick in the same tick that a neighbour wakes can lose a little water.
+- No temporal denoise or upscaler yet; `--render-scale` uses a plain bilinear blit.
 
 ## Results
 
 _Fill in measured frame times here when the gate is tested._
+
+| GPU | Voxel size | Extent | Resolution | Sim ms | Light ms | March ms | fps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| | | | | | | | |

@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// One invocation per brick. A brick simulates this tick if it, or one of its
+// six neighbours, had any water movement last tick, or if it holds a spring.
+// Active bricks are appended to a list that drives an indirect dispatch, so a
+// still lake or dry rock costs nothing.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
+layout(binding = 9, std430) buffer Changed { uint changed[]; };
+layout(binding = 10, std430) buffer ActiveList {
+    uint groupsX;
+    uint groupsY;
+    uint groupsZ;
+    uint pad;
+    uint bricks[];
+};
+
+bool changedLastTick(ivec3 b) {
+    if (any(lessThan(b, ivec3(0))) || any(greaterThanEqual(b, brickDims()))) {
+        return false;
+    }
+    uint prevOffset = pc.misc.y * uint(brickDims().x * brickDims().y * brickDims().z);
+    return changed[prevOffset + brickIndex(b)] != 0u;
+}
+
+void main() {
+    ivec3 b = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(b, brickDims()))) {
+        return;
+    }
+    bool isActive = (imageLoad(brickOcc, b).r & OCC_SPRING) != 0u || changedLastTick(b) ||
+                  changedLastTick(b + ivec3(1, 0, 0)) || changedLastTick(b - ivec3(1, 0, 0)) ||
+                  changedLastTick(b + ivec3(0, 1, 0)) || changedLastTick(b - ivec3(0, 1, 0)) ||
+                  changedLastTick(b + ivec3(0, 0, 1)) || changedLastTick(b - ivec3(0, 0, 1));
+    if (isActive) {
+        uint slot = atomicAdd(groupsX, 1u);
+        bricks[slot] = brickIndex(b);
+    }
+}

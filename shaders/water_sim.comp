@@ -1,0 +1,126 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Cellular water, one workgroup per active 8x8x8 brick.
+//
+// Every move is computed as a flow between a PAIR of cells from the old state
+// only, and both cells of the pair compute the same number. That makes each
+// pass conservative and race-free without atomics:
+//   pass 0 (vertical):   waterA -> waterB, water falls into the cell below.
+//   pass 1 (horizontal): waterB -> waterA, water levels out sideways.
+// Lava under water boils it away (steam arrives in Phase 2); springs refill.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform uimage3D waterA;
+layout(binding = 2, r8ui) uniform uimage3D waterB;
+layout(binding = 3, r8ui) uniform uimage3D brickOcc;
+layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
+layout(binding = 9, std430) buffer Changed { uint changed[]; };
+layout(binding = 10, std430) buffer ActiveList {
+    uint groupsX;
+    uint groupsY;
+    uint groupsZ;
+    uint pad;
+    uint bricks[];
+};
+
+shared uint sharedActivity;
+shared uint sharedAnyWater;
+
+uint mat(ivec3 p) { return inVolume(p) ? imageLoad(materialImg, p).r : MAT_ROCK; }
+bool open(ivec3 p) { return mat(p) == MAT_AIR; }
+
+uint water(ivec3 p) {
+    if (!inVolume(p)) return 0u;
+    return pc.misc.x == 0u ? imageLoad(waterA, p).r : imageLoad(waterB, p).r;
+}
+
+// Flow from an upper cell into the cell below it.
+uint fallFlow(ivec3 upper) {
+    ivec3 lower = upper - ivec3(0, 1, 0);
+    if (!open(upper) || !open(lower)) return 0u;
+    return min(water(upper), WATER_CAP - water(lower));
+}
+
+// A cell can spread sideways if it rests on something.
+bool supported(ivec3 p) {
+    ivec3 below = p - ivec3(0, 1, 0);
+    return !open(below) || water(below) >= WATER_CAP - 4u;
+}
+
+// Antisymmetric sideways flow from a to b (integer division truncates
+// toward zero, so flow(a, b) == -flow(b, a)).
+int sideFlow(ivec3 a, ivec3 b) {
+    if (!open(a) || !open(b)) return 0;
+    if (!supported(a) && !supported(b)) return 0;
+    return (int(water(a)) - int(water(b))) / 5;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sharedActivity = 0u;
+        sharedAnyWater = 0u;
+    }
+    barrier();
+
+    uint brick = bricks[gl_WorkGroupID.x];
+    ivec3 p = brickCoord(brick) * 8 + ivec3(gl_LocalInvocationID);
+    uint pass = pc.misc.x;
+
+    uint before = water(p);
+    int result = 0;
+    bool moved = false;
+
+    if (open(p)) {
+        if (pass == 0u) {
+            uint down = fallFlow(p);
+            uint in_ = fallFlow(p + ivec3(0, 1, 0));
+            if (mat(p + ivec3(0, 1, 0)) == MAT_SPRING) {
+                in_ = WATER_CAP - before; // springs keep the cell under them full
+            }
+            result = int(before) - int(down) + int(in_);
+            if (mat(p - ivec3(0, 1, 0)) == MAT_LAVA && result > 0) {
+                result -= min(result, 24); // boils off on lava
+                moved = true;
+            }
+            moved = moved || down != 0u || in_ != 0u;
+        } else {
+            int f = sideFlow(p, p + ivec3(1, 0, 0)) + sideFlow(p, p - ivec3(1, 0, 0)) +
+                    sideFlow(p, p + ivec3(0, 0, 1)) + sideFlow(p, p - ivec3(0, 0, 1));
+            result = int(before) - f;
+            moved = sideFlow(p, p + ivec3(1, 0, 0)) != 0 || sideFlow(p, p - ivec3(1, 0, 0)) != 0 ||
+                    sideFlow(p, p + ivec3(0, 0, 1)) != 0 || sideFlow(p, p - ivec3(0, 0, 1)) != 0;
+        }
+    }
+    uint after = uint(clamp(result, 0, int(WATER_CAP)));
+
+    if (pass == 0u) {
+        imageStore(waterB, p, uvec4(after));
+    } else {
+        imageStore(waterA, p, uvec4(after));
+    }
+
+    if (moved || after != before) atomicOr(sharedActivity, 1u);
+    if (after != 0u) atomicOr(sharedAnyWater, 1u);
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u) {
+        uint bricksTotal = uint(brickDims().x * brickDims().y * brickDims().z);
+        uint curOffset = (1u - pc.misc.y) * bricksTotal;
+        if (sharedActivity != 0u) {
+            changed[curOffset + brick] = 1u;
+        }
+        if (pass == 1u) {
+            ivec3 b = brickCoord(brick);
+            uint flags = imageLoad(brickOcc, b).r & ~OCC_WATER;
+            if (sharedAnyWater != 0u) {
+                flags |= OCC_WATER;
+                imageAtomicOr(coarseOcc, b / 4, OCC_WATER);
+            }
+            imageStore(brickOcc, b, uvec4(flags));
+        }
+    }
+}
