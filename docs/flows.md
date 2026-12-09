@@ -101,8 +101,8 @@ Good views in the 128 x 64 m world (`--extent-m 128 --height-m 64`) after 300 fr
 ## Known limits
 
 - Steam condenses into nothing rather than back into water.
-- Burning gas does not yet carve rock or push other fluids (the plan's explosion front):
-  that comes with edits and explosives.
+- Burning gas does not push other fluids. (Dense burning gas now blows out rock; see
+  [digging.md](digging.md).)
 - Lava cells draw as full blocks whatever their amount, so a thin flow looks chunky
   until it crusts.
 - Gas cells are 80 cm, so a gas pocket's edge follows the rock only roughly, and a crack

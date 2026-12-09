@@ -1,0 +1,158 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "reactions.glsl"
+#include "edits.glsl"
+
+// Terrain edits, one workgroup per edit, run at the start of a flow tick
+// before the liquids are listed:
+//   pc.misc.x == 0: the player's edits for this frame (cpuEdits, direct dispatch)
+//   pc.misc.x == 1: blasts asked for by burning gas last tick (blasts, indirect)
+//
+// Every kind carves a ragged sphere: rock and basalt become air. Blasts also
+// free magma as full lava cells, boil water in the crater to steam, set the
+// air alight out to BLAST_FIRE_REACH times the radius (so explosive gas there
+// goes up and charges there go off) and raise dust. Sources (springs and
+// vents) are never destroyed.
+//
+// Afterwards the edit refreshes the light sources and openness of the light
+// cells it touched (the same rule as light_init.comp), and wakes the liquid
+// bricks and gas tiles around it, so water, lava and gas next to the new
+// space start moving into it on this very tick.
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0, r8ui) uniform uimage3D materialImg;
+layout(binding = 1, r8ui) uniform uimage3D waterA;
+layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
+layout(binding = 9, std430) buffer Changed { uint changed[]; };
+layout(binding = 13, rgba8) uniform image3D gasA;
+layout(binding = 15, r32ui) uniform uimage3D gasEmit;
+layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
+
+shared uint sharedChanged;
+
+ivec3 boxCoord(uint i, ivec3 size) { return ivec3(int(i) % size.x, (int(i) / size.x) % size.y, int(i) / (size.x * size.y)); }
+
+void main() {
+    Edit e;
+    if (pc.misc.x == 0u) {
+        e = cpuEdits[gl_WorkGroupID.x];
+    } else {
+        if (gl_WorkGroupID.x >= min(blastCount, MAX_GAS_BLASTS)) return;
+        e = blasts[gl_WorkGroupID.x];
+    }
+    const uint lid = gl_LocalInvocationIndex;
+    const vec3 c = e.posRadius.xyz;
+    const float r = e.posRadius.w;
+    const uint kind = e.info.x;
+    const uint seed = e.info.y;
+    const uint chance = e.info.z;
+    const bool blast = kind != EDIT_DIG;
+    if (lid == 0u) sharedChanged = 0u;
+
+    // Voxels the edit can touch (the ragged edge reaches at most 1.14 r).
+    const float reachV = r * 1.15 + 1.0;
+    ivec3 lo = max(ivec3(floor(c - reachV)), ivec3(0));
+    ivec3 hi = min(ivec3(ceil(c + reachV)), pc.dims.xyz - 1);
+    ivec3 size = hi - lo + 1;
+    if (any(lessThanEqual(size, ivec3(0)))) return;
+    barrier();
+
+    const ivec3 seedOffset = ivec3(int(seed & 1023u), int((seed >> 10) & 1023u), int((seed >> 20) & 1023u));
+    uint count = uint(size.x * size.y * size.z);
+    for (uint i = lid; i < count; i += 256u) {
+        ivec3 p = lo + boxCoord(i, size);
+        vec3 d = vec3(p) + 0.5 - c;
+        // Ragged edge: lumps two voxels across plus per-voxel grit.
+        float edge = r * (0.80 + 0.24 * hash01((p >> 1) + seedOffset) + 0.10 * hash01(p + seedOffset.zxy));
+        if (dot(d, d) > edge * edge) continue;
+        if (chance < 255u && (hash3(uvec3(p + seedOffset)) & 255u) >= chance) continue;
+        uint m = imageLoad(materialImg, p).r;
+        uint newMat = m;
+        if (m == MAT_ROCK || m == MAT_BASALT) {
+            newMat = MAT_AIR;
+        } else if (blast && m == MAT_MAGMA) {
+            newMat = MAT_LAVA;
+            imageStore(waterA, p, uvec4(WATER_CAP));
+        } else if (blast && m == MAT_AIR) {
+            uint w = imageLoad(waterA, p).r;
+            if (w != 0u) {
+                imageStore(waterA, p, uvec4(0u));
+                imageAtomicAdd(gasEmit, p >> 2, min(w / 8u + 1u, 6u) << EMIT_STEAM_SHIFT);
+                sharedChanged = 1u;
+            }
+        }
+        if (newMat != m) {
+            imageStore(materialImg, p, uvec4(newMat));
+            sharedChanged = 1u;
+        }
+    }
+    memoryBarrierImage();
+    barrier();
+
+    // Fire and dust in the gas grid (cells of 4 voxels).
+    float fireR = blast ? (kind == EDIT_BLAST ? r * BLAST_FIRE_REACH : r * 1.2) : 0.0;
+    ivec3 gd = gasDims();
+    ivec3 glo = max(ivec3(floor((c - fireR) / 4.0)), ivec3(0));
+    ivec3 ghi = min(ivec3(floor((c + fireR) / 4.0)), gd - 1);
+    if (blast) {
+        ivec3 gsize = ghi - glo + 1;
+        uint gcount = uint(gsize.x * gsize.y * gsize.z);
+        for (uint i = lid; i < gcount; i += 256u) {
+            ivec3 q = glo + boxCoord(i, gsize);
+            vec3 d = vec3(q) * 4.0 + 2.0 - c;
+            float dd = dot(d, d);
+            if (dd > fireR * fireR) continue;
+            vec4 g = imageLoad(gasA, q);
+            g.a = 1.0;
+            if (kind == EDIT_BLAST && dd < r * r) g.r = min(1.0, g.r + float(BLAST_DUST) / 255.0);
+            imageStore(gasA, q, g);
+        }
+    }
+
+    // Light sources and openness of the touched light cells.
+    if (sharedChanged != 0u) {
+        ivec3 llo = lo >> 2;
+        ivec3 lsize = (hi >> 2) - llo + 1;
+        uint lcount = uint(lsize.x * lsize.y * lsize.z);
+        for (uint i = lid; i < lcount; i += 256u) {
+            ivec3 lc = llo + boxCoord(i, lsize);
+            int hot = 0;
+            int air = 0;
+            for (int z = 0; z < 4; ++z) {
+                for (int y = 0; y < 4; ++y) {
+                    for (int x = 0; x < 4; ++x) {
+                        uint m = imageLoad(materialImg, lc * 4 + ivec3(x, y, z)).r;
+                        if (isHot(m)) hot++;
+                        if (m == MAT_AIR) air++;
+                    }
+                }
+            }
+            float exposed = (hot > 0 && air > 0) ? 1.0 : 0.0;
+            imageStore(lightInit, lc, vec4(LAVA_LIGHT * float(hot) / 64.0 * exposed, float(air) / 64.0));
+        }
+    }
+
+    // Wake the liquid bricks and gas tiles around the edit for this tick's
+    // lists (they read the half selected by pc.misc.y). Waking a brick also
+    // wakes its neighbours that hold liquid, through the face bits.
+    if (sharedChanged != 0u || blast) {
+        ivec3 bd = brickDims();
+        ivec3 blo = max((lo - 1) >> 3, ivec3(0));
+        ivec3 bsize = min((hi + 1) >> 3, bd - 1) - blo + 1;
+        uint bcount = uint(bsize.x * bsize.y * bsize.z);
+        uint bricksTotal = uint(bd.x * bd.y * bd.z);
+        for (uint i = lid; i < bcount; i += 256u) {
+            atomicOr(changed[pc.misc.y * bricksTotal + brickIndex(blo + boxCoord(i, bsize))], CHANGED_BIT | 63u);
+        }
+        ivec3 td = gasTileDims();
+        ivec3 tlo = min(glo, lo >> 2) >> 3;
+        ivec3 tsize = (max(ghi, hi >> 2) >> 3) - tlo + 1;
+        uint tcount = uint(tsize.x * tsize.y * tsize.z);
+        uint tilesTotal = uint(td.x * td.y * td.z);
+        for (uint i = lid; i < tcount; i += 256u) {
+            atomicOr(gasChanged[pc.misc.y * tilesTotal + gasTileIndex(tlo + boxCoord(i, tsize))], CHANGED_BIT | 63u);
+        }
+    }
+}

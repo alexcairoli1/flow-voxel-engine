@@ -54,3 +54,18 @@ const uint IGNITE_NEIGHBOUR_FIRE = 96u;
 const uint BURN_RATE = 96u;
 const uint FIRE_DECAY = 40u;
 const uint SMOKE_PER_BURN_DIV = 3u;  // burnt gas leaves some vapour behind
+
+// --- Digging and blasting -----------------------------------------------------
+// Explosive gas burning this much in one tick (dense gas) blows out rock, 1 in
+// N cells per tick, as a blast of radius GAS_BLAST_MIN_R + burnt * GAS_BLAST_R_PER.
+const uint GAS_BLAST_MIN_BURN = 64u;
+const uint GAS_BLAST_CHANCE = 6u;
+const float GAS_BLAST_MIN_R = 2.5;      // voxels
+const float GAS_BLAST_R_PER = 1.0 / 48.0;
+// Chance (of 255) that a gas blast breaks a rock voxel inside its radius: gas
+// cracks and enlarges a pocket rather than cratering it.
+const uint GAS_BLAST_BREAK = 150u;
+// Charges: the blast sets the air alight this far out (times its radius) and
+// raises this much dust (drawn with the steam).
+const float BLAST_FIRE_REACH = 1.6;
+const uint BLAST_DUST = 90u;

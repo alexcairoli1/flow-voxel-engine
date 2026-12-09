@@ -19,6 +19,7 @@ add_executable(fve
     src/swapchain.cpp
     src/engine.cpp
     src/frame_timer.cpp
+    src/tools.cpp
 )
 
 target_include_directories(fve PRIVATE src)

@@ -60,9 +60,39 @@ struct FrameStats {
     uint32_t activeGasTiles = 0;   // gas tiles awake last tick
     uint32_t materialChanges = 0;  // bricks where lava moved, cooled or crusted last tick
     uint32_t fireTiles = 0;        // gas tiles with flame last tick
+    uint32_t gasBlasts = 0;        // rock blasts asked for by burning gas last tick
+    float firstGasBlast[4] = {};   // the first of them: centre and radius in voxels
     bool lightWindow = false;      // light updating around the camera
     int simTicks = 0;
     int lightStepsLeft = 0;  // 0 once the light volume has converged
+};
+
+// A change to the terrain, carried out on the GPU at the start of the next
+// flow tick. Positions and sizes are in voxels.
+struct EditRequest {
+    enum Kind : uint32_t { Dig = 0, Blast = 1 };  // matches EDIT_* in common.glsl
+    Kind kind = Dig;
+    float centre[3] = {};
+    float radius = 1.0f;
+    // Share of the voxels inside the radius removed this time, 1..255 (255:
+    // all). The drill takes small bites so it advances steadily.
+    uint32_t chance = 255;
+};
+
+// A placed charge, for drawing and for watching whether fire reaches it.
+struct ChargeView {
+    int id = 0;
+    float centre[3] = {};  // voxels
+    float blink = 0.0f;    // brightness of its light, 0..1
+};
+
+// What the centre of the screen looked at, a frame or two ago.
+struct PickResult {
+    bool valid = false;  // false: nothing solid along the ray
+    uint32_t material = 0;
+    float position[3] = {};  // voxels
+    float normal[3] = {};
+    float distance = 0.0f;  // voxels
 };
 
 // Owns the voxel world on the GPU and records every compute pass:
@@ -111,6 +141,17 @@ public:
     };
     std::vector<Source> findSources();
 
+    // Terrain edits for the next flow tick (at most 64 a tick; more wait).
+    void queueEdit(const EditRequest& edit);
+    // Charges to draw from the next frame on (at most 16), and whether to
+    // draw the crosshair. Each frame also reads back how much fire is in the
+    // gas cell of each charge; see chargeFire().
+    void setCharges(const std::vector<ChargeView>& charges, bool crosshair);
+    const PickResult& pick() const { return pick_; }
+    // Flame (0..1) in each charge's gas cell, by charge id, as of the frame
+    // last collected.
+    const std::vector<std::pair<int, float>>& chargeFire() const { return chargeFire_; }
+
     // Stats text drawn in the top-left corner. Empty hides the overlay.
     void setOverlayText(const std::vector<std::string>& lines);
 
@@ -125,12 +166,13 @@ private:
         LiquidSim,
         GasList,
         GasSim,
+        Edit,
         March,
         Overlay,
         PassCount
     };
 
-    static constexpr uint32_t kOverlayLines = 4;
+    static constexpr uint32_t kOverlayLines = 5;
     static constexpr uint32_t kOverlayLineLength = 96;
 
     struct PushConstants {
@@ -151,7 +193,10 @@ private:
     void dispatch(VkCommandBuffer cmd, Pass pass, PushConstants& pc, uint32_t x, uint32_t y, uint32_t z);
     // stampQuery: first query of this frame's slot to timestamp the liquid
     // and gas halves of this tick, or UINT32_MAX for none.
-    void recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery);
+    // firstTick: carry out the queued player edits in this tick. lastTick:
+    // read back this tick's gas blast count into the slot.
+    void recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery, uint32_t slot, bool firstTick,
+                        bool lastTick);
     void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
@@ -171,7 +216,15 @@ private:
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
     GpuImage gasA_, gasB_, gasEmit_;
-    GpuBuffer changed_, activeList_, gasChanged_, gasActiveList_, readback_, overlay_;
+    GpuBuffer changed_, activeList_, gasChanged_, gasActiveList_, readback_, overlay_, edits_;
+    std::vector<EditRequest> pendingEdits_;
+    uint32_t editsThisFrame_ = 0;
+    uint32_t editSeed_ = 1;
+    std::vector<ChargeView> charges_;
+    bool crosshair_ = false;
+    std::vector<int> probedCharges_[kFramesInFlight];  // charge ids whose fire each slot reads back
+    PickResult pick_;
+    std::vector<std::pair<int, float>> chargeFire_;
     uint32_t overlayLines_ = 0;
     VkSampler lightSampler_ = VK_NULL_HANDLE;
 

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "noise.glsl"
+#include "edits.glsl"
 
 // Primary visibility by hierarchical ray marching, one invocation per pixel.
 // Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
@@ -22,6 +23,10 @@
 // Gas: after the surface is found, a second walk along the ray through coarse
 // cells flagged OCC_GAS accumulates steam, toxic and explosive gas as fog,
 // lit by the lava light volume and the head lamp, with burning gas glowing.
+//
+// Tools: the centre pixel records what it looks at (pickPos, pickNormal) for
+// the pickaxe, drill and charges; placed charges are drawn as small spheres
+// with a blinking light; a crosshair marks the centre.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -391,6 +396,42 @@ float faceEdgeDistance(vec3 p, vec3 n) {
     return min(an.x > 0.5 ? 1.0 : e.x, min(an.y > 0.5 ? 1.0 : e.y, an.z > 0.5 ? 1.0 : e.z));
 }
 
+// Placed charges: dark spheres of about 25 cm with a blinking red light. Draws
+// the nearest one in front of distT and moves distT to it.
+const float CHARGE_RADIUS = 1.2;  // voxels
+void applyCharges(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout vec3 surfaceNormal) {
+    uint n = min(chargeInfo.x, MAX_CHARGES);
+    for (uint i = 0u; i < n; ++i) {
+        vec4 ch = charges[i];
+        vec3 oc = ro - ch.xyz;
+        float b = dot(oc, rd);
+        float cc = dot(oc, oc) - CHARGE_RADIUS * CHARGE_RADIUS;
+        float disc = b * b - cc;
+        float closest = sqrt(max(dot(oc, oc) - b * b, 0.0));
+        float tc = -b;
+        if (disc > 0.0) {
+            float t = -b - sqrt(disc);
+            if (t > 0.0 && t < distT) {
+                vec3 p = ro + rd * t;
+                vec3 nrm = normalize(p - ch.xyz);
+                vec3 light = sampleLight(p, nrm) + headLamp(p, nrm, rd, t) + vec3(0.01);
+                // Casing with a band, and the light on top.
+                float band = abs(nrm.y) < 0.25 ? 0.5 : 1.0;
+                colour = vec3(0.16, 0.15, 0.13) * band * light;
+                float led = smoothstep(0.80, 0.95, nrm.y);
+                colour += vec3(6.0, 0.25, 0.1) * led * ch.w;
+                distT = t;
+                surfaceNormal = nrm;
+                continue;
+            }
+        }
+        // Glow around the light when the ray passes close by.
+        if (tc > 0.0 && tc < distT) {
+            colour += vec3(1.2, 0.05, 0.02) * ch.w * exp(-closest * closest * 0.35);
+        }
+    }
+}
+
 vec3 tonemap(vec3 x) {
     // ACES fitted (Narkowicz), then gamma 2.2.
     x *= pc.camUp.w;
@@ -474,6 +515,13 @@ void main() {
         temperature = 0.15 + 0.5 * (1.0 - exp(-dot(light, vec3(0.3, 0.6, 0.1)) * 3.0));
     }
 
+    if (pixel == size / 2) {
+        // What the tools aim at: the first solid surface under the crosshair.
+        pickPos = vec4(ro + rd * hit.t, hit.solid ? float(hit.material) : -1.0);
+        pickNormal = vec4(hit.normal, hit.t);
+    }
+    applyCharges(ro, rd, distT, colour, surfaceNormal);
+
     if ((pc.misc.y & 1u) != 0u) {
         applyGas(ro, rd, distT, time, colour);
     }
@@ -509,5 +557,12 @@ void main() {
         colour += cyan * (line * (front * 5.0 + trail * 0.35) + front * 0.25);
     }
 
-    imageStore(outputImg, pixel, vec4(tonemap(colour), 1.0));
+    vec3 outColour = tonemap(colour);
+    if (chargeInfo.y != 0u) {
+        ivec2 d = abs(pixel - size / 2);
+        int len = max(size.y / 120, 4);
+        bool cross = (min(d.x, d.y) <= max(size.y / 720, 0) && max(d.x, d.y) >= len / 2 && max(d.x, d.y) <= len * 2);
+        if (cross) outColour = mix(outColour, vec3(0.85, 0.9, 0.85), 0.75);
+    }
+    imageStore(outputImg, pixel, vec4(outColour, 1.0));
 }

@@ -101,3 +101,26 @@ uint hash3(uvec3 v) {
 }
 
 float hash01(ivec3 p) { return float(hash3(uvec3(p)) & 0xffffffu) / 16777216.0; }
+
+// --- Edits: digging, drilling and blasts (edit.comp) --------------------------
+// One buffer (binding 19) holds every edit request and what the player's tools
+// need back from the GPU:
+//   blasts      explosions appended by burning gas during a tick, carried out
+//               at the start of the next (indirect dispatch, header first);
+//   cpuEdits    the player's digs, drill bites and charge blasts this frame;
+//   pick        what the centre of the screen looks at (written by march);
+//   charges     placed charges, drawn by march.
+// Keep the layout in step with Engine::EditBuffer in src/engine.cpp.
+const uint EDIT_DIG = 0u;        // pickaxe or drill: removes rock and basalt
+const uint EDIT_BLAST = 1u;      // charge: removes rock and basalt, frees magma as lava,
+                                 // boils water, sets the air alight
+const uint EDIT_GAS_BLAST = 2u;  // burning explosive gas: a weaker, ragged blast
+const uint MAX_GAS_BLASTS = 256u;
+const uint MAX_CPU_EDITS = 64u;
+const uint MAX_CHARGES = 16u;
+
+struct Edit {
+    vec4 posRadius;  // centre in voxels, radius in voxels
+    uvec4 info;      // x kind, y seed, z chance per voxel (1..255, 255 always), w unused
+};
+

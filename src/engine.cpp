@@ -32,24 +32,43 @@ enum Binding : uint32_t {
     BindGasChanged = 16,
     BindGasActiveList = 17,
     BindGasSampler = 18,
-    BindingCount = 19,
+    BindEdits = 19,
+    BindingCount = 20,
 };
 
 bool isBufferBinding(uint32_t b) {
     return b == BindChanged || b == BindActiveList || b == BindOverlay || b == BindGasChanged ||
-           b == BindGasActiveList;
+           b == BindGasActiveList || b == BindEdits;
 }
 bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
 
 const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
     "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
-    "gas_sim.comp.spv",        "march.comp.spv",           "overlay.comp.spv",
+    "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
 };
 
+// The edit buffer (binding 19), laid out as in shaders/edits.glsl: the gas
+// blast list header and entries, the player's edits, the pick result, then
+// the charges. Every entry (Edit) is 32 bytes.
+constexpr uint32_t kMaxGasBlasts = 256;
+constexpr uint32_t kMaxCpuEdits = 64;
+constexpr uint32_t kMaxCharges = 16;
+constexpr VkDeviceSize kEditEntryBytes = 32;
+constexpr VkDeviceSize kCpuEditsOffset = 16 + kMaxGasBlasts * kEditEntryBytes;
+constexpr VkDeviceSize kPickOffset = kCpuEditsOffset + kMaxCpuEdits * kEditEntryBytes;
+constexpr VkDeviceSize kChargeInfoOffset = kPickOffset + 32;
+constexpr VkDeviceSize kChargesOffset = kChargeInfoOffset + 16;
+constexpr VkDeviceSize kEditBufferBytes = kChargesOffset + kMaxCharges * 16;
+
 // Per frame slot: the liquid active list header (count, 1, 1, material
-// changes), then the gas active list header (count, 1, 1, fire tiles).
-constexpr uint32_t kReadbackBytes = 32;
+// changes), the gas active list header (count, 1, 1, fire tiles), the gas
+// blast header (count, 1, 1, 0) and first blast, the pick result (two
+// vec4), then the gas cell (rgba8) of each charge.
+constexpr uint32_t kReadbackBlast = 32;
+constexpr uint32_t kReadbackPick = 80;
+constexpr uint32_t kReadbackCharges = 112;
+constexpr uint32_t kReadbackBytes = kReadbackCharges + kMaxCharges * 4;
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
 
@@ -105,6 +124,7 @@ Engine::~Engine() {
     gpu_.destroyBuffer(activeList_);
     gpu_.destroyBuffer(readback_);
     gpu_.destroyBuffer(overlay_);
+    gpu_.destroyBuffer(edits_);
 }
 
 uint64_t Engine::gpuBytes() const {
@@ -114,7 +134,7 @@ uint64_t Engine::gpuBytes() const {
           &gasB_, &gasEmit_}) {
         total += img->bytes;
     }
-    return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size;
+    return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size;
 }
 
 void Engine::createResources() {
@@ -135,7 +155,9 @@ void Engine::createResources() {
     lightInit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, light, storage);
     // Gas shares the light grid. gasA is also sampled (linear) for fog.
     const VkImageUsageFlags clearable = storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    gasA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable | VK_IMAGE_USAGE_SAMPLED_BIT);
+    // Also copied from: each frame reads back the gas cell of every charge.
+    gasA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light,
+                             clearable | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     gasB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable);
     gasEmit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, light, clearable);
     gasChanged_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * 2 * sizeof(uint32_t),
@@ -151,6 +173,10 @@ void Engine::createResources() {
                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                     false);
+    edits_ = gpu_.createBuffer(kEditBufferBytes,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               false);
     readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     overlay_ = gpu_.createBuffer((256 + 4 + kOverlayLines * kOverlayLineLength) * sizeof(uint32_t),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
@@ -238,7 +264,7 @@ void Engine::createPipelines() {
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -304,6 +330,7 @@ void Engine::writeDescriptors() {
     storageBuffer(BindGasChanged, gasChanged_);
     storageBuffer(BindGasActiveList, gasActiveList_);
     sampled(BindGasSampler, gasA_);
+    storageBuffer(BindEdits, edits_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSet_;
@@ -355,6 +382,7 @@ void Engine::generateWorld() {
         // No gas anywhere yet: vents and steam wake their tiles when they emit.
         vkCmdFillBuffer(cmd, gasChanged_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, gasActiveList_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, edits_.buffer, 0, VK_WHOLE_SIZE, 0u);
         VkClearColorValue zero{};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         for (GpuImage* img : {&gasA_, &gasB_, &gasEmit_}) {
@@ -364,13 +392,15 @@ void Engine::generateWorld() {
         const uint32_t yz[2] = {1u, 1u};
         vkCmdUpdateBuffer(cmd, activeList_.buffer, 4, sizeof(yz), yz);
         vkCmdUpdateBuffer(cmd, gasActiveList_.buffer, 4, sizeof(yz), yz);
+        vkCmdUpdateBuffer(cmd, edits_.buffer, 4, sizeof(yz), yz);
         computeBarrier(cmd);
     });
     parity_ = 0;
     invalidateLight();
 }
 
-void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery) {
+void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery, uint32_t slot,
+                            bool firstTick, bool lastTick) {
     const uint32_t bx = uint32_t(dims_[0] / 8), by = uint32_t(dims_[1] / 8), bz = uint32_t(dims_[2] / 8);
     const uint32_t tx = uint32_t(dims_[0] / 32), ty = uint32_t(dims_[1] / 32), tz = uint32_t(dims_[2] / 32);
     pc.misc[1] = parity_;
@@ -380,6 +410,27 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     // keeps last tick's count until the gas half, for the vents' budget.
     vkCmdFillBuffer(cmd, activeList_.buffer, 0, 4, 0u);
     vkCmdFillBuffer(cmd, activeList_.buffer, 12, 4, 0u);
+    computeBarrier(cmd);
+
+    // Terrain edits: the player's (uploaded by recordFrame), then the blasts
+    // burning gas asked for last tick. They wake the bricks and tiles around
+    // them, so this tick's lists pick those up.
+    if (firstTick && editsThisFrame_ > 0) {
+        pc.misc[0] = 0;
+        dispatch(cmd, Edit, pc, editsThisFrame_, 1, 1);
+    }
+    pc.misc[0] = 1;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[Edit]);
+    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+    vkCmdDispatchIndirect(cmd, edits_.buffer, 0);
+    pc.misc[0] = 0;
+    computeBarrier(cmd);
+    if (lastTick) {
+        VkBufferCopy copy{0, VkDeviceSize(slot) * kReadbackBytes + kReadbackBlast, 48};
+        vkCmdCopyBuffer(cmd, edits_.buffer, readback_.buffer, 1, &copy);
+        computeBarrier(cmd);
+    }
+    vkCmdFillBuffer(cmd, edits_.buffer, 0, 4, 0u);
     computeBarrier(cmd);
 
     // Liquids (water and lava).
@@ -479,8 +530,65 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     // Flows: fixed-rate ticks decided by the caller. The liquid and gas
     // halves are timed separately, summed over this frame's ticks.
     const bool timed = queryPool_ != VK_NULL_HANDLE;
+    // Player edits and charges go up with the frame's commands. Edits wait
+    // for a frame that runs a flow tick.
+    computeBarrier(cmd);
+    editsThisFrame_ = 0;
+    if (simTicks > 0 && !pendingEdits_.empty()) {
+        struct GpuEdit {
+            float posRadius[4];
+            uint32_t info[4];
+        };
+        static_assert(sizeof(GpuEdit) == kEditEntryBytes);
+        std::vector<GpuEdit> upload;
+        const size_t n = std::min<size_t>(pendingEdits_.size(), kMaxCpuEdits);
+        for (size_t i = 0; i < n; ++i) {
+            const EditRequest& e = pendingEdits_[i];
+            editSeed_ = editSeed_ * 1664525u + 1013904223u;
+            upload.push_back({{e.centre[0], e.centre[1], e.centre[2], e.radius},
+                              {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), 0u}});
+        }
+        pendingEdits_.erase(pendingEdits_.begin(), pendingEdits_.begin() + ptrdiff_t(n));
+        vkCmdUpdateBuffer(cmd, edits_.buffer, kCpuEditsOffset, upload.size() * sizeof(GpuEdit), upload.data());
+        editsThisFrame_ = uint32_t(n);
+        // New space changes the light near the camera.
+        lightWindowFrames_ = std::max(lightWindowFrames_, 90);
+    }
+    {
+        uint32_t info[4] = {uint32_t(std::min<size_t>(charges_.size(), kMaxCharges)), crosshair_ ? 1u : 0u, 0u, 0u};
+        float centres[kMaxCharges * 4] = {};
+        for (uint32_t i = 0; i < info[0]; ++i) {
+            for (int k = 0; k < 3; ++k) centres[i * 4 + k] = charges_[i].centre[k];
+            centres[i * 4 + 3] = charges_[i].blink;
+        }
+        vkCmdUpdateBuffer(cmd, edits_.buffer, kChargeInfoOffset, sizeof(info), info);
+        if (info[0] > 0) {
+            vkCmdUpdateBuffer(cmd, edits_.buffer, kChargesOffset, info[0] * 16, centres);
+        }
+    }
+    computeBarrier(cmd);
+
     for (int i = 0; i < simTicks; ++i) {
-        recordFlowTick(cmd, pc, (timed && i == simTicks - 1) ? q : UINT32_MAX);
+        recordFlowTick(cmd, pc, (timed && i == simTicks - 1) ? q : UINT32_MAX, slot, i == 0, i == simTicks - 1);
+    }
+    // Read back the gas cell of every charge, so fire can set it off.
+    probedCharges_[slot].clear();
+    if (!charges_.empty()) {
+        std::vector<VkBufferImageCopy> regions;
+        for (size_t i = 0; i < charges_.size() && i < kMaxCharges; ++i) {
+            const ChargeView& c = charges_[i];
+            VkBufferImageCopy r{};
+            r.bufferOffset = VkDeviceSize(slot) * kReadbackBytes + kReadbackCharges + i * 4;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageOffset = {std::clamp(int32_t(c.centre[0]) / 4, 0, dims_[0] / 4 - 1),
+                             std::clamp(int32_t(c.centre[1]) / 4, 0, dims_[1] / 4 - 1),
+                             std::clamp(int32_t(c.centre[2]) / 4, 0, dims_[2] / 4 - 1)};
+            r.imageExtent = {1, 1, 1};
+            regions.push_back(r);
+            probedCharges_[slot].push_back(c.id);
+        }
+        vkCmdCopyImageToBuffer(cmd, gasA_.image, VK_IMAGE_LAYOUT_GENERAL, readback_.buffer, uint32_t(regions.size()),
+                               regions.data());
     }
     if (simTicks > 0) {
         VkBufferCopy copies[2] = {{0, VkDeviceSize(slot) * kReadbackBytes, 16},
@@ -532,19 +640,40 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryMarch);
     }
     timestampsValid_[slot] = queryPool_ != VK_NULL_HANDLE;
+    computeBarrier(cmd);
+    VkBufferCopy pickCopy{kPickOffset, VkDeviceSize(slot) * kReadbackBytes + kReadbackPick, 32};
+    vkCmdCopyBuffer(cmd, edits_.buffer, readback_.buffer, 1, &pickCopy);
 }
 
 void Engine::collectStats(uint32_t slot) {
     const int ticks = lastTicks_[slot];
     stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;
+    const uint8_t* back = static_cast<const uint8_t*>(readback_.mapped) + slot * kReadbackBytes;
+    {
+        float p[8];
+        std::memcpy(p, back + kReadbackPick, sizeof(p));
+        pick_.valid = p[3] >= 0.0f && p[7] < 1e29f;
+        pick_.material = pick_.valid ? uint32_t(p[3] + 0.5f) : 0u;
+        for (int i = 0; i < 3; ++i) {
+            pick_.position[i] = p[i];
+            pick_.normal[i] = p[4 + i];
+        }
+        pick_.distance = p[7];
+        chargeFire_.clear();
+        for (size_t i = 0; i < probedCharges_[slot].size(); ++i) {
+            chargeFire_.push_back({probedCharges_[slot][i], float(back[kReadbackCharges + i * 4 + 3]) / 255.0f});
+        }
+    }
     if (ticks > 0) {
-        uint32_t words[8];
-        std::memcpy(words, static_cast<const uint8_t*>(readback_.mapped) + slot * kReadbackBytes, sizeof(words));
+        uint32_t words[12];
+        std::memcpy(words, back, sizeof(words));
         stats_.activeBricks = words[0];
         stats_.materialChanges = words[3];
         stats_.activeGasTiles = words[4];
         stats_.fireTiles = words[7];
+        stats_.gasBlasts = words[8];
+        std::memcpy(stats_.firstGasBlast, back + kReadbackBlast + 16, sizeof(stats_.firstGasBlast));
         // Lava moving or gas drifting or burning changes the light: keep the
         // window around the camera updating for a while after the last change.
         if (stats_.materialChanges > 0 || stats_.fireTiles > 0 || stats_.activeGasTiles > 0) {
@@ -572,6 +701,13 @@ void Engine::collectStats(uint32_t slot) {
     stats_.lightMs = ms(ts[QueryGas], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
+}
+
+void Engine::queueEdit(const EditRequest& edit) { pendingEdits_.push_back(edit); }
+
+void Engine::setCharges(const std::vector<ChargeView>& charges, bool crosshair) {
+    charges_.assign(charges.begin(), charges.begin() + std::min<ptrdiff_t>(ptrdiff_t(charges.size()), kMaxCharges));
+    crosshair_ = crosshair;
 }
 
 void Engine::setOverlayText(const std::vector<std::string>& lines) {
