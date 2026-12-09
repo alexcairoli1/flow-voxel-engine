@@ -322,6 +322,13 @@ int runHeadless(const Options& o) {
     uint64_t gasBlasts = 0;
     double worstTick = 0.0;
     int worstTickFrame = 0;
+    // Saving a snapshot leaves the GPU idle while the file is written, and a
+    // laptop GPU drops its clocks: the next frames run slow on every pass.
+    // Those frames are reported, but kept out of the clean worst tick.
+    double worstCleanTick = 0.0;
+    int worstCleanFrame = 0;
+    int lastSnapFrame = -1000;
+    double typicalTick = 0.0;  // running average, for spotting spikes
 
     double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
@@ -375,16 +382,32 @@ int runHeadless(const Options& o) {
             const std::string path = o.screenshot.substr(0, o.screenshot.rfind('.')) + "_f" + std::to_string(frame) + ".ppm";
             engine.saveScreenshot(path);
             std::printf("Saved %s\n", path.c_str());
+            lastSnapFrame = frame;
         }
         if (s.gasBlasts > 0) {
             const float vs = engine.voxelSize();
             std::printf("frame %4d | burning gas blew out rock in %u places (first at %.1f, %.1f, %.1f m)\n", frame,
                         s.gasBlasts, s.firstGasBlast[0] * vs, s.firstGasBlast[1] * vs, s.firstGasBlast[2] * vs);
         }
-        if (frame >= 2 && s.simMs + s.gasMs > worstTick) {
-            worstTick = s.simMs + s.gasMs;
+        const double tick = s.simMs + s.gasMs;
+        const bool afterSnap = frame - lastSnapFrame <= 30;
+        if (frame >= 2 && tick > worstTick) {
+            worstTick = tick;
             worstTickFrame = frame;
         }
+        if (frame >= 2 && !afterSnap && tick > worstCleanTick) {
+            worstCleanTick = tick;
+            worstCleanFrame = frame;
+        }
+        // Spikes: print every pass, so a slow tick can be told apart from a
+        // slow GPU (when the march and light are slow too).
+        if (frame >= 30 && tick > std::max(2.5, 2.0 * typicalTick)) {
+            std::printf("frame %4d | SPIKE tick %.2f ms (typical %.2f): liquid %.2f ms (%u bricks, %u lava changes) | "
+                        "gas %.2f ms (%u tiles) | light %.2f ms | march %.2f ms%s\n",
+                        frame, tick, typicalTick, s.simMs, s.activeBricks, s.materialChanges, s.gasMs,
+                        s.activeGasTiles, s.lightMs, s.marchMs, afterSnap ? " | after a snapshot" : "");
+        }
+        if (frame >= 2) typicalTick = typicalTick == 0.0 ? tick : typicalTick * 0.95 + tick * 0.05;
         if (frame >= 2) {
             sumSim += s.simMs;
             sumGas += s.gasMs;
@@ -420,6 +443,10 @@ int runHeadless(const Options& o) {
     std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),
                 static_cast<unsigned long long>(gasBlasts));
     std::printf("Slowest flow tick (liquid + gas, edits included): %.2f ms at frame %d\n", worstTick, worstTickFrame);
+    if (lastSnapFrame >= 0) {
+        std::printf("Slowest flow tick away from snapshots (30 frames after each skipped): %.2f ms at frame %d\n",
+                    worstCleanTick, worstCleanFrame);
+    }
     if (counted > 0) {
         std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
                     counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
