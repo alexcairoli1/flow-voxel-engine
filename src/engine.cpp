@@ -116,7 +116,7 @@ void Engine::createResources() {
                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                     false);
-    readback_ = gpu_.createBuffer(4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    readback_ = gpu_.createBuffer(4 * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     overlay_ = gpu_.createBuffer((256 + 4 + kOverlayLines * kOverlayLineLength) * sizeof(uint32_t),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     {
@@ -147,7 +147,7 @@ void Engine::createResources() {
     if (gpu_.properties().limits.timestampComputeAndGraphics) {
         VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        queryInfo.queryCount = QueryCount;
+        queryInfo.queryCount = QueryCount * kFramesInFlight;
         VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &queryPool_));
         timestampPeriodNs_ = gpu_.properties().limits.timestampPeriod;
     }
@@ -348,15 +348,17 @@ void Engine::recordWaterTick(VkCommandBuffer cmd, PushConstants& pc) {
     ++tickIndex_;
 }
 
-void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float timeSeconds, int simTicks) {
+void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& camera, float timeSeconds,
+                         int simTicks) {
     FVE_ZONE("RecordFrame");
     ++frameIndex_;
-    lastTicks_ = simTicks;
+    lastTicks_[slot] = simTicks;
+    const uint32_t q = slot * QueryCount;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
 
     if (queryPool_ != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(cmd, queryPool_, 0, QueryCount);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, QueryStart);
+        vkCmdResetQueryPool(cmd, queryPool_, q, QueryCount);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, q + QueryStart);
     }
 
     PushConstants pc = basePush(timeSeconds);
@@ -366,11 +368,11 @@ void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float t
         recordWaterTick(cmd, pc);
     }
     if (simTicks > 0) {
-        VkBufferCopy copy{0, 0, 4};
+        VkBufferCopy copy{0, VkDeviceSize(slot) * 4, 4};
         vkCmdCopyBuffer(cmd, activeList_.buffer, readback_.buffer, 1, &copy);
     }
     if (queryPool_ != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, QuerySim);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QuerySim);
     }
 
     // Light: an even number of ping-pong steps so the result lands in lightA.
@@ -378,14 +380,13 @@ void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float t
     const uint32_t lx = uint32_t(dims_[0] / 4), ly = uint32_t(dims_[1] / 4), lz = uint32_t(dims_[2] / 4);
     const int lightSteps = std::min(config_.lightIterations, lightStepsLeft_);
     lightStepsLeft_ -= lightSteps;
-    lastLightSteps_ = lightSteps;
     for (int i = 0; i < lightSteps; ++i) {
         pc.misc[1] = uint32_t(i & 1);
         dispatch(cmd, LightPropagate, pc, groups(lx, 4), groups(ly, 4), groups(lz, 4));
         computeBarrier(cmd);
     }
     if (queryPool_ != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, QueryLight);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryLight);
     }
 
     // Ray march into the output image.
@@ -413,30 +414,32 @@ void Engine::recordFrame(VkCommandBuffer cmd, const CameraState& camera, float t
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     if (queryPool_ != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, QueryMarch);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryMarch);
     }
-    timestampsValid_ = queryPool_ != VK_NULL_HANDLE;
+    timestampsValid_[slot] = queryPool_ != VK_NULL_HANDLE;
 }
 
-void Engine::collectStats() {
-    stats_.simTicks = lastTicks_;
+void Engine::collectStats(uint32_t slot) {
+    const int ticks = lastTicks_[slot];
+    stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;
-    if (lastTicks_ > 0) {
-        std::memcpy(&stats_.activeBricks, readback_.mapped, sizeof(uint32_t));
+    if (ticks > 0) {
+        std::memcpy(&stats_.activeBricks, static_cast<const uint8_t*>(readback_.mapped) + slot * 4, sizeof(uint32_t));
     }
-    if (!timestampsValid_) {
+    if (!timestampsValid_[slot]) {
         return;
     }
     uint64_t ts[QueryCount] = {};
-    if (vkGetQueryPoolResults(gpu_.device(), queryPool_, 0, QueryCount, sizeof(ts), ts, sizeof(uint64_t),
+    timestampsValid_[slot] = false;
+    if (vkGetQueryPoolResults(gpu_.device(), queryPool_, slot * QueryCount, QueryCount, sizeof(ts), ts, sizeof(uint64_t),
                               VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
         return;
     }
     auto ms = [&](uint64_t a, uint64_t b) { return double(b - a) * timestampPeriodNs_ * 1e-6; };
     // Water ticks run at 30 Hz, so most frames have none: keep the last
     // tick's cost instead of showing 0.
-    if (lastTicks_ > 0) {
-        stats_.simMs = ms(ts[QueryStart], ts[QuerySim]) / lastTicks_;
+    if (ticks > 0) {
+        stats_.simMs = ms(ts[QueryStart], ts[QuerySim]) / ticks;
     }
     stats_.lightMs = ms(ts[QuerySim], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);

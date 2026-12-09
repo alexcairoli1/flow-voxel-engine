@@ -71,7 +71,7 @@ moving neighbour can pass water across their shared face, so still pools and dry
 waterfall cost nothing.
 
 Two rules keep the water cost bounded however long the world runs. Springs pause while more
-bricks are awake than `--spring-budget` (default 48000), so flowing water settles, bricks sleep and
+bricks are awake than `--spring-budget` (default 24000), so flowing water settles, bricks sleep and
 the springs resume. A thin film that no neighbour can spread into dries out by one unit a tick, so it
 stops holding its brick awake. Light only depends on lava, which is static, so propagation stops
 once it has converged; `Engine::invalidateLight()` restarts it after terrain edits.
@@ -79,7 +79,7 @@ once it has converged; `Engine::invalidateLight()` restarts it after terrain edi
 ## Known limits (accepted for the spike)
 
 - One queue: simulation and rendering do not overlap yet (async compute is planned).
-- One frame in flight, so CPU and GPU do not overlap.
+- Two frames in flight share one queue; the stats overlay text buffer is written while a frame may still read it (harmless, at worst one frame of mixed text).
 - Water crossing into a sleeping brick in the same tick that a neighbour wakes can lose a little water.
 - No temporal denoise or upscaler yet; `--render-scale` uses a plain bilinear blit.
 

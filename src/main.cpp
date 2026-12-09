@@ -34,7 +34,7 @@ struct Options {
     float renderScale = 1.0f;
     int lightIterations = 8;
     int lightConverge = 768;
-    int springBudget = 48000;
+    int springBudget = 24000;
     bool hasCamera = false;
     float camera[5] = {};  // x, y, z (metres), yaw, pitch (degrees)
 };
@@ -49,7 +49,7 @@ void printUsage() {
         "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
         "  --light-iters N     light propagation steps per frame while converging (default 8)\n"
         "  --light-converge N  light steps after a change before light stops updating (default 768)\n"
-        "  --spring-budget N   springs pause while more water bricks than this are awake (default 48000)\n"
+        "  --spring-budget N   springs pause while more water bricks than this are awake (default 24000)\n"
         "  --vsync             cap to display refresh (default uncapped)\n"
         "  --validation        enable Vulkan validation layers\n"
         "  --headless          render offscreen, no window\n"
@@ -198,8 +198,9 @@ int runHeadless(const Options& o) {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
         const float time = float(frame) / 30.0f;
-        engine.recordFrame(cmd, toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, true),
-                           time, 1);
+        engine.recordFrame(cmd, 0,
+                           toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, true), time,
+                           1);
         VK_CHECK(vkEndCommandBuffer(cmd));
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
@@ -207,7 +208,7 @@ int runHeadless(const Options& o) {
         VK_CHECK(vkQueueSubmit(gpu.queue(), 1, &submit, fence));
         VK_CHECK(vkWaitForFences(gpu.device(), 1, &fence, VK_TRUE, UINT64_MAX));
         VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
-        engine.collectStats();
+        engine.collectStats(0);
         const FrameStats& s = engine.stats();
         if (frame >= 2) {
             sumSim += s.simMs;
@@ -284,16 +285,22 @@ int runWindowed(const Options& o) {
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = gpu->commandPool();
     alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VK_CHECK(vkAllocateCommandBuffers(gpu->device(), &alloc, &cmd));
+    // Two frames in flight: the CPU records frame N+1 while the GPU runs frame N.
+    // Engine passes share one queue, so submission order keeps their data in step.
+    constexpr uint32_t kSlots = Engine::kFramesInFlight;
+    alloc.commandBufferCount = kSlots;
+    VkCommandBuffer cmds[kSlots] = {};
+    VK_CHECK(vkAllocateCommandBuffers(gpu->device(), &alloc, cmds));
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    VkFence fence = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateFence(gpu->device(), &fenceInfo, nullptr, &fence));
     VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VkSemaphore imageAvailable = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateSemaphore(gpu->device(), &semInfo, nullptr, &imageAvailable));
+    VkFence fences[kSlots] = {};
+    VkSemaphore imageAvailables[kSlots] = {};
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        VK_CHECK(vkCreateFence(gpu->device(), &fenceInfo, nullptr, &fences[i]));
+        VK_CHECK(vkCreateSemaphore(gpu->device(), &semInfo, nullptr, &imageAvailables[i]));
+    }
+    uint32_t slot = 0;
 
     SDL_SetWindowRelativeMouseMode(window, true);
     bool mouseCaptured = true;
@@ -365,8 +372,11 @@ int runWindowed(const Options& o) {
         }
         if (ticks == 2) simAccumulator = 0.0;  // drop backlog rather than spiral
 
+        VkCommandBuffer cmd = cmds[slot];
+        VkFence fence = fences[slot];
+        VkSemaphore imageAvailable = imageAvailables[slot];
         VK_CHECK(vkWaitForFences(gpu->device(), 1, &fence, VK_TRUE, UINT64_MAX));
-        engine->collectStats();
+        engine->collectStats(slot);
 
         if (needResize) {
             SDL_GetWindowSizeInPixels(window, &pixelW, &pixelH);
@@ -398,7 +408,7 @@ int runWindowed(const Options& o) {
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
 
         const float time = float(double(now - start) / double(freq));
-        engine->recordFrame(cmd, toCameraState(cam, engine->voxelSize(), render.width, render.height, lamp), time,
+        engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, lamp), time,
                             ticks);
 
         VkImage target = swapchain->image(imageIndex);
@@ -437,6 +447,7 @@ int runWindowed(const Options& o) {
         present.pSwapchains = &sc;
         present.pImageIndices = &imageIndex;
         VkResult presented = vkQueuePresentKHR(gpu->queue(), &present);
+        slot = (slot + 1) % kSlots;
         if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
             needResize = true;
         } else if (presented != VK_SUCCESS) {
@@ -479,8 +490,10 @@ int runWindowed(const Options& o) {
     }
 
     vkDeviceWaitIdle(gpu->device());
-    vkDestroySemaphore(gpu->device(), imageAvailable, nullptr);
-    vkDestroyFence(gpu->device(), fence, nullptr);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        vkDestroySemaphore(gpu->device(), imageAvailables[i], nullptr);
+        vkDestroyFence(gpu->device(), fences[i], nullptr);
+    }
     engine.reset();
     swapchain.reset();
     gpu.reset();

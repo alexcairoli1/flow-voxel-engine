@@ -19,7 +19,7 @@ struct EngineConfig {
     int lightConvergeSteps = 768;
     // Springs pause while more bricks than this are awake, so the water cost
     // stays bounded however long the world runs. 0 disables springs.
-    uint32_t springBrickBudget = 48000;
+    uint32_t springBrickBudget = 24000;
     float lightDecay = 0.996f;
     float exposure = 1.2f;
 };
@@ -49,6 +49,11 @@ struct FrameStats {
 // generation, occupancy, water simulation, light propagation and ray marching.
 class Engine {
 public:
+    // Frames the CPU may record while the GPU still works on earlier ones.
+    // Each slot has its own timestamps and readback; recordFrame and
+    // collectStats take the slot, and the caller waits on that slot's fence.
+    static constexpr uint32_t kFramesInFlight = 2;
+
     Engine(Gpu& gpu, const EngineConfig& config);
     ~Engine();
     Engine(const Engine&) = delete;
@@ -58,9 +63,9 @@ public:
     void resizeOutput(uint32_t width, uint32_t height);
 
     // Records one frame. Leaves the output image in TRANSFER_SRC layout.
-    void recordFrame(VkCommandBuffer cmd, const CameraState& camera, float timeSeconds, int simTicks);
-    // Call after the frame's fence has signalled.
-    void collectStats();
+    void recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& camera, float timeSeconds, int simTicks);
+    // Call after the fence of the frame last recorded in this slot has signalled.
+    void collectStats(uint32_t slot);
 
     const FrameStats& stats() const { return stats_; }
     const GpuImage& output() const { return output_; }
@@ -109,9 +114,9 @@ private:
     uint32_t parity_ = 0;
     uint32_t frameIndex_ = 0;
     uint32_t tickIndex_ = 0;
-    int lastTicks_ = 0;
+    int lastTicks_[kFramesInFlight]{};
+    bool timestampsValid_[kFramesInFlight]{};
     int lightStepsLeft_ = 0;
-    int lastLightSteps_ = 0;
 
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
@@ -126,7 +131,6 @@ private:
     std::array<VkPipeline, PassCount> pipelines_{};
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
     double timestampPeriodNs_ = 1.0;
-    bool timestampsValid_ = false;
 
     FrameStats stats_;
 };
