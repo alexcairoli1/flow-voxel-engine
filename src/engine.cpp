@@ -26,18 +26,34 @@ enum Binding : uint32_t {
     BindActiveList = 10,
     BindLightSampler = 11,
     BindOverlay = 12,
-    BindingCount = 13,
+    BindGasA = 13,
+    BindGasB = 14,
+    BindGasEmit = 15,
+    BindGasChanged = 16,
+    BindGasActiveList = 17,
+    BindGasSampler = 18,
+    BindingCount = 19,
 };
 
+bool isBufferBinding(uint32_t b) {
+    return b == BindChanged || b == BindActiveList || b == BindOverlay || b == BindGasChanged ||
+           b == BindGasActiveList;
+}
+bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
+
 const char* kShaderFiles[] = {
-    "cave_gen.comp.spv",   "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
-    "light_propagate.comp.spv", "water_list.comp.spv", "water_sim.comp.spv",       "march.comp.spv",
-    "overlay.comp.spv",
+    "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
+    "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
+    "gas_sim.comp.spv",        "march.comp.spv",           "overlay.comp.spv",
 };
+
+// Per frame slot: the liquid active list header (count, 1, 1, material
+// changes), then the gas active list header (count, 1, 1, fire tiles).
+constexpr uint32_t kReadbackBytes = 32;
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
 
-enum Query : uint32_t { QueryStart = 0, QuerySim = 1, QueryLight = 2, QueryMarch = 3, QueryCount = 4 };
+enum Query : uint32_t { QueryStart = 0, QuerySim = 1, QueryGas = 2, QueryLight = 3, QueryMarch = 4, QueryCount = 5 };
 
 } // namespace
 
@@ -51,12 +67,17 @@ Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config
         dims_[i] = std::max(32, (voxels / 32) * 32);
     }
     brickCount_ = uint32_t(dims_[0] / 8) * uint32_t(dims_[1] / 8) * uint32_t(dims_[2] / 8);
+    gasTileCount_ = uint32_t(dims_[0] / 32) * uint32_t(dims_[1] / 32) * uint32_t(dims_[2] / 32);
+    config_.lightWindowSteps = std::max(2, config_.lightWindowSteps & ~1);
 
     gpu_.requireFormat(VK_FORMAT_R8_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, "voxel materials (r8ui storage)");
     gpu_.requireFormat(VK_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT, "occupancy (r32ui atomics)");
     gpu_.requireFormat(VK_FORMAT_R16G16B16A16_SFLOAT,
                        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
                        "light volume (rgba16f storage + linear filtering)");
+    gpu_.requireFormat(VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+                       "gas volume (rgba8 storage + linear filtering)");
 
     createResources();
     createPipelines();
@@ -75,9 +96,11 @@ Engine::~Engine() {
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                          &output_}) {
+                          &output_, &gasA_, &gasB_, &gasEmit_}) {
         gpu_.destroyImage(*img);
     }
+    gpu_.destroyBuffer(gasChanged_);
+    gpu_.destroyBuffer(gasActiveList_);
     gpu_.destroyBuffer(changed_);
     gpu_.destroyBuffer(activeList_);
     gpu_.destroyBuffer(readback_);
@@ -87,10 +110,11 @@ Engine::~Engine() {
 uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
-         {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_}) {
+         {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
+          &gasB_, &gasEmit_}) {
         total += img->bytes;
     }
-    return total + changed_.size + activeList_.size;
+    return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size;
 }
 
 void Engine::createResources() {
@@ -100,7 +124,7 @@ void Engine::createResources() {
     const VkExtent3D light{voxels.width / 4, voxels.height / 4, voxels.depth / 4};
     const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
 
-    material_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage);
+    material_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     waterA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage);
     waterB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage);
     brickOcc_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, bricks, storage);
@@ -109,6 +133,17 @@ void Engine::createResources() {
                                storage | VK_IMAGE_USAGE_SAMPLED_BIT);
     lightB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, light, storage);
     lightInit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, light, storage);
+    // Gas shares the light grid. gasA is also sampled (linear) for fog.
+    const VkImageUsageFlags clearable = storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    gasA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable | VK_IMAGE_USAGE_SAMPLED_BIT);
+    gasB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable);
+    gasEmit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, light, clearable);
+    gasChanged_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * 2 * sizeof(uint32_t),
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    gasActiveList_ = gpu_.createBuffer(16 + VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                       false);
 
     changed_ = gpu_.createBuffer(VkDeviceSize(brickCount_) * 2 * sizeof(uint32_t),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
@@ -116,7 +151,7 @@ void Engine::createResources() {
                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                     false);
-    readback_ = gpu_.createBuffer(4 * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     overlay_ = gpu_.createBuffer((256 + 4 + kOverlayLines * kOverlayLineLength) * sizeof(uint32_t),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     {
@@ -135,7 +170,8 @@ void Engine::createResources() {
     VK_CHECK(vkCreateSampler(gpu_.device(), &samplerInfo, nullptr, &lightSampler_));
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
-        for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_}) {
+        for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
+                              &gasA_, &gasB_, &gasEmit_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -179,9 +215,9 @@ void Engine::createPipelines() {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        if (i == BindChanged || i == BindActiveList || i == BindOverlay) {
+        if (isBufferBinding(i)) {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        } else if (i == BindLightSampler) {
+        } else if (isSamplerBinding(i)) {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         } else {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -201,9 +237,9 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 9},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 1;
@@ -231,46 +267,49 @@ void Engine::createPipelines() {
 }
 
 void Engine::writeDescriptors() {
-    const GpuImage* images[] = {&material_, &waterA_,  &waterB_,    &brickOcc_, &coarseOcc_,
-                                &lightA_,   &lightB_,  &lightInit_, &output_};
-    std::array<VkDescriptorImageInfo, 10> imageInfos{};
+    std::array<VkDescriptorImageInfo, BindingCount> imageInfos{};
+    std::array<VkDescriptorBufferInfo, BindingCount> bufferInfos{};
     std::array<VkWriteDescriptorSet, BindingCount> writes{};
-    for (uint32_t i = 0; i < 9; ++i) {
-        imageInfos[i] = {VK_NULL_HANDLE, images[i]->view, VK_IMAGE_LAYOUT_GENERAL};
-        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = descriptorSet_;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[i].pImageInfo = &imageInfos[i];
+    auto storageImage = [&](uint32_t b, const GpuImage& img) {
+        imageInfos[b] = {VK_NULL_HANDLE, img.view, VK_IMAGE_LAYOUT_GENERAL};
+        writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[b].pImageInfo = &imageInfos[b];
+    };
+    auto sampled = [&](uint32_t b, const GpuImage& img) {
+        imageInfos[b] = {lightSampler_, img.view, VK_IMAGE_LAYOUT_GENERAL};
+        writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[b].pImageInfo = &imageInfos[b];
+    };
+    auto storageBuffer = [&](uint32_t b, const GpuBuffer& buf) {
+        bufferInfos[b] = {buf.buffer, 0, VK_WHOLE_SIZE};
+        writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[b].pBufferInfo = &bufferInfos[b];
+    };
+    storageImage(BindMaterial, material_);
+    storageImage(BindWaterA, waterA_);
+    storageImage(BindWaterB, waterB_);
+    storageImage(BindBrickOcc, brickOcc_);
+    storageImage(BindCoarseOcc, coarseOcc_);
+    storageImage(BindLightA, lightA_);
+    storageImage(BindLightB, lightB_);
+    storageImage(BindLightInit, lightInit_);
+    storageImage(BindOutput, output_);
+    storageBuffer(BindChanged, changed_);
+    storageBuffer(BindActiveList, activeList_);
+    sampled(BindLightSampler, lightA_);
+    storageBuffer(BindOverlay, overlay_);
+    storageImage(BindGasA, gasA_);
+    storageImage(BindGasB, gasB_);
+    storageImage(BindGasEmit, gasEmit_);
+    storageBuffer(BindGasChanged, gasChanged_);
+    storageBuffer(BindGasActiveList, gasActiveList_);
+    sampled(BindGasSampler, gasA_);
+    for (uint32_t b = 0; b < BindingCount; ++b) {
+        writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[b].dstSet = descriptorSet_;
+        writes[b].dstBinding = b;
+        writes[b].descriptorCount = 1;
     }
-    VkDescriptorBufferInfo bufferInfos[2] = {{changed_.buffer, 0, VK_WHOLE_SIZE},
-                                             {activeList_.buffer, 0, VK_WHOLE_SIZE}};
-    VkDescriptorBufferInfo overlayInfo{overlay_.buffer, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet& o = writes[BindOverlay];
-    o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    o.dstSet = descriptorSet_;
-    o.dstBinding = BindOverlay;
-    o.descriptorCount = 1;
-    o.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    o.pBufferInfo = &overlayInfo;
-    for (uint32_t i = 0; i < 2; ++i) {
-        VkWriteDescriptorSet& w = writes[BindChanged + i];
-        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = descriptorSet_;
-        w.dstBinding = BindChanged + i;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w.pBufferInfo = &bufferInfos[i];
-    }
-    imageInfos[9] = {lightSampler_, lightA_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet& s = writes[BindLightSampler];
-    s = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    s.dstSet = descriptorSet_;
-    s.dstBinding = BindLightSampler;
-    s.descriptorCount = 1;
-    s.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    s.pImageInfo = &imageInfos[9];
     vkUpdateDescriptorSets(gpu_.device(), BindingCount, writes.data(), 0, nullptr);
 }
 
@@ -309,43 +348,117 @@ void Engine::generateWorld() {
         dispatch(cmd, OccCoarse, pc, groups(bx / 4, 4), groups(by / 4, 4), groups(bz / 4, 4));
         dispatch(cmd, LightInit, pc, groups(bx * 2, 4), groups(by * 2, 4), groups(bz * 2, 4));
 
-        // Every brick starts "changed" with water on all faces, so the first
-        // water tick visits them all (CHANGED_BIT | all six face bits).
+        // Every brick starts "changed" with liquid on all faces, so the first
+        // tick visits them all (CHANGED_BIT | all six face bits).
         vkCmdFillBuffer(cmd, changed_.buffer, 0, VK_WHOLE_SIZE, 127u);
         vkCmdFillBuffer(cmd, activeList_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        // No gas anywhere yet: vents and steam wake their tiles when they emit.
+        vkCmdFillBuffer(cmd, gasChanged_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, gasActiveList_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (GpuImage* img : {&gasA_, &gasB_, &gasEmit_}) {
+            vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        }
         computeBarrier(cmd);
         const uint32_t yz[2] = {1u, 1u};
         vkCmdUpdateBuffer(cmd, activeList_.buffer, 4, sizeof(yz), yz);
+        vkCmdUpdateBuffer(cmd, gasActiveList_.buffer, 4, sizeof(yz), yz);
         computeBarrier(cmd);
     });
     parity_ = 0;
     invalidateLight();
 }
 
-void Engine::recordWaterTick(VkCommandBuffer cmd, PushConstants& pc) {
+void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery) {
     const uint32_t bx = uint32_t(dims_[0] / 8), by = uint32_t(dims_[1] / 8), bz = uint32_t(dims_[2] / 8);
+    const uint32_t tx = uint32_t(dims_[0] / 32), ty = uint32_t(dims_[1] / 32), tz = uint32_t(dims_[2] / 32);
     pc.misc[1] = parity_;
     pc.misc[3] = tickIndex_;
 
+    // Reset the liquid list's count and side counter (word 3). The gas list
+    // keeps last tick's count until the gas half, for the vents' budget.
     vkCmdFillBuffer(cmd, activeList_.buffer, 0, 4, 0u);
-    computeBarrier(cmd);
-    dispatch(cmd, WaterList, pc, groups(bx, 4), groups(by, 4), groups(bz, 4));
+    vkCmdFillBuffer(cmd, activeList_.buffer, 12, 4, 0u);
     computeBarrier(cmd);
 
+    // Liquids (water and lava).
+    dispatch(cmd, LiquidList, pc, groups(bx, 4), groups(by, 4), groups(bz, 4));
+    computeBarrier(cmd);
     const VkDeviceSize half = VkDeviceSize(brickCount_) * sizeof(uint32_t);
     vkCmdFillBuffer(cmd, changed_.buffer, (1u - parity_) * half, half, 0u);
     computeBarrier(cmd);
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[WaterSim]);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[LiquidSim]);
     for (uint32_t pass = 0; pass < 2; ++pass) {
         pc.misc[0] = pass;
         vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
         vkCmdDispatchIndirect(cmd, activeList_.buffer, 0);
         computeBarrier(cmd);
     }
+
+    if (stampQuery != UINT32_MAX) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, stampQuery + QuerySim);
+    }
+
+    // Gases. Runs after the liquids so this tick's steam is picked up now.
     pc.misc[0] = 0;
+    vkCmdFillBuffer(cmd, gasActiveList_.buffer, 0, 4, 0u);
+    vkCmdFillBuffer(cmd, gasActiveList_.buffer, 12, 4, 0u);
+    computeBarrier(cmd);
+    dispatch(cmd, GasList, pc, groups(tx, 4), groups(ty, 4), groups(tz, 4));
+    computeBarrier(cmd);
+    const VkDeviceSize gasHalf = VkDeviceSize(gasTileCount_) * sizeof(uint32_t);
+    vkCmdFillBuffer(cmd, gasChanged_.buffer, (1u - parity_) * gasHalf, gasHalf, 0u);
+    computeBarrier(cmd);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[GasSim]);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        pc.misc[0] = pass;
+        vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+        vkCmdDispatchIndirect(cmd, gasActiveList_.buffer, 0);
+        computeBarrier(cmd);
+    }
+    pc.misc[0] = 0;
+    if (stampQuery != UINT32_MAX) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, stampQuery + QueryGas);
+    }
     parity_ ^= 1u;
     ++tickIndex_;
+}
+
+void Engine::recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera) {
+    // An even number of ping-pong steps so the result lands in lightA.
+    // After generation or an edit: the whole volume until converged. While
+    // flows change the light: a window around the camera. Otherwise nothing.
+    const int lx = dims_[0] / 4, ly = dims_[1] / 4, lz = dims_[2] / 4;
+    int steps = 0;
+    int offset[3] = {0, 0, 0};
+    int size[3] = {lx, ly, lz};
+    if (lightStepsLeft_ > 0) {
+        steps = std::min(config_.lightIterations, lightStepsLeft_);
+        lightStepsLeft_ -= steps;
+    } else if (lightWindowFrames_ > 0) {
+        --lightWindowFrames_;
+        steps = config_.lightWindowSteps;
+        const int full[3] = {lx, ly, lz};
+        for (int i = 0; i < 3; ++i) {
+            size[i] = std::min(config_.lightWindowCells, full[i]);
+            const int centre = int(camera.position[i]) / 4;
+            offset[i] = std::clamp(centre - size[i] / 2, 0, full[i] - size[i]);
+        }
+    }
+    stats_.lightWindow = steps > 0 && lightStepsLeft_ == 0;
+    for (int i = 0; i < 3; ++i) {
+        pc.sonar[i] = float(offset[i]);
+    }
+    for (int i = 0; i < steps; ++i) {
+        pc.misc[1] = uint32_t(i & 1);
+        dispatch(cmd, LightPropagate, pc, groups(uint32_t(size[0]), 4), groups(uint32_t(size[1]), 4),
+                 groups(uint32_t(size[2]), 4));
+        computeBarrier(cmd);
+    }
+    for (int i = 0; i < 3; ++i) {
+        pc.sonar[i] = 0.0f;
+    }
 }
 
 void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& camera, float timeSeconds,
@@ -363,28 +476,24 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
 
     PushConstants pc = basePush(timeSeconds);
 
-    // Water: fixed-rate ticks decided by the caller.
+    // Flows: fixed-rate ticks decided by the caller. The liquid and gas
+    // halves are timed separately, summed over this frame's ticks.
+    const bool timed = queryPool_ != VK_NULL_HANDLE;
     for (int i = 0; i < simTicks; ++i) {
-        recordWaterTick(cmd, pc);
+        recordFlowTick(cmd, pc, (timed && i == simTicks - 1) ? q : UINT32_MAX);
     }
     if (simTicks > 0) {
-        VkBufferCopy copy{0, VkDeviceSize(slot) * 4, 4};
-        vkCmdCopyBuffer(cmd, activeList_.buffer, readback_.buffer, 1, &copy);
+        VkBufferCopy copies[2] = {{0, VkDeviceSize(slot) * kReadbackBytes, 16},
+                                  {0, VkDeviceSize(slot) * kReadbackBytes + 16, 16}};
+        vkCmdCopyBuffer(cmd, activeList_.buffer, readback_.buffer, 1, &copies[0]);
+        vkCmdCopyBuffer(cmd, gasActiveList_.buffer, readback_.buffer, 1, &copies[1]);
     }
-    if (queryPool_ != VK_NULL_HANDLE) {
+    if (timed && simTicks == 0) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QuerySim);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryGas);
     }
 
-    // Light: an even number of ping-pong steps so the result lands in lightA.
-    // Only while converging after a change; a settled light volume is free.
-    const uint32_t lx = uint32_t(dims_[0] / 4), ly = uint32_t(dims_[1] / 4), lz = uint32_t(dims_[2] / 4);
-    const int lightSteps = std::min(config_.lightIterations, lightStepsLeft_);
-    lightStepsLeft_ -= lightSteps;
-    for (int i = 0; i < lightSteps; ++i) {
-        pc.misc[1] = uint32_t(i & 1);
-        dispatch(cmd, LightPropagate, pc, groups(lx, 4), groups(ly, 4), groups(lz, 4));
-        computeBarrier(cmd);
-    }
+    recordLight(cmd, pc, camera);
     if (queryPool_ != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryLight);
     }
@@ -403,7 +512,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     pc.camRight[3] = camera.aspect;
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
     pc.misc[0] = uint32_t(std::max(0.0f, camera.sonarRange));
-    pc.misc[1] = 0;
+    pc.misc[1] = camera.gasFog ? 1u : 0u;
     pc.dims[3] = int32_t(std::max(0.0f, camera.microRadius));
     for (int i = 0; i < 3; ++i) {
         pc.sonar[i] = camera.sonarOrigin[i];
@@ -430,7 +539,17 @@ void Engine::collectStats(uint32_t slot) {
     stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;
     if (ticks > 0) {
-        std::memcpy(&stats_.activeBricks, static_cast<const uint8_t*>(readback_.mapped) + slot * 4, sizeof(uint32_t));
+        uint32_t words[8];
+        std::memcpy(words, static_cast<const uint8_t*>(readback_.mapped) + slot * kReadbackBytes, sizeof(words));
+        stats_.activeBricks = words[0];
+        stats_.materialChanges = words[3];
+        stats_.activeGasTiles = words[4];
+        stats_.fireTiles = words[7];
+        // Lava moving or gas drifting or burning changes the light: keep the
+        // window around the camera updating for a while after the last change.
+        if (stats_.materialChanges > 0 || stats_.fireTiles > 0 || stats_.activeGasTiles > 0) {
+            lightWindowFrames_ = 90;
+        }
     }
     if (!timestampsValid_[slot]) {
         return;
@@ -442,12 +561,15 @@ void Engine::collectStats(uint32_t slot) {
         return;
     }
     auto ms = [&](uint64_t a, uint64_t b) { return double(b - a) * timestampPeriodNs_ * 1e-6; };
-    // Water ticks run at 30 Hz, so most frames have none: keep the last
+    // Flow ticks run at 30 Hz, so most frames have none: keep the last
     // tick's cost instead of showing 0.
+    // The last tick of the frame is stamped between its liquid and gas
+    // halves; earlier ticks (when a frame runs two) are split the same way.
     if (ticks > 0) {
-        stats_.simMs = ms(ts[QueryStart], ts[QuerySim]) / ticks;
+        stats_.gasMs = ms(ts[QuerySim], ts[QueryGas]);
+        stats_.simMs = ms(ts[QueryStart], ts[QueryGas]) / ticks - stats_.gasMs;
     }
-    stats_.lightMs = ms(ts[QuerySim], ts[QueryLight]);
+    stats_.lightMs = ms(ts[QueryGas], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
 }
@@ -483,3 +605,44 @@ void Engine::saveScreenshot(const std::string& path) {
     }
     gpu_.destroyBuffer(staging);
 }
+
+std::vector<Engine::Source> Engine::findSources() {
+    const uint32_t w = uint32_t(dims_[0]), h = uint32_t(dims_[1]), d = uint32_t(dims_[2]);
+    std::vector<Source> out;
+    // One z-slab at a time keeps the staging buffer small.
+    const uint32_t slab = 32;
+    GpuBuffer staging = gpu_.createBuffer(VkDeviceSize(w) * h * slab, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    std::vector<uint8_t> seen;
+    for (uint32_t z0 = 0; z0 < d; z0 += slab) {
+        gpu_.immediate([&](VkCommandBuffer cmd) {
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageOffset = {0, 0, int32_t(z0)};
+            region.imageExtent = {w, h, slab};
+            vkCmdCopyImageToBuffer(cmd, material_.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        });
+        const auto* m = static_cast<const uint8_t*>(staging.mapped);
+        for (uint32_t z = 0; z < slab; ++z) {
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint8_t v = m[(uint64_t(z) * h + y) * w + x];
+                    if (v != 4 && v < 6) continue;
+                    // Outlets are up to 3x3 voxels: report one voxel per outlet.
+                    const int p[3] = {int(x), int(y), int(z0 + z)};
+                    bool known = false;
+                    for (const Source& s : out) {
+                        if (s.material == v && std::abs(s.voxel[0] - p[0]) <= 3 && std::abs(s.voxel[1] - p[1]) <= 3 &&
+                            std::abs(s.voxel[2] - p[2]) <= 3) {
+                            known = true;
+                            break;
+                        }
+                    }
+                    if (!known) out.push_back({v, {p[0], p[1], p[2]}});
+                }
+            }
+        }
+    }
+    gpu_.destroyBuffer(staging);
+    return out;
+}
+

@@ -35,8 +35,11 @@ The stats panel in the top-left (F1 toggles it; the title bar shows the same) ha
 simulation, light and ray-march passes, and how many water bricks are active. Fly to a few places
 (a big chamber, near a waterfall, over a lava pool) and note the numbers.
 
-Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Tab release the mouse,
-F1 stats, F11 fullscreen, Esc quit.
+Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Q sonar, M micro-voxels,
+G gas fog, Tab release the mouse, F1 stats, F11 fullscreen, Esc quit.
+
+Since the flows work (see [flows.md](flows.md)) the stats show liquid (water and lava) and gas
+time per tick separately, and `water_sim.comp`/`water_list.comp` are now `liquid_sim.comp`/`liquid_list.comp`.
 
 ## Frame budget (guess, to be measured)
 

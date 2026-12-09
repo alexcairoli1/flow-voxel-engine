@@ -17,9 +17,15 @@ struct EngineConfig {
     // Total steps after a light change before propagation stops. Lava is
     // static, so once the light volume has converged it costs nothing.
     int lightConvergeSteps = 768;
-    // Springs pause while more bricks than this are awake, so the water cost
-    // stays bounded however long the world runs. 0 disables springs.
+    // Sources (springs, lava and gas vents) pause while more liquid bricks
+    // than this are awake, so the flow cost stays bounded however long the
+    // world runs. 0 disables sources.
     uint32_t springBrickBudget = 24000;
+    // While flows change the light (lava moving, gas burning or drifting),
+    // light propagation runs in a cube of this many light cells (4 voxels
+    // each) around the camera, this many steps a frame (kept even).
+    int lightWindowCells = 96;
+    int lightWindowSteps = 4;
     float lightDecay = 0.996f;
     float exposure = 1.2f;
 };
@@ -40,21 +46,28 @@ struct CameraState {
     float sonarOrigin[3];
     float sonarRadius;
     float sonarRange;
+    bool gasFog;  // draw gas as volumetric fog
 };
 
 // GPU-side times for the last completed frame, in milliseconds.
 struct FrameStats {
-    double simMs = 0.0;
+    double simMs = 0.0;   // liquids (water and lava), per tick
+    double gasMs = 0.0;   // gases, per tick
     double lightMs = 0.0;
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
-    uint32_t activeBricks = 0;
+    uint32_t activeBricks = 0;     // liquid bricks awake last tick
+    uint32_t activeGasTiles = 0;   // gas tiles awake last tick
+    uint32_t materialChanges = 0;  // bricks where lava moved, cooled or crusted last tick
+    uint32_t fireTiles = 0;        // gas tiles with flame last tick
+    bool lightWindow = false;      // light updating around the camera
     int simTicks = 0;
     int lightStepsLeft = 0;  // 0 once the light volume has converged
 };
 
 // Owns the voxel world on the GPU and records every compute pass:
-// generation, occupancy, water simulation, light propagation and ray marching.
+// generation, occupancy, flow simulation (liquids and gases), light
+// propagation and ray marching.
 class Engine {
 public:
     // Frames the CPU may record while the GPU still works on earlier ones.
@@ -89,11 +102,33 @@ public:
 
     void saveScreenshot(const std::string& path);
 
+    // Sources (springs and vents) in the generated world, one entry per
+    // outlet: material id (see common.glsl) and centre in voxels. Slow: reads
+    // the whole material volume back. For finding test views.
+    struct Source {
+        uint32_t material;
+        int voxel[3];
+    };
+    std::vector<Source> findSources();
+
     // Stats text drawn in the top-left corner. Empty hides the overlay.
     void setOverlayText(const std::vector<std::string>& lines);
 
 private:
-    enum Pass { CaveGen, OccBrick, OccCoarse, LightInit, LightPropagate, WaterList, WaterSim, March, Overlay, PassCount };
+    enum Pass {
+        CaveGen,
+        OccBrick,
+        OccCoarse,
+        LightInit,
+        LightPropagate,
+        LiquidList,
+        LiquidSim,
+        GasList,
+        GasSim,
+        March,
+        Overlay,
+        PassCount
+    };
 
     static constexpr uint32_t kOverlayLines = 4;
     static constexpr uint32_t kOverlayLineLength = 96;
@@ -114,13 +149,18 @@ private:
     void createPipelines();
     void writeDescriptors();
     void dispatch(VkCommandBuffer cmd, Pass pass, PushConstants& pc, uint32_t x, uint32_t y, uint32_t z);
-    void recordWaterTick(VkCommandBuffer cmd, PushConstants& pc);
+    // stampQuery: first query of this frame's slot to timestamp the liquid
+    // and gas halves of this tick, or UINT32_MAX for none.
+    void recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery);
+    void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
     Gpu& gpu_;
     EngineConfig config_;
     int dims_[3]{};
     uint32_t brickCount_ = 0;
+    uint32_t gasTileCount_ = 0;
+    int lightWindowFrames_ = 0;  // frames left to run the light window
     uint32_t parity_ = 0;
     uint32_t frameIndex_ = 0;
     uint32_t tickIndex_ = 0;
@@ -130,7 +170,8 @@ private:
 
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
-    GpuBuffer changed_, activeList_, readback_, overlay_;
+    GpuImage gasA_, gasB_, gasEmit_;
+    GpuBuffer changed_, activeList_, gasChanged_, gasActiveList_, readback_, overlay_;
     uint32_t overlayLines_ = 0;
     VkSampler lightSampler_ = VK_NULL_HANDLE;
 

@@ -4,9 +4,11 @@ A voxel engine for an underground mining game where flow simulation is the core 
 
 Plan: [Flow-Physics Voxel Engine: Initial Plan](https://claude.ai/artifact/Gk5b7v5RAaEu7iyTNoMhKM)
 
-## Status: Phase 0 (tech spike)
+## Status: flow simulation
 
-Phase 0 must show that one generated 128 m cave, lit only by lava and with water flowing, renders at 120 fps at 1440p on an RTX 3070-class GPU. Nothing else gets built until that works. See [docs/phase0.md](docs/phase0.md) for what is built, how to measure it, and the controls.
+Phase 0 passed: a generated cave lit only by lava, with water flowing, renders far above 120 fps at 1440p on an RTX 3070 laptop. See [docs/phase0.md](docs/phase0.md) for how it is built, how to measure it, and the controls, and [docs/micro-voxel-sonar.md](docs/micro-voxel-sonar.md) for the look and the sonar.
+
+Now: the rest of the flows. Lava flows and cools to basalt, water boils to steam on lava, toxic gas sinks, explosive gas rises and burns. See [docs/flows.md](docs/flows.md). (The plan calls this Phase 2; it was brought ahead of Phase 1's streaming and edits.)
 
 ## Stack
 

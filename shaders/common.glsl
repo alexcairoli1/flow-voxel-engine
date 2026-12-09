@@ -8,7 +8,7 @@ layout(push_constant) uniform PushConstants {
     vec4 camUp;     // xyz: up;      w: exposure
     ivec4 dims;     // xyz: voxel grid size; w: spring budget (water), micro-voxel radius in voxels (march)
     vec4 params;    // x: time (s); y: voxel size (m); z: light decay; w: lamp on (0/1)
-    uvec4 misc;     // x: pass (water), sonar range in voxels (march); y: parity; z: frame index; w: sim tick
+    uvec4 misc;     // x: pass (flows), sonar range in voxels (march); y: parity (flows), bit 0 gas fog on (march); z: frame index; w: sim tick
     vec4 sonar;     // xyz: sonar pulse origin in voxel units; w: shell radius in voxels (<= 0: no pulse)
 } pc;  // 128 bytes, the guaranteed push-constant minimum: keep it there.
 
@@ -16,13 +16,26 @@ const uint MAT_AIR = 0u;
 const uint MAT_ROCK = 1u;
 const uint MAT_BASALT = 2u;
 const uint MAT_LAVA = 3u;
-const uint MAT_SPRING = 4u;
+const uint MAT_SPRING = 4u;       // water source, feeds the cell below
+const uint MAT_MAGMA = 5u;        // glowing vein in the rock: emits light and heat, never flows
+const uint MAT_LAVA_VENT = 6u;    // lava source, feeds the cell below
+const uint MAT_TOXIC_VENT = 7u;   // toxic gas source in a floor, feeds the gas cell above
+const uint MAT_FIRE_VENT = 8u;    // explosive gas source in a ceiling, feeds the gas cell below
+// MAT_LAVA is liquid: its amount lives in the fluid images like water's.
+// A cell holds water when its material is AIR, lava when it is LAVA.
+
+bool isHot(uint m) { return m == MAT_LAVA || m == MAT_MAGMA || m == MAT_LAVA_VENT; }
+bool isSource(uint m) { return m == MAT_SPRING || m >= MAT_LAVA_VENT; }
 
 const uint OCC_SOLID = 1u;
 const uint OCC_WATER = 2u;
-const uint OCC_SPRING = 4u;
+const uint OCC_SPRING = 4u;  // brick holds a source (spring or vent): always simulated
+const uint OCC_GAS = 8u;     // coarse cells only: gas present (the ray marcher draws fog there)
 
 const uint WATER_CAP = 255u;
+
+// Light emitted by a 4x4x4 light cell that is all lava (scaled by how much is).
+const vec3 LAVA_LIGHT = vec3(1.0, 0.32, 0.06) * 6.0;
 
 // Per-brick water activity, written by water_sim and read by water_list:
 // CHANGED_BIT if water moved, plus one bit per face that has water on it.
@@ -37,6 +50,31 @@ const uint CHANGED_BIT = 64u;
 ivec3 brickDims() { return pc.dims.xyz / 8; }
 ivec3 coarseDims() { return pc.dims.xyz / 32; }
 ivec3 lightDims() { return pc.dims.xyz / 4; }
+// Gas lives on the light grid (one cell per 4x4x4 voxels); a gas tile is
+// 8x8x8 gas cells, which is exactly one 32^3 coarse occupancy cell.
+ivec3 gasDims() { return pc.dims.xyz / 4; }
+ivec3 gasTileDims() { return pc.dims.xyz / 32; }
+uint gasTileIndex(ivec3 t) {
+    ivec3 d = gasTileDims();
+    return uint(t.x + d.x * (t.y + d.y * t.z));
+}
+ivec3 gasTileCoord(uint index) {
+    ivec3 d = gasTileDims();
+    int i = int(index);
+    return ivec3(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
+}
+
+// Gas sources reach the gas simulation through an r32ui image on the gas
+// grid, added to with atomics: 12 bits of steam, 10 each of toxic and
+// explosive gas. Each voxel adds at most EMIT_MAX per pass, so a cell's 64
+// voxels over two passes can't overflow a field.
+const uint EMIT_STEAM_SHIFT = 0u;
+const uint EMIT_TOXIC_SHIFT = 12u;
+const uint EMIT_FIRE_SHIFT = 22u;
+const uint EMIT_STEAM_MAX = 24u;
+const uint EMIT_GAS_MAX = 7u;
+const uint EMIT_STEAM_MASK = 4095u;
+const uint EMIT_GAS_MASK = 1023u;
 
 bool inVolume(ivec3 p) { return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, pc.dims.xyz)); }
 

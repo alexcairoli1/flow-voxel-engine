@@ -3,7 +3,7 @@
 #include "common.glsl"
 
 // One invocation per 8x8x8 brick: records whether it holds any solid voxel,
-// any water, or a spring. Run once after generation (and later after edits).
+// any liquid (water or lava), or a source. Run once after generation (and later after edits).
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -24,7 +24,7 @@ void main() {
                 ivec3 p = base + ivec3(x, y, z);
                 uint m = imageLoad(materialImg, p).r;
                 if (m != MAT_AIR) flags |= OCC_SOLID;
-                if (m == MAT_SPRING) flags |= OCC_SPRING;
+                if (isSource(m)) flags |= OCC_SPRING;
                 if (imageLoad(waterA, p).r != 0u) flags |= OCC_WATER;
             }
         }

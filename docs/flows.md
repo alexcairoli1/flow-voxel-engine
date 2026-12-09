@@ -1,0 +1,109 @@
+# Flows: lava, steam, toxic gas, explosive gas
+
+The plan's flow simulation (its Phase 2), built ahead of streaming and edits. Water,
+lava, steam, toxic gas, explosive gas and light now move and react in the same world.
+
+Gate from the plan: **water meets lava and makes steam; the simulation stays under 1.5 ms.**
+
+## What happens in the world
+
+| Element | Where it comes from | How it moves | What it does |
+| --- | --- | --- | --- |
+| Water | Springs in upper ceilings | Falls, then levels out sideways (unchanged from Phase 0) | Boils to steam where it touches lava, magma or a lava vent; quenches lava to basalt |
+| Lava | Pools at the bottom (one flat level, so they start at rest); lava vents in mid-level ceilings | Same rules as water but viscous: falls at most 32/255 a tick, needs a thick layer to spread, spreads slowly | Thin, still lava crusts to basalt; touching water it quenches to basalt; lights its surroundings as it moves |
+| Magma veins | In the rock (were static "lava" in Phase 0) | Never moves | Glows, heats: boils water and ignites gas |
+| Steam | Made by boiling water | Rises about 4 m/s, spreads under ceilings | Condenses away from heat; dims light; drawn as white fog lit by the lava |
+| Toxic gas | Vents in floors | Sinks, pools in low pockets, spreads slowly | Dims light; drawn as a green haze |
+| Explosive gas | Vents in ceilings | Rises, collects in ceiling pockets | Ignites from heat or flame next door; burns as a fast front that lights the cave and leaves some vapour |
+
+All rates are in `shaders/reactions.glsl`, the first form of the plan's reaction table
+(compile-time constants for now; live tuning through a debug UI comes later).
+
+## How it works
+
+### Liquids: water and lava share one set of images
+
+A cell's fluid amount (0 to 255, in the `waterA`/`waterB` images) is water when the
+cell's material is AIR and lava when it is LAVA, so no extra memory was needed. Lava
+flowing into an empty cell turns its material to LAVA; lava draining away turns it back to
+AIR; quenching or crusting turns it to BASALT.
+
+`liquid_sim.comp` (was `water_sim.comp`) keeps Phase 0's scheme: one workgroup per awake
+8x8x8 brick, two passes (fall, then spread), every flow computed from the old state for a
+pair of cells so the passes are conservative without atomics. Reactions are decided per
+cell from the same old state, so both cells of a pair agree: water beside something hot
+boils, lava beside water quenches (1 in 3 per tick, so the crust grows as a front), and a
+cell that receives both water and lava in the same pass becomes basalt.
+
+Material changes are written in place. A neighbouring brick can read the old or the new
+material during the same pass, which can lose or duplicate a little liquid at a lava
+front. Accepted for now: the front is where liquid is being destroyed anyway.
+
+The second pass also refreshes, for the 2x2x2 light cells the brick covers, the light
+source (how much hot material, if it has an exposed surface) and how open the cell is.
+That keeps the light and the gas walls up to date as lava moves, at no cost to sleeping
+bricks.
+
+### Gases: a coarse grid of their own
+
+Gas lives on the light grid: one cell per 4x4x4 voxels (80 cm). Each cell holds steam,
+toxic and explosive gas (they mix) plus a flame value, as RGBA8. At 256 m that is 2 x
+64 MB, plus 64 MB for new gas arriving from the liquids. A gas tile is 8x8x8 cells, which
+is exactly one 32^3 coarse occupancy cell.
+
+`gas_list.comp` and `gas_sim.comp` mirror the liquids: tiles sleep unless they or a
+neighbour with gas on the shared face changed last tick; pass 0 moves gas up or down
+between cell pairs (buoyancy), pass 1 mixes with the six neighbours, then adds new gas
+and runs ignition, burning and condensation. A cell is open when at least a tenth of its
+voxels are air.
+
+Liquids hand gas over through `gasEmit`, an r32ui image on the gas grid that the liquid
+pass adds to with atomics (12 bits of steam, 10 each of toxic and explosive) and the gas
+pass reads and clears. Whoever emits also marks the gas tile changed, so it wakes.
+
+### Light
+
+Light propagation used to stop once settled, because lava never moved. Now, while lava
+moves or gas burns or drifts, it runs 4 steps a frame in a 77 m cube around the camera
+(`--light-window-m`); far away the light keeps its last converged state until the camera
+comes near. Burning gas adds light; steam and toxic gas dim it.
+
+### Drawing gas
+
+After the surface is found, `march.comp` walks the ray again through coarse cells flagged
+as holding visible gas (other cells are skipped in one step), sampling the gas volume
+every 3 voxels or more (further out), at most 160 samples. Fog is lit by the lava light
+volume and the head lamp; flame glows. **G** toggles it, `--no-fog` turns it off headless.
+
+### Budgets
+
+Sources (springs and lava vents) pause while more than `--spring-budget` liquid bricks
+are awake (24000), as in Phase 0. Gas vents also pause above 3000 awake gas tiles (an
+eighth of that budget). Toxic and explosive gas do not decay, so pockets fill up to the
+vent's cap and settle; steam always condenses away.
+
+## Testing tools
+
+- `--list-sources` prints every spring and vent in metres, to aim test cameras.
+- `--also-camera x,y,z,yaw,pitch` (repeatable) saves more views of the final headless
+  frame, named after `--screenshot` with `_1`, `_2`, ...
+
+Good views in the 128 x 64 m world (`--extent-m 128 --height-m 64`) after 300 frames:
+`--camera 20,15,13,180,-5` (waterfall onto a lava pool, with crust and steam) and
+`--camera 51.2,27,30,0,10` (lava fall from a vent).
+
+## Known limits
+
+- Steam condenses into nothing rather than back into water.
+- Burning gas does not yet carve rock or push other fluids (the plan's explosion front):
+  that comes with edits and explosives.
+- Lava cells draw as full blocks whatever their amount, so a thin flow looks chunky
+  until it crusts.
+- Gas cells are 80 cm, so a gas pocket's edge follows the rock only roughly, and a crack
+  narrower than that does not pass gas.
+- The light only updates near the camera while flows run.
+- Determinism: in-place material writes make lava fronts slightly order-dependent.
+
+## Results
+
+To fill in from the RTX 3070 run (see the PR).

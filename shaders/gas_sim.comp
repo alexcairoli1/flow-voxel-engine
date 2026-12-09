@@ -1,0 +1,204 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "reactions.glsl"
+
+// Gases on a coarse grid (one cell per 4x4x4 voxels, 80 cm at 20 cm voxels),
+// one workgroup per active 8x8x8 gas tile. Each cell holds three gases that
+// mix freely, plus a flame value:
+//   r: steam      rises, spreads under ceilings, condenses away from heat
+//   g: toxic gas  heavier than air: sinks and pools in low pockets
+//   b: explosive  lighter than air: collects in ceiling pockets, ignites
+//   a: fire       a burning front; lights the cave and fades in a few ticks
+// A cell is open if at least a tenth of its voxels are air (lightInit.a,
+// kept up to date by the liquid simulation as lava moves).
+//
+// Same pair-flow scheme as the liquids, so both passes are conservative:
+//   pass 0 (buoyancy):  gasA -> gasB, rising and sinking between cell pairs
+//   pass 1 (diffusion): gasB -> gasA, six-way mixing, then sources and
+//                       reactions (new steam and vent gas, ignition, burning,
+//                       condensation).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
+layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
+layout(binding = 13, rgba8) uniform image3D gasA;
+layout(binding = 14, rgba8) uniform image3D gasB;
+layout(binding = 15, r32ui) uniform uimage3D gasEmit;
+layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
+layout(binding = 17, std430) buffer GasActiveList {
+    uint groupsX;
+    uint groupsY;
+    uint groupsZ;
+    uint fireTiles;  // tiles with flame this tick (the light volume needs updating)
+    uint tiles[];
+};
+
+const uint GAS_CAP = 255u;
+const uint GAS_VISIBLE = 4u;
+const int TILE = 10;
+shared uint gtile[TILE * TILE * TILE];  // packed rgba amounts, r in the low byte
+shared uint ftile[TILE * TILE * TILE];  // bit 0 open, bit 1 hot
+shared uint sharedActivity;
+shared uint sharedAny;
+shared uint sharedVisible;
+shared uint sharedFaces;
+shared uint sharedFire;
+
+int tileIndex(ivec3 t) { return t.x + TILE * (t.y + TILE * t.z); }
+uvec4 gas(ivec3 t) {
+    uint v = gtile[tileIndex(t)];
+    return uvec4(v & 0xffu, (v >> 8) & 0xffu, (v >> 16) & 0xffu, v >> 24);
+}
+bool open(ivec3 t) { return (ftile[tileIndex(t)] & 1u) != 0u; }
+bool hot(ivec3 t) { return (ftile[tileIndex(t)] & 2u) != 0u; }
+
+const ivec3 UP = ivec3(0, 1, 0);
+const ivec3 FACES6[6] = ivec3[6](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(0, 0, 1),
+                                 ivec3(0, 0, -1));
+
+// Gas rising from lower into the cell above it (channel c).
+uint rise(ivec3 lower, int c, uint div) {
+    ivec3 upper = lower + UP;
+    if (!open(lower) || !open(upper)) return 0u;
+    return min(gas(lower)[c], GAS_CAP - gas(upper)[c]) / div;
+}
+
+// Gas sinking from upper into the cell below it.
+uint sink(ivec3 upper, int c, uint div) {
+    ivec3 lower = upper - UP;
+    if (!open(lower) || !open(upper)) return 0u;
+    return min(gas(upper)[c], GAS_CAP - gas(lower)[c]) / div;
+}
+
+// Antisymmetric mixing from a to b.
+int diffuse(uint a, ivec3 b, int c, uint div) {
+    if (!open(b)) return 0;
+    uint gb = gas(b)[c];
+    if (max(a, gb) < GAS_MIN_DIFFUSE) return 0;
+    return (int(a) - int(gb)) / int(div);
+}
+
+void main() {
+    uint tileId = tiles[gl_WorkGroupID.x];
+    ivec3 origin = gasTileCoord(tileId) * 8;
+    uint pass = pc.misc.x;
+    ivec3 gd = gasDims();
+
+    if (gl_LocalInvocationIndex == 0u) {
+        sharedActivity = 0u;
+        sharedAny = 0u;
+        sharedVisible = 0u;
+        sharedFaces = 0u;
+        sharedFire = 0u;
+    }
+    for (uint i = gl_LocalInvocationIndex; i < uint(TILE * TILE * TILE); i += 512u) {
+        ivec3 t = ivec3(int(i) % TILE, (int(i) / TILE) % TILE, int(i) / (TILE * TILE));
+        ivec3 g = origin + t - 1;
+        uint packed = 0u;
+        uint flags = 0u;
+        if (all(greaterThanEqual(g, ivec3(0))) && all(lessThan(g, gd))) {
+            vec4 v = pass == 0u ? imageLoad(gasA, g) : imageLoad(gasB, g);
+            uvec4 u = uvec4(v * 255.0 + 0.5);
+            packed = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
+            vec4 li = imageLoad(lightInit, g);
+            flags = (li.a > 0.1 ? 1u : 0u) | (li.r > 0.2 ? 2u : 0u);
+        }
+        gtile[i] = packed;
+        ftile[i] = flags;
+    }
+    barrier();
+
+    ivec3 local = ivec3(gl_LocalInvocationID);
+    ivec3 t = local + 1;
+    ivec3 g = origin + local;
+    uvec4 before = gas(t);
+    ivec4 result = ivec4(0);
+
+    // Consume new gas every pass-1 tick, open cell or not, so it never piles up.
+    uint emitted = 0u;
+    if (pass == 1u) {
+        emitted = imageLoad(gasEmit, g).r;
+        if (emitted != 0u) imageStore(gasEmit, g, uvec4(0u));
+    }
+
+    if (open(t)) {
+        if (pass == 0u) {
+            result.r = int(before.r) - int(rise(t, 0, STEAM_RISE_DIV)) + int(rise(t - UP, 0, STEAM_RISE_DIV));
+            result.g = int(before.g) - int(sink(t, 1, TOXIC_SINK_DIV)) + int(sink(t + UP, 1, TOXIC_SINK_DIV));
+            result.b = int(before.b) - int(rise(t, 2, FIRE_GAS_RISE_DIV)) + int(rise(t - UP, 2, FIRE_GAS_RISE_DIV));
+            result.a = int(before.a);
+        } else {
+            ivec3 outflow = ivec3(0);
+            uint neighbourFire = 0u;
+            for (int i = 0; i < 6; ++i) {
+                ivec3 n = t + FACES6[i];
+                outflow.x += diffuse(before.r, n, 0, STEAM_DIFFUSE_DIV);
+                outflow.y += diffuse(before.g, n, 1, TOXIC_DIFFUSE_DIV);
+                outflow.z += diffuse(before.b, n, 2, FIRE_GAS_DIFFUSE_DIV);
+                neighbourFire = max(neighbourFire, gas(n).a);
+            }
+            result.rgb = ivec3(before.rgb) - outflow;
+
+            // New gas from liquids (steam) and vents.
+            result.r += int((emitted >> EMIT_STEAM_SHIFT) & EMIT_STEAM_MASK);
+            result.g += int((emitted >> EMIT_TOXIC_SHIFT) & EMIT_GAS_MASK);
+            result.b += int((emitted >> EMIT_FIRE_SHIFT) & EMIT_GAS_MASK);
+
+            // Explosive gas: ignites from heat or flame next door, burns fast.
+            bool ignite = before.b >= IGNITE_MIN &&
+                          (hot(t) || before.a > 0u || neighbourFire >= IGNITE_NEIGHBOUR_FIRE);
+            if (ignite) {
+                int burnt = min(max(result.b, 0), int(BURN_RATE));
+                result.b -= burnt;
+                result.r += burnt / int(SMOKE_PER_BURN_DIV);
+                result.a = 255;
+            } else {
+                result.a = max(int(before.a) - int(FIRE_DECAY), 0);
+            }
+
+            // Steam away from heat condenses.
+            if (!hot(t) && result.r > 0 && (pc.misc.w % STEAM_COOL_TICKS) == 0u) {
+                result.r -= 1;
+            }
+        }
+    }
+    uvec4 after = uvec4(clamp(result, ivec4(0), ivec4(int(GAS_CAP))));
+
+    if (pass == 0u) {
+        imageStore(gasB, g, vec4(after) / 255.0);
+    } else {
+        imageStore(gasA, g, vec4(after) / 255.0);
+    }
+
+    if (any(notEqual(after, before))) atomicOr(sharedActivity, 1u);
+    if (after.r + after.g + after.b + after.a != 0u) {
+        atomicOr(sharedAny, 1u);
+        uint faces = (local.x == 7 ? FACE_POS_X : 0u) | (local.x == 0 ? FACE_NEG_X : 0u) |
+                     (local.y == 7 ? FACE_POS_Y : 0u) | (local.y == 0 ? FACE_NEG_Y : 0u) |
+                     (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
+        if (faces != 0u) atomicOr(sharedFaces, faces);
+    }
+    if (after.a != 0u) sharedFire = 1u;
+    // Only tiles with gas thick enough to see are flagged for the fog walk.
+    if (max(max(after.r, after.g), max(after.b, after.a)) >= GAS_VISIBLE) sharedVisible = 1u;
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u) {
+        uint tilesTotal = uint(gasTileDims().x * gasTileDims().y * gasTileDims().z);
+        uint curOffset = (1u - pc.misc.y) * tilesTotal;
+        if (sharedActivity != 0u) {
+            atomicOr(gasChanged[curOffset + tileId], CHANGED_BIT | sharedFaces);
+        }
+        if (pass == 1u) {
+            ivec3 c = gasTileCoord(tileId);
+            if (sharedVisible != 0u) {
+                imageAtomicOr(coarseOcc, c, OCC_GAS);
+            } else {
+                imageAtomicAnd(coarseOcc, c, ~OCC_GAS);
+            }
+            if (sharedFire != 0u) atomicAdd(fireTiles, 1u);
+        }
+    }
+}
