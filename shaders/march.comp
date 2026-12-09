@@ -1,0 +1,259 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "noise.glsl"
+
+// Primary visibility by hierarchical ray marching, one invocation per pixel.
+// Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
+// only bricks that hold something are walked voxel by voxel (DDA).
+// Lava is the only light in the world; the player carries a head lamp.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
+layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
+layout(binding = 4, r32ui) uniform readonly uimage3D coarseOcc;
+layout(binding = 8, rgba8) uniform writeonly image2D outputImg;
+layout(binding = 11) uniform sampler3D lightTex;
+
+const int MAX_STEPS = 768;
+const uint WATER_VISIBLE = 24u;
+
+struct Hit {
+    bool solid;
+    float t;
+    vec3 normal;
+    uint material;
+    ivec3 voxel;
+    bool water;
+    ivec3 waterVoxel;
+    float waterT;
+    vec3 waterNormal;
+    float waterDepth;
+};
+
+// Keeps every direction component away from zero with its sign intact, so the
+// step direction and 1/d always agree (rays parallel to an axis otherwise leak).
+vec3 safeDirection(vec3 d) {
+    vec3 s = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(d, vec3(0.0)));
+    return s * max(abs(d), vec3(1e-6));
+}
+
+float boxExit(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
+    vec3 t0 = (boxMin - ro) * invDir;
+    vec3 t1 = (boxMax - ro) * invDir;
+    vec3 tFar = max(t0, t1);
+    return min(min(tFar.x, tFar.y), tFar.z);
+}
+
+vec2 boxIntersect(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
+    vec3 t0 = (boxMin - ro) * invDir;
+    vec3 t1 = (boxMax - ro) * invDir;
+    vec3 tNear = min(t0, t1);
+    vec3 tFar = max(t0, t1);
+    return vec2(max(max(tNear.x, tNear.y), tNear.z), min(min(tFar.x, tFar.y), tFar.z));
+}
+
+Hit trace(vec3 ro, vec3 rd) {
+    Hit hit;
+    hit.solid = false;
+    hit.water = false;
+    hit.waterDepth = 0.0;
+    hit.t = 1e30;
+
+    rd = safeDirection(rd);
+    vec3 invDir = 1.0 / rd;
+    vec3 dims = vec3(pc.dims.xyz);
+    vec2 span = boxIntersect(ro, invDir, vec3(0.0), dims);
+    if (span.y < max(span.x, 0.0)) {
+        return hit;
+    }
+    float t = max(span.x, 0.0) + 1e-3;
+    ivec3 stepDir = ivec3(sign(rd));
+
+    for (int i = 0; i < MAX_STEPS && t < span.y; ++i) {
+        vec3 pos = ro + rd * t;
+        ivec3 v = clamp(ivec3(floor(pos)), ivec3(0), pc.dims.xyz - 1);
+
+        ivec3 c = v >> 5;
+        if (imageLoad(coarseOcc, c).r == 0u) {
+            t = max(boxExit(ro, invDir, vec3(c * 32), vec3(c * 32 + 32)), t + 0.01) + 1e-3;
+            continue;
+        }
+        ivec3 b = v >> 3;
+        if ((imageLoad(brickOcc, b).r & (OCC_SOLID | OCC_WATER)) == 0u) {
+            t = max(boxExit(ro, invDir, vec3(b * 8), vec3(b * 8 + 8)), t + 0.01) + 1e-3;
+            continue;
+        }
+
+        // Voxel DDA inside this brick.
+        ivec3 bMin = b * 8;
+        ivec3 bMax = bMin + 7;
+        vec3 tMax = (vec3(v) + max(vec3(stepDir), 0.0) - ro) * invDir;
+        vec3 tDelta = abs(invDir);
+        vec3 tNear = (vec3(v) + vec3(lessThan(rd, vec3(0.0))) - ro) * invDir;
+        int axis = tNear.x > tNear.y ? (tNear.x > tNear.z ? 0 : 2) : (tNear.y > tNear.z ? 1 : 2);
+        float tEnter = t;
+        for (int s = 0; s < 24; ++s) {
+            uint m = imageLoad(materialImg, v).r;
+            vec3 n = vec3(0.0);
+            n[axis] = -float(stepDir[axis]);
+            if (m != MAT_AIR) {
+                hit.solid = true;
+                hit.t = tEnter;
+                hit.normal = n;
+                hit.material = m;
+                hit.voxel = v;
+                return hit;
+            }
+            uint w = imageLoad(waterA, v).r;
+            if (w >= WATER_VISIBLE) {
+                if (!hit.water) {
+                    hit.water = true;
+                    hit.waterT = tEnter;
+                    hit.waterVoxel = v;
+                    hit.waterNormal = n;
+                }
+                hit.waterDepth += 1.0;
+            }
+            axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
+            tEnter = tMax[axis];
+            v[axis] += stepDir[axis];
+            tMax[axis] += tDelta[axis];
+            if (any(lessThan(v, bMin)) || any(greaterThan(v, bMax))) {
+                break;
+            }
+        }
+        // max() guarantees progress when a ray runs exactly along a cell boundary.
+        t = max(tEnter, t + 0.01) + 1e-3;
+    }
+    return hit;
+}
+
+vec3 materialColour(uint m, ivec3 v) {
+    float n = hash01(v);
+    float n2 = hash01(v >> 2);
+    vec3 base;
+    if (m == MAT_ROCK) {
+        base = mix(vec3(0.30, 0.27, 0.24), vec3(0.40, 0.36, 0.31), n2) * (0.85 + 0.3 * n);
+    } else if (m == MAT_BASALT) {
+        base = mix(vec3(0.10, 0.10, 0.11), vec3(0.17, 0.16, 0.16), n2) * (0.85 + 0.3 * n);
+    } else if (m == MAT_SPRING) {
+        base = vec3(0.22, 0.30, 0.33);
+    } else {
+        base = vec3(0.5);
+    }
+    return base;
+}
+
+vec3 lavaEmission(ivec3 v, float time) {
+    float n = hash01(v);
+    float flicker = 0.8 + 0.2 * sin(time * 1.7 + n * 6.28) * sin(time * 0.6 + float(v.x + v.z) * 0.15);
+    vec3 hot = vec3(4.0, 1.4, 0.25);
+    vec3 crust = vec3(0.6, 0.08, 0.01);
+    return mix(crust, hot, smoothstep(0.35, 0.9, n * flicker));
+}
+
+vec3 sampleLight(vec3 pos, vec3 n) {
+    // pos is in voxel units; the light volume covers the same space at 1/4 resolution.
+    vec3 uvw = (pos + n * 2.5) / vec3(pc.dims.xyz);
+    return texture(lightTex, uvw).rgb;
+}
+
+vec3 headLamp(vec3 pos, vec3 n, vec3 rd, float t) {
+    if (pc.params.w < 0.5) return vec3(0.0);
+    float metres = t * pc.params.y;
+    float cone = smoothstep(0.82, 0.97, dot(rd, pc.camFwd.xyz));
+    float fall = 1.0 / (1.0 + 0.2 * metres * metres);
+    return vec3(1.0, 0.95, 0.85) * 1.3 * cone * fall * max(dot(n, -rd), 0.0);
+}
+
+uint waterAt(ivec3 v) { return inVolume(v) ? imageLoad(waterA, v).r : 0u; }
+
+// Moving surface detail for water, in [-1, 1], plus a foam amount in [0, 1].
+// Falling water and side faces get streaks sliding downward; pools get
+// ripples drifting along the flow, estimated from the water-level slope.
+vec2 waterPattern(ivec3 v, vec3 pos, vec3 n, float time) {
+    vec3 m = pos * pc.params.y;  // metres
+    ivec3 below = v - ivec3(0, 1, 0);
+    bool falling = inVolume(below) && imageLoad(materialImg, below).r == MAT_AIR && waterAt(below) < WATER_CAP - 4u;
+    if (falling || abs(n.y) < 0.5) {
+        float streak = snoise(vec3(m.x * 2.5, m.y * 0.6 + time * 2.2, m.z * 2.5)) * 0.65 +
+                       snoise(vec3(m.x * 6.0, m.y * 1.5 + time * 3.5, m.z * 6.0)) * 0.35;
+        float foam = falling ? smoothstep(0.35, 0.9, streak) : 0.0;
+        return vec2(streak, foam);
+    }
+    float gx = float(waterAt(v - ivec3(1, 0, 0))) - float(waterAt(v + ivec3(1, 0, 0)));
+    float gz = float(waterAt(v - ivec3(0, 0, 1))) - float(waterAt(v + ivec3(0, 0, 1)));
+    vec2 slope = vec2(gx, gz);
+    float speed = clamp(length(slope) / 48.0, 0.15, 1.0);
+    vec2 dir = length(slope) > 0.5 ? normalize(slope) : vec2(0.7, 0.7);
+    vec2 uv = m.xz - dir * time * 0.9 * speed;
+    float ripple = snoise(vec3(uv * 1.4, time * 0.25)) * 0.6 + snoise(vec3(uv * 3.8, time * 0.45)) * 0.4;
+    // Water landing from above churns white.
+    bool landing = waterAt(v + ivec3(0, 1, 0)) > 0u;
+    float foam = landing ? smoothstep(0.1, 0.8, ripple + 0.3) : 0.0;
+    return vec2(ripple, foam);
+}
+
+vec3 tonemap(vec3 x) {
+    // ACES fitted (Narkowicz), then gamma 2.2.
+    x *= pc.camUp.w;
+    x = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    return pow(x, vec3(1.0 / 2.2));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputImg);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float tanHalf = pc.camFwd.w;
+    float aspect = pc.camRight.w;
+    vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * tanHalf * aspect + pc.camUp.xyz * ndc.y * tanHalf);
+    vec3 ro = pc.camPos.xyz;
+
+    Hit hit = trace(ro, rd);
+    float time = pc.params.x;
+    vec3 colour = vec3(0.0);
+    float distT = 4000.0;
+
+    if (hit.solid) {
+        vec3 pos = ro + rd * hit.t;
+        distT = hit.t;
+        if (hit.material == MAT_LAVA) {
+            colour = lavaEmission(hit.voxel, time);
+        } else {
+            vec3 albedo = materialColour(hit.material, hit.voxel);
+            vec3 light = sampleLight(pos, hit.normal) + headLamp(pos, hit.normal, rd, hit.t) + vec3(0.004);
+            colour = albedo * light;
+        }
+    }
+
+    if (hit.water) {
+        vec3 wpos = ro + rd * hit.waterT;
+        vec3 light = sampleLight(wpos, hit.waterNormal) + headLamp(wpos, hit.waterNormal, rd, hit.waterT);
+        float depth = hit.waterDepth * pc.params.y;
+        vec3 absorb = exp(-vec3(0.45, 0.12, 0.08) * depth * 5.0);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, hit.waterNormal), 0.0), 5.0);
+        vec2 pattern = waterPattern(hit.waterVoxel, wpos, hit.waterNormal, time);
+        float shimmer = 1.0 + 0.6 * pattern.x;
+        vec3 surface = vec3(0.09, 0.15, 0.17) * light * shimmer + fresnel * light * 0.6 * shimmer;
+        surface += vec3(0.6, 0.65, 0.68) * light * pattern.y * 0.5;
+        // Even a thin sheet of water hides some of what is behind it.
+        float cover = 0.25 + 0.2 * clamp(pattern.x, 0.0, 1.0);
+        colour = mix(colour * absorb * (1.0 - fresnel), surface, cover) + surface * (1.0 - cover) * 0.5;
+        distT = hit.waterT;
+    }
+
+    // Thin dark haze so distance reads in the gloom.
+    float metres = distT * pc.params.y;
+    float haze = 1.0 - exp(-metres * 0.012);
+    colour = mix(colour, vec3(0.004, 0.003, 0.003), haze);
+
+    imageStore(outputImg, pixel, vec4(tonemap(colour), 1.0));
+}

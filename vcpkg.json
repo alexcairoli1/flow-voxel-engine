@@ -2,8 +2,10 @@
   "name": "flow-voxel-engine",
   "version-string": "0.0.1",
   "dependencies": [
-    "sdl3",
-    "glm",
+    {
+      "name": "sdl3",
+      "features": ["vulkan"]
+    },
     {
       "name": "tracy",
       "default-features": false

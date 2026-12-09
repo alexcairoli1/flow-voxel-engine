@@ -1,64 +1,521 @@
-// Phase 0 entry point: opens a Vulkan-capable window and reports frame time
-// against the 120 fps budget. Rendering and simulation arrive in later steps
-// (see docs/phase0.md).
+// Phase 0 tech spike: a generated cave, lava light, flowing water, measured
+// against the 120 fps budget. See docs/phase0.md.
 
 #include <SDL3/SDL.h>
-#include <tracy/Tracy.hpp>
+#include <SDL3/SDL_main.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
 
+#include "camera.h"
+#include "engine.h"
 #include "frame_timer.h"
+#include "gpu.h"
+#include "profile.h"
+#include "swapchain.h"
 
-int main(int, char**) {
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+namespace {
+
+struct Options {
+    bool headless = false;
+    bool validation = false;
+    bool vsync = false;
+    int frames = 120;
+    std::string screenshot;
+    float voxelCm = 20.0f;
+    float extentM = 256.0f;
+    float heightM = 128.0f;
+    uint32_t width = 0;   // 0: 1600x900 window, 2560x1440 headless
+    uint32_t height = 0;
+    float renderScale = 1.0f;
+    int lightIterations = 8;
+    int lightConverge = 768;
+    int springBudget = 24000;
+    bool hasCamera = false;
+    float camera[5] = {};  // x, y, z (metres), yaw, pitch (degrees)
+};
+
+void printUsage() {
+    std::printf(
+        "Usage: fve [options]\n"
+        "  --voxel-cm N        voxel size in centimetres (default 20)\n"
+        "  --extent-m N        world size across in metres (default 256)\n"
+        "  --height-m N        world height in metres (default 128)\n"
+        "  --width N --height N   window size (default 1600x900) or headless size (default 2560x1440)\n"
+        "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
+        "  --light-iters N     light propagation steps per frame while converging (default 8)\n"
+        "  --light-converge N  light steps after a change before light stops updating (default 768)\n"
+        "  --spring-budget N   springs pause while more water bricks than this are awake (default 24000)\n"
+        "  --vsync             cap to display refresh (default uncapped)\n"
+        "  --validation        enable Vulkan validation layers\n"
+        "  --headless          render offscreen, no window\n"
+        "  --frames N          frames to run in headless mode (default 120)\n"
+        "  --screenshot PATH   save the last headless frame as a .ppm\n"
+        "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
+        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Tab release mouse,\n"
+        "          F1 stats overlay, F11 fullscreen, Esc quit\n");
+}
+
+Options parseOptions(int argc, char** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", a.c_str());
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--headless") o.headless = true;
+        else if (a == "--validation") o.validation = true;
+        else if (a == "--vsync") o.vsync = true;
+        else if (a == "--frames") o.frames = std::atoi(next());
+        else if (a == "--screenshot") o.screenshot = next();
+        else if (a == "--voxel-cm") o.voxelCm = float(std::atof(next()));
+        else if (a == "--extent-m") o.extentM = float(std::atof(next()));
+        else if (a == "--height-m") o.heightM = float(std::atof(next()));
+        else if (a == "--width") o.width = uint32_t(std::atoi(next()));
+        else if (a == "--height") o.height = uint32_t(std::atoi(next()));
+        else if (a == "--render-scale") o.renderScale = float(std::atof(next()));
+        else if (a == "--light-iters") o.lightIterations = std::atoi(next());
+        else if (a == "--light-converge") o.lightConverge = std::atoi(next());
+        else if (a == "--spring-budget") o.springBudget = std::atoi(next());
+        else if (a == "--camera") {
+            // Parse "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
+            std::string value = next();
+            int count = 0;
+            size_t pos = 0;
+            while (count < 5 && pos <= value.size()) {
+                const size_t comma = value.find(',', pos);
+                o.camera[count++] = float(std::atof(value.substr(pos, comma - pos).c_str()));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            o.hasCamera = count == 5;
+        } else if (a == "--help" || a == "-h") {
+            printUsage();
+            std::exit(0);
+        } else {
+            std::fprintf(stderr, "Unknown option %s\n", a.c_str());
+            printUsage();
+            std::exit(2);
+        }
     }
+    if (o.width == 0 || o.height == 0) {
+        o.width = o.headless ? 2560 : 1600;
+        o.height = o.headless ? 1440 : 900;
+    }
+    return o;
+}
 
-    SDL_Window* window = SDL_CreateWindow("Flow Voxel Engine (Phase 0)", 2560, 1440,
-                                          SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uint32_t h, bool lamp) {
+    CameraState s{};
+    s.position[0] = cam.x / voxelSize;
+    s.position[1] = cam.y / voxelSize;
+    s.position[2] = cam.z / voxelSize;
+    cam.basis(s.forward, s.right, s.up);
+    s.tanHalfFov = std::tan(cam.fovY * 0.5f);
+    s.aspect = float(w) / float(h);
+    s.lamp = lamp;
+    return s;
+}
+
+std::string shaderDirectory() {
+    const char* base = SDL_GetBasePath();
+    return std::string(base != nullptr ? base : "./") + "shaders";
+}
+
+void printWorld(const Gpu& gpu, const Engine& engine, const Options& o) {
+    std::printf("GPU: %s\n", gpu.deviceName());
+    std::printf("World: %d x %d x %d voxels (%.0f cm, %.0f x %.0f x %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
+                engine.dimX(), engine.dimY(), engine.dimZ(), o.voxelCm, o.extentM, o.heightM, o.extentM,
+                double(engine.voxelCount()) / 1e6, double(engine.gpuBytes()) / (1024.0 * 1024.0));
+}
+
+void placeDefaultCamera(FlyCamera& cam, const Engine& engine, const Options& o) {
+    const float vs = engine.voxelSize();
+    cam.x = engine.dimX() * vs * 0.5f;
+    cam.y = engine.dimY() * vs * 0.5f;
+    cam.z = engine.dimZ() * vs * 0.5f;
+    cam.yaw = 0.6f;
+    cam.pitch = -0.35f;
+    if (o.hasCamera) {
+        cam.x = o.camera[0];
+        cam.y = o.camera[1];
+        cam.z = o.camera[2];
+        cam.yaw = o.camera[3] * 3.14159265f / 180.0f;
+        cam.pitch = o.camera[4] * 3.14159265f / 180.0f;
+    }
+}
+
+int runHeadless(const Options& o) {
+    Gpu gpu(nullptr, o.validation);
+    EngineConfig config;
+    config.voxelSize = o.voxelCm / 100.0f;
+    config.extent = o.extentM;
+    config.height = o.heightM;
+    config.renderWidth = std::max(8u, uint32_t(float(o.width) * o.renderScale));
+    config.renderHeight = std::max(8u, uint32_t(float(o.height) * o.renderScale));
+    config.shaderDir = shaderDirectory();
+    config.lightIterations = o.lightIterations;
+    config.lightConvergeSteps = o.lightConverge;
+    config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
+    Engine engine(gpu, config);
+    printWorld(gpu, engine, o);
+    engine.generateWorld();
+
+    FlyCamera cam;
+    placeDefaultCamera(cam, engine, o);
+
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = gpu.commandPool();
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateCommandBuffers(gpu.device(), &alloc, &cmd));
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(gpu.device(), &fenceInfo, nullptr, &fence));
+
+    double sumSim = 0, sumLight = 0, sumMarch = 0;
+    int counted = 0;
+    double settledSim = 0, settledLight = 0, settledMarch = 0;
+    int settled = 0;
+    for (int frame = 0; frame < o.frames; ++frame) {
+        if (frame == o.frames - 1 && !o.screenshot.empty()) {
+            const FrameStats& s = engine.stats();
+            char l1[128];
+            std::snprintf(l1, sizeof(l1), "GPU MS   WATER %.2f   LIGHT %.2f   MARCH %.2f", s.simMs, s.lightMs,
+                          s.marchMs);
+            engine.setOverlayText({"HEADLESS TEST", l1});
+        }
+        VK_CHECK(vkResetCommandBuffer(cmd, 0));
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+        const float time = float(frame) / 30.0f;
+        engine.recordFrame(cmd, 0,
+                           toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, true), time,
+                           1);
+        VK_CHECK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        VK_CHECK(vkQueueSubmit(gpu.queue(), 1, &submit, fence));
+        VK_CHECK(vkWaitForFences(gpu.device(), 1, &fence, VK_TRUE, UINT64_MAX));
+        VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
+        engine.collectStats(0);
+        const FrameStats& s = engine.stats();
+        if (frame >= 2) {
+            sumSim += s.simMs;
+            sumLight += s.lightMs;
+            sumMarch += s.marchMs;
+            ++counted;
+            if (s.lightStepsLeft == 0) {
+                settledSim += s.simMs;
+                settledLight += s.lightMs;
+                settledMarch += s.marchMs;
+                ++settled;
+            }
+        }
+        if (frame % 30 == 0 || frame == o.frames - 1) {
+            std::printf("frame %4d | sim %.2f ms (%u bricks) | light %.2f ms (%d steps left) | march %.2f ms\n",
+                        frame, s.simMs, s.activeBricks, s.lightMs, s.lightStepsLeft, s.marchMs);
+        }
+    }
+    if (counted > 0) {
+        std::printf("Average over %d frames: sim %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n", counted,
+                    sumSim / counted, sumLight / counted, sumMarch / counted,
+                    (sumSim + sumLight + sumMarch) / counted);
+    }
+    if (settled > 0) {
+        std::printf("After light settled (%d frames): sim %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
+                    settled, settledSim / settled, settledLight / settled, settledMarch / settled,
+                    (settledSim + settledLight + settledMarch) / settled);
+    }
+    if (!o.screenshot.empty()) {
+        engine.saveScreenshot(o.screenshot);
+        std::printf("Saved %s\n", o.screenshot.c_str());
+    }
+    vkDestroyFence(gpu.device(), fence, nullptr);
+    return 0;
+}
+
+int runWindowed(const Options& o) {
+    SDL_Window* window = SDL_CreateWindow("Flow Voxel Engine (Phase 0)", int(o.width), int(o.height),
+                                          SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (window == nullptr) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        SDL_Quit();
         return 1;
     }
+
+    int pixelW = 0, pixelH = 0;
+    SDL_GetWindowSizeInPixels(window, &pixelW, &pixelH);
+
+    auto gpu = std::make_unique<Gpu>(window, o.validation);
+    auto swapchain = std::make_unique<Swapchain>(*gpu, uint32_t(pixelW), uint32_t(pixelH), o.vsync);
+
+    auto renderSize = [&](VkExtent2D e) {
+        return VkExtent2D{std::max(8u, uint32_t(float(e.width) * o.renderScale)),
+                          std::max(8u, uint32_t(float(e.height) * o.renderScale))};
+    };
+    VkExtent2D render = renderSize(swapchain->extent());
+
+    EngineConfig config;
+    config.voxelSize = o.voxelCm / 100.0f;
+    config.extent = o.extentM;
+    config.height = o.heightM;
+    config.renderWidth = render.width;
+    config.renderHeight = render.height;
+    config.shaderDir = shaderDirectory();
+    config.lightIterations = o.lightIterations;
+    config.lightConvergeSteps = o.lightConverge;
+    config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
+    auto engine = std::make_unique<Engine>(*gpu, config);
+    printWorld(*gpu, *engine, o);
+    engine->generateWorld();
+
+    FlyCamera cam;
+    placeDefaultCamera(cam, *engine, o);
+
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = gpu->commandPool();
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    // Two frames in flight: the CPU records frame N+1 while the GPU runs frame N.
+    // Engine passes share one queue, so submission order keeps their data in step.
+    constexpr uint32_t kSlots = Engine::kFramesInFlight;
+    alloc.commandBufferCount = kSlots;
+    VkCommandBuffer cmds[kSlots] = {};
+    VK_CHECK(vkAllocateCommandBuffers(gpu->device(), &alloc, cmds));
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFence fences[kSlots] = {};
+    VkSemaphore imageAvailables[kSlots] = {};
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        VK_CHECK(vkCreateFence(gpu->device(), &fenceInfo, nullptr, &fences[i]));
+        VK_CHECK(vkCreateSemaphore(gpu->device(), &semInfo, nullptr, &imageAvailables[i]));
+    }
+    uint32_t slot = 0;
+
+    SDL_SetWindowRelativeMouseMode(window, true);
+    bool mouseCaptured = true;
+    bool lamp = true;
+    bool showStats = true;
+    bool fullscreen = false;
+    bool running = true;
+    bool needResize = false;
 
     FrameTimer timer;
     const uint64_t freq = SDL_GetPerformanceFrequency();
-    uint64_t lastTitleUpdate = SDL_GetPerformanceCounter();
-    bool running = true;
+    const uint64_t start = SDL_GetPerformanceCounter();
+    uint64_t prev = start;
+    uint64_t lastTitle = start;
+    double simAccumulator = 0.0;
+    const double simStep = 1.0 / 30.0;
 
     while (running) {
-        ZoneScopedN("Frame");
-
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_QUIT ||
-                (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)) {
-                running = false;
+        FVE_ZONE("Frame");
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+            case SDL_EVENT_QUIT: running = false; break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: needResize = true; break;
+            case SDL_EVENT_MOUSE_MOTION:
+                if (mouseCaptured) cam.look(e.motion.xrel, e.motion.yrel, 0.0025f);
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (!mouseCaptured) {
+                    mouseCaptured = true;
+                    SDL_SetWindowRelativeMouseMode(window, true);
+                }
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                if (e.key.key == SDLK_ESCAPE) running = false;
+                if (e.key.key == SDLK_L) lamp = !lamp;
+                if (e.key.key == SDLK_F1) {
+                    showStats = !showStats;
+                    if (!showStats) engine->setOverlayText({});
+                }
+                if (e.key.key == SDLK_F11) {
+                    fullscreen = !fullscreen;
+                    SDL_SetWindowFullscreen(window, fullscreen);
+                }
+                if (e.key.key == SDLK_TAB) {
+                    mouseCaptured = !mouseCaptured;
+                    SDL_SetWindowRelativeMouseMode(window, mouseCaptured);
+                }
+                break;
+            default: break;
             }
         }
 
-        // TODO(phase 0): Vulkan device and swapchain, brick ray march, lava light, water sim.
-
         const uint64_t now = SDL_GetPerformanceCounter();
-        timer.tick(now, freq);
+        const double dt = std::min(0.1, double(now - prev) / double(freq));
+        prev = now;
 
-        if (now - lastTitleUpdate > freq / 2) {
-            char title[160];
-            std::snprintf(title, sizeof(title),
-                          "Flow Voxel Engine (Phase 0) | %.2f ms avg | %.2f ms worst | %llu over %.1f ms budget",
-                          timer.averageMs(), timer.worstMs(),
-                          static_cast<unsigned long long>(timer.framesOverBudget()), FrameTimer::kBudgetMs);
-            SDL_SetWindowTitle(window, title);
-            timer.resetWindow();
-            lastTitleUpdate = now;
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        const float speed = (keys[SDL_SCANCODE_LSHIFT] ? 24.0f : 6.0f) * float(dt);
+        cam.move(speed * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]),
+                 speed * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]),
+                 speed * float(keys[SDL_SCANCODE_SPACE] - keys[SDL_SCANCODE_C]));
+
+        simAccumulator += dt;
+        int ticks = 0;
+        while (simAccumulator >= simStep && ticks < 2) {
+            simAccumulator -= simStep;
+            ++ticks;
+        }
+        if (ticks == 2) simAccumulator = 0.0;  // drop backlog rather than spiral
+
+        VkCommandBuffer cmd = cmds[slot];
+        VkFence fence = fences[slot];
+        VkSemaphore imageAvailable = imageAvailables[slot];
+        VK_CHECK(vkWaitForFences(gpu->device(), 1, &fence, VK_TRUE, UINT64_MAX));
+        engine->collectStats(slot);
+
+        if (needResize) {
+            SDL_GetWindowSizeInPixels(window, &pixelW, &pixelH);
+            if (pixelW == 0 || pixelH == 0) {
+                SDL_Delay(16);
+                continue;
+            }
+            swapchain->recreate(uint32_t(pixelW), uint32_t(pixelH));
+            render = renderSize(swapchain->extent());
+            engine->resizeOutput(render.width, render.height);
+            needResize = false;
         }
 
-        FrameMark;
+        uint32_t imageIndex = 0;
+        VkResult acquire = vkAcquireNextImageKHR(gpu->device(), swapchain->handle(), UINT64_MAX, imageAvailable,
+                                                 VK_NULL_HANDLE, &imageIndex);
+        if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
+            needResize = true;
+            continue;
+        }
+        if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
+            VK_CHECK(acquire);
+        }
+        VK_CHECK(vkResetFences(gpu->device(), 1, &fence));
+
+        VK_CHECK(vkResetCommandBuffer(cmd, 0));
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+
+        const float time = float(double(now - start) / double(freq));
+        engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, lamp), time,
+                            ticks);
+
+        VkImage target = swapchain->image(imageIndex);
+        imageLayoutBarrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {int32_t(render.width), int32_t(render.height), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[1] = {int32_t(swapchain->extent().width), int32_t(swapchain->extent().height), 1};
+        vkCmdBlitImage(cmd, engine->output().image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        imageLayoutBarrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+        VK_CHECK(vkEndCommandBuffer(cmd));
+
+        const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSemaphore renderDone = swapchain->renderFinished(imageIndex);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &imageAvailable;
+        submit.pWaitDstStageMask = &waitStage;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &renderDone;
+        VK_CHECK(vkQueueSubmit(gpu->queue(), 1, &submit, fence));
+
+        VkSwapchainKHR sc = swapchain->handle();
+        VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        present.waitSemaphoreCount = 1;
+        present.pWaitSemaphores = &renderDone;
+        present.swapchainCount = 1;
+        present.pSwapchains = &sc;
+        present.pImageIndices = &imageIndex;
+        VkResult presented = vkQueuePresentKHR(gpu->queue(), &present);
+        slot = (slot + 1) % kSlots;
+        if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
+            needResize = true;
+        } else if (presented != VK_SUCCESS) {
+            VK_CHECK(presented);
+        }
+
+        timer.tick(now, freq);
+        if (now - lastTitle > freq / 2) {
+            const FrameStats& s = engine->stats();
+            char title[256];
+            std::snprintf(title, sizeof(title),
+                          "FVE Phase 0 | %.0f fps | frame %.2f ms (worst %.2f) | GPU sim %.2f light %.2f march %.2f "
+                          "| %u active bricks | %ux%u %s",
+                          1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs(), s.simMs,
+                          s.lightMs, s.marchMs, s.activeBricks, render.width, render.height,
+                          swapchain->presentModeName());
+            SDL_SetWindowTitle(window, title);
+
+            if (showStats) {
+                char l1[128], l2[128], l3[128], l4[128];
+                std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
+                              1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
+                std::snprintf(l2, sizeof(l2), "GPU MS   WATER/TICK %.2f   LIGHT %.2f   MARCH %.2f   TOTAL %.2f", s.simMs,
+                              s.lightMs, s.marchMs, s.gpuTotalMs);
+                char lightState[32];
+                if (s.lightStepsLeft > 0) {
+                    std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLING %d", s.lightStepsLeft);
+                } else {
+                    std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLED");
+                }
+                std::snprintf(l3, sizeof(l3), "WATER BRICKS AWAKE %u   %s   %uX%u %s", s.activeBricks, lightState,
+                              render.width, render.height, swapchain->presentModeName());
+                std::snprintf(l4, sizeof(l4), "F1 STATS  F11 FULLSCREEN  L LAMP  TAB MOUSE  ESC QUIT");
+                engine->setOverlayText({l1, l2, l3, l4});
+            }
+            timer.resetWindow();
+            lastTitle = now;
+        }
+        FVE_FRAME_MARK();
     }
 
+    vkDeviceWaitIdle(gpu->device());
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        vkDestroySemaphore(gpu->device(), imageAvailables[i], nullptr);
+        vkDestroyFence(gpu->device(), fences[i], nullptr);
+    }
+    engine.reset();
+    swapchain.reset();
+    gpu.reset();
     SDL_DestroyWindow(window);
-    SDL_Quit();
     return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const Options options = parseOptions(argc, argv);
+    if (!SDL_Init(options.headless ? 0 : SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    int result = 1;
+    try {
+        result = options.headless ? runHeadless(options) : runWindowed(options);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Fatal: %s\n", ex.what());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Flow Voxel Engine", ex.what(), nullptr);
+    }
+    SDL_Quit();
+    return result;
 }

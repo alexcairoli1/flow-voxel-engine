@@ -1,0 +1,136 @@
+#pragma once
+
+#include "gpu.h"
+
+#include <array>
+#include <string>
+#include <vector>
+
+struct EngineConfig {
+    float voxelSize = 0.2f;   // metres per voxel
+    float extent = 256.0f;    // world size in metres across (x and z)
+    float height = 128.0f;    // world size in metres vertically (y)
+    uint32_t renderWidth = 1920;
+    uint32_t renderHeight = 1080;
+    std::string shaderDir;
+    int lightIterations = 8;  // light propagation steps per frame while converging (kept even)
+    // Total steps after a light change before propagation stops. Lava is
+    // static, so once the light volume has converged it costs nothing.
+    int lightConvergeSteps = 768;
+    // Springs pause while more bricks than this are awake, so the water cost
+    // stays bounded however long the world runs. 0 disables springs.
+    uint32_t springBrickBudget = 24000;
+    float lightDecay = 0.996f;
+    float exposure = 1.2f;
+};
+
+struct CameraState {
+    float position[3];  // voxel units
+    float forward[3];
+    float right[3];
+    float up[3];
+    float tanHalfFov;
+    float aspect;
+    bool lamp;
+};
+
+// GPU-side times for the last completed frame, in milliseconds.
+struct FrameStats {
+    double simMs = 0.0;
+    double lightMs = 0.0;
+    double marchMs = 0.0;
+    double gpuTotalMs = 0.0;
+    uint32_t activeBricks = 0;
+    int simTicks = 0;
+    int lightStepsLeft = 0;  // 0 once the light volume has converged
+};
+
+// Owns the voxel world on the GPU and records every compute pass:
+// generation, occupancy, water simulation, light propagation and ray marching.
+class Engine {
+public:
+    // Frames the CPU may record while the GPU still works on earlier ones.
+    // Each slot has its own timestamps and readback; recordFrame and
+    // collectStats take the slot, and the caller waits on that slot's fence.
+    static constexpr uint32_t kFramesInFlight = 2;
+
+    Engine(Gpu& gpu, const EngineConfig& config);
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    void generateWorld();
+    void resizeOutput(uint32_t width, uint32_t height);
+
+    // Records one frame. Leaves the output image in TRANSFER_SRC layout.
+    void recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& camera, float timeSeconds, int simTicks);
+    // Call after the fence of the frame last recorded in this slot has signalled.
+    void collectStats(uint32_t slot);
+
+    const FrameStats& stats() const { return stats_; }
+    const GpuImage& output() const { return output_; }
+    int dimX() const { return dims_[0]; }
+    int dimY() const { return dims_[1]; }
+    int dimZ() const { return dims_[2]; }
+    uint64_t voxelCount() const { return uint64_t(dims_[0]) * dims_[1] * dims_[2]; }
+    uint64_t gpuBytes() const;
+    float voxelSize() const { return config_.voxelSize; }
+    void setLightIterations(int n) { config_.lightIterations = n & ~1; }
+    // Re-runs light propagation, e.g. after terrain edits.
+    void invalidateLight() { lightStepsLeft_ = config_.lightConvergeSteps; }
+
+    void saveScreenshot(const std::string& path);
+
+    // Stats text drawn in the top-left corner. Empty hides the overlay.
+    void setOverlayText(const std::vector<std::string>& lines);
+
+private:
+    enum Pass { CaveGen, OccBrick, OccCoarse, LightInit, LightPropagate, WaterList, WaterSim, March, Overlay, PassCount };
+
+    static constexpr uint32_t kOverlayLines = 4;
+    static constexpr uint32_t kOverlayLineLength = 96;
+
+    struct PushConstants {
+        float camPos[4];
+        float camFwd[4];
+        float camRight[4];
+        float camUp[4];
+        int32_t dims[4];
+        float params[4];
+        uint32_t misc[4];
+    };
+
+    void createResources();
+    void createPipelines();
+    void writeDescriptors();
+    void dispatch(VkCommandBuffer cmd, Pass pass, PushConstants& pc, uint32_t x, uint32_t y, uint32_t z);
+    void recordWaterTick(VkCommandBuffer cmd, PushConstants& pc);
+    PushConstants basePush(float timeSeconds) const;
+
+    Gpu& gpu_;
+    EngineConfig config_;
+    int dims_[3]{};
+    uint32_t brickCount_ = 0;
+    uint32_t parity_ = 0;
+    uint32_t frameIndex_ = 0;
+    uint32_t tickIndex_ = 0;
+    int lastTicks_[kFramesInFlight]{};
+    bool timestampsValid_[kFramesInFlight]{};
+    int lightStepsLeft_ = 0;
+
+    GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
+    GpuImage lightA_, lightB_, lightInit_, output_;
+    GpuBuffer changed_, activeList_, readback_, overlay_;
+    uint32_t overlayLines_ = 0;
+    VkSampler lightSampler_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet descriptorSet_ = VK_NULL_HANDLE;
+    std::array<VkPipeline, PassCount> pipelines_{};
+    VkQueryPool queryPool_ = VK_NULL_HANDLE;
+    double timestampPeriodNs_ = 1.0;
+
+    FrameStats stats_;
+};

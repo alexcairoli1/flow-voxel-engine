@@ -6,14 +6,14 @@ Plan: [Flow-Physics Voxel Engine: Initial Plan](https://claude.ai/artifact/Gk5b7
 
 ## Status: Phase 0 (tech spike)
 
-Phase 0 must show that one generated 128 m cave, lit only by lava and with water flowing, renders at 120 fps at 1440p on an RTX 3070-class GPU. Nothing else gets built until that works. See [docs/phase0.md](docs/phase0.md).
+Phase 0 must show that one generated 128 m cave, lit only by lava and with water flowing, renders at 120 fps at 1440p on an RTX 3070-class GPU. Nothing else gets built until that works. See [docs/phase0.md](docs/phase0.md) for what is built, how to measure it, and the controls.
 
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)
-- Vulkan 1.3 (install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/))
+- Vulkan 1.3, compute shaders only (install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/), which also provides `glslc`)
 - SDL3 for windowing and input
-- Tracy for profiling
+- Tracy for profiling (optional)
 - Coming later: Jolt Physics, Steam Audio, FMOD Studio, Dear ImGui
 
 ## Build (Windows)
@@ -27,6 +27,16 @@ $env:VCPKG_ROOT = "$env:USERPROFILE\vcpkg"
 cmake --preset windows-release
 cmake --build --preset windows-release
 .\build\windows-release\Release\fve.exe
+```
+
+## Build (Linux)
+
+Needs the Vulkan headers and loader, `glslc`, Ninja, and SDL3 (from your distro or built from source).
+
+```bash
+cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release   # add -DCMAKE_PREFIX_PATH=... if SDL3 is not system-wide
+cmake --build build/linux
+./build/linux/fve --headless --extent-m 32 --frames 60 --screenshot shot.ppm
 ```
 
 ## Layout
