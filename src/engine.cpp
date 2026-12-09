@@ -33,12 +33,14 @@ enum Binding : uint32_t {
     BindGasActiveList = 17,
     BindGasSampler = 18,
     BindEdits = 19,
-    BindingCount = 20,
+    BindAudioGrid = 20,
+    BindAudioProbe = 21,
+    BindingCount = 22,
 };
 
 bool isBufferBinding(uint32_t b) {
     return b == BindChanged || b == BindActiveList || b == BindOverlay || b == BindGasChanged ||
-           b == BindGasActiveList || b == BindEdits;
+           b == BindGasActiveList || b == BindEdits || b == BindAudioGrid || b == BindAudioProbe;
 }
 bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
 
@@ -46,6 +48,7 @@ const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
     "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
+    "audio_probe.comp.spv",
 };
 
 // The edit buffer (binding 19), laid out as in shaders/edits.glsl: the gas
@@ -68,7 +71,19 @@ constexpr VkDeviceSize kEditBufferBytes = kChargesOffset + kMaxCharges * 16;
 constexpr uint32_t kReadbackBlast = 32;
 constexpr uint32_t kReadbackPick = 80;
 constexpr uint32_t kReadbackCharges = 112;
-constexpr uint32_t kReadbackBytes = kReadbackCharges + kMaxCharges * 4;
+constexpr uint32_t kReadbackAudio = kReadbackCharges + kMaxCharges * 4;
+
+// Sound (shaders/audio.glsl, audio_probe.comp): one 12-uint audio grid entry
+// per coarse cell, and the probe buffer read back every frame.
+constexpr uint32_t kAudioStride = 12;
+constexpr uint32_t kAudioRays = 128;
+constexpr uint32_t kAudioQueries = 16;
+constexpr uint32_t kAudioMaxEmitters = 512;
+constexpr uint32_t kAudioWindow = 13;
+constexpr VkDeviceSize kProbeQueriesOffset = 16 + kAudioRays * 16;
+constexpr VkDeviceSize kProbeEmittersOffset = kProbeQueriesOffset + kAudioQueries * 16;
+constexpr VkDeviceSize kProbeBytes = kProbeEmittersOffset + kAudioMaxEmitters * 48;
+constexpr uint32_t kReadbackBytes = kReadbackAudio + uint32_t(kProbeBytes);
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
 
@@ -125,6 +140,8 @@ Engine::~Engine() {
     gpu_.destroyBuffer(readback_);
     gpu_.destroyBuffer(overlay_);
     gpu_.destroyBuffer(edits_);
+    gpu_.destroyBuffer(audioGrid_);
+    gpu_.destroyBuffer(audioProbe_);
 }
 
 uint64_t Engine::gpuBytes() const {
@@ -134,7 +151,8 @@ uint64_t Engine::gpuBytes() const {
           &gasB_, &gasEmit_}) {
         total += img->bytes;
     }
-    return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size;
+    return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
+           audioGrid_.size + audioProbe_.size;
 }
 
 void Engine::createResources() {
@@ -177,6 +195,12 @@ void Engine::createResources() {
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                false);
+    audioGrid_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * kAudioStride * sizeof(uint32_t),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    audioProbe_ = gpu_.createBuffer(kProbeBytes,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                    false);
     readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     overlay_ = gpu_.createBuffer((256 + 4 + kOverlayLines * kOverlayLineLength) * sizeof(uint32_t),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
@@ -264,7 +288,7 @@ void Engine::createPipelines() {
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -331,6 +355,8 @@ void Engine::writeDescriptors() {
     storageBuffer(BindGasActiveList, gasActiveList_);
     sampled(BindGasSampler, gasA_);
     storageBuffer(BindEdits, edits_);
+    storageBuffer(BindAudioGrid, audioGrid_);
+    storageBuffer(BindAudioProbe, audioProbe_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSet_;
@@ -383,6 +409,8 @@ void Engine::generateWorld() {
         vkCmdFillBuffer(cmd, gasChanged_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, gasActiveList_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, edits_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, audioGrid_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, audioProbe_.buffer, 0, VK_WHOLE_SIZE, 0u);
         VkClearColorValue zero{};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         for (GpuImage* img : {&gasA_, &gasB_, &gasEmit_}) {
@@ -410,6 +438,8 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     // keeps last tick's count until the gas half, for the vents' budget.
     vkCmdFillBuffer(cmd, activeList_.buffer, 0, 4, 0u);
     vkCmdFillBuffer(cmd, activeList_.buffer, 12, 4, 0u);
+    // Sound made this tick is counted afresh (audio_probe reads the last tick's).
+    vkCmdFillBuffer(cmd, audioGrid_.buffer, 0, VK_WHOLE_SIZE, 0u);
     computeBarrier(cmd);
 
     // Terrain edits: the player's (uploaded by recordFrame), then the blasts
@@ -474,6 +504,71 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     }
     parity_ ^= 1u;
     ++tickIndex_;
+}
+
+void Engine::recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera, uint32_t slot) {
+    // Points the sound system asked about this frame (w < 0: unused).
+    float queries[kAudioQueries * 4];
+    probedAudio_[slot].clear();
+    for (uint32_t i = 0; i < kAudioQueries; ++i) {
+        const bool used = i < audioQueries_.size();
+        for (int k = 0; k < 3; ++k) queries[i * 4 + k] = used ? audioQueries_[i].position[k] : 0.0f;
+        queries[i * 4 + 3] = used ? 0.0f : -1.0f;
+        if (used) probedAudio_[slot].push_back(audioQueries_[i].id);
+    }
+    vkCmdFillBuffer(cmd, audioProbe_.buffer, 0, 16, 0u);
+    vkCmdUpdateBuffer(cmd, audioProbe_.buffer, kProbeQueriesOffset, sizeof(queries), queries);
+    computeBarrier(cmd);
+    PushConstants probe = pc;
+    for (int i = 0; i < 3; ++i) probe.camPos[i] = camera.position[i];
+    const uint32_t threads = kAudioRays + kAudioQueries + kAudioWindow * kAudioWindow * kAudioWindow;
+    dispatch(cmd, AudioProbe, probe, groups(threads, 64), 1, 1);
+    computeBarrier(cmd);
+    VkBufferCopy copy{0, VkDeviceSize(slot) * kReadbackBytes + kReadbackAudio, kProbeBytes};
+    vkCmdCopyBuffer(cmd, audioProbe_.buffer, readback_.buffer, 1, &copy);
+    computeBarrier(cmd);
+}
+
+void Engine::setAudioQueries(const std::vector<AudioQuery>& queries) {
+    audioQueries_.assign(queries.begin(),
+                         queries.begin() + std::min<ptrdiff_t>(ptrdiff_t(queries.size()), kAudioQueries));
+}
+
+void Engine::readAudio(uint32_t slot) {
+    const uint8_t* back = static_cast<const uint8_t*>(readback_.mapped) + slot * kReadbackBytes + kReadbackAudio;
+    AudioView& a = audio_;
+    a.valid = true;
+    a.listener[0] = a.listener[1] = a.listener[2] = 0.0f;
+    uint32_t header[4];
+    std::memcpy(header, back, sizeof(header));
+    a.rays.resize(kAudioRays);
+    for (uint32_t i = 0; i < kAudioRays; ++i) {
+        float r[4];
+        std::memcpy(r, back + 16 + i * 16, sizeof(r));
+        a.rays[i].distance = r[0];
+        a.rays[i].material = uint32_t(r[1] + 0.5f);
+        a.rays[i].water = r[2] > 0.5f;
+    }
+    a.queries.clear();
+    for (size_t i = 0; i < probedAudio_[slot].size(); ++i) {
+        float q[4];
+        std::memcpy(q, back + kProbeQueriesOffset + i * 16, sizeof(q));
+        a.queries.push_back({probedAudio_[slot][i], q[3]});
+    }
+    a.emitters.clear();
+    const uint32_t n = std::min(header[0], kAudioMaxEmitters);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t* e = back + kProbeEmittersOffset + i * 48;
+        AudioEmitter em;
+        float pos[4];
+        uint32_t counts[8];
+        std::memcpy(pos, e, sizeof(pos));
+        std::memcpy(counts, e + 16, sizeof(counts));
+        for (int k = 0; k < 3; ++k) em.position[k] = pos[k];
+        em.rock = pos[3];
+        for (int k = 0; k < AudioEmitter::kChannels; ++k) em.amount[k] = float(counts[k]);
+        a.emitters.push_back(em);
+    }
 }
 
 void Engine::recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera) {
@@ -601,6 +696,8 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryGas);
     }
 
+    recordAudioProbe(cmd, pc, camera, slot);
+    probeRecorded_[slot] = true;
     recordLight(cmd, pc, camera);
     if (queryPool_ != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryLight);
@@ -647,6 +744,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
 
 void Engine::collectStats(uint32_t slot) {
     const int ticks = lastTicks_[slot];
+    if (probeRecorded_[slot]) readAudio(slot);
     stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;
     const uint8_t* back = static_cast<const uint8_t*>(readback_.mapped) + slot * kReadbackBytes;

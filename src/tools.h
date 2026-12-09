@@ -2,6 +2,7 @@
 
 #include "engine.h"
 
+#include <array>
 #include <vector>
 
 // The player's digging and blasting tools: pickaxe, drill and charges with a
@@ -48,6 +49,16 @@ public:
 
     bool showCrosshair = true;
 
+    // What the tools did, for the sound system (positions in metres).
+    struct SoundEvent {
+        enum Kind { Pick, DrillBite, ChargePlaced, Blast, Detonator } kind;
+        float position[3];
+    };
+    std::vector<SoundEvent> takeSoundEvents() { return std::move(soundEvents_); }
+    // Charges whose fuse is lit (they beep), in metres.
+    std::vector<std::array<float, 3>> litCharges() const;
+    bool drilling() const { return tool_ == Tool::Drill && drillHeld_; }
+
     size_t chargeCount() const { return charges_.size(); }
     int detonations() const { return detonations_; }
     const Tuning& tuning() const { return tuning_; }
@@ -69,4 +80,6 @@ private:
     int nextId_ = 1;
     int detonations_ = 0;
     std::vector<Charge> charges_;
+    std::vector<SoundEvent> soundEvents_;
+    bool drillHeld_ = false;
 };
