@@ -1,0 +1,56 @@
+// Flow and reaction rates for every element, in one place.
+//
+// The plan wants reactions as a data table that can be tuned live; this file
+// is that table's first form (compile-time constants). Amounts are 0..255 per
+// cell; rates are per 30 Hz tick.
+
+// --- Water (20 cm cells) -----------------------------------------------------
+const uint WATER_MIN_SPREAD = 12u;  // thinner water does not spread sideways
+const int WATER_SPREAD_DIV = 5;     // sideways flow = difference / this
+const uint SPRING_RATE = 48u;       // most a spring adds per tick
+
+// --- Lava (20 cm cells, same images as water) --------------------------------
+// Viscous: falls slower, needs a thicker layer to spread, spreads slowly.
+const uint LAVA_FALL_RATE = 32u;
+const uint LAVA_MIN_SPREAD = 40u;
+const int LAVA_SPREAD_DIV = 12;
+const uint LAVA_VENT_RATE = 40u;
+// A thin, still lava cell with no thick lava beside it crusts to basalt with
+// this chance per tick (1 in N), so flows leave rock behind as they thin out.
+const uint LAVA_CRUST_CHANCE = 24u;
+
+// --- Water meets lava ---------------------------------------------------------
+// Water touching anything hot boils off this much per tick and becomes steam.
+const uint BOIL_RATE = 24u;
+// Lava touching at least this much water quenches to basalt, 1 in N per tick.
+const uint QUENCH_MIN_WATER = 8u;
+const uint QUENCH_CHANCE = 3u;
+// Water boiled per unit of steam made (a 20 cm cell's water fills a lot of
+// the 80 cm gas cell above it).
+const uint STEAM_PER_WATER_DIV = 1u;
+
+// --- Gases (80 cm cells) ------------------------------------------------------
+// Buoyancy: share of the gas that moves one cell up (steam, explosive) or down
+// (toxic) per tick, as a divisor. Diffusion: difference / divisor to each of
+// the six neighbours (>= 7 keeps it conservative).
+// Divisor 6 moves a plume roughly 4 m/s at 80 cm cells and 30 Hz.
+const uint STEAM_RISE_DIV = 6u;
+const uint FIRE_GAS_RISE_DIV = 8u;
+const uint TOXIC_SINK_DIV = 8u;
+const uint STEAM_DIFFUSE_DIV = 12u;
+const uint TOXIC_DIFFUSE_DIV = 14u;
+const uint FIRE_GAS_DIFFUSE_DIV = 10u;
+const uint GAS_MIN_DIFFUSE = 3u;
+// Steam away from heat condenses (vanishes, for now): one unit every N ticks.
+const uint STEAM_COOL_TICKS = 2u;
+// Vents stop adding gas once their cell holds this much.
+const uint VENT_GAS_CAP = 200u;
+const uint VENT_GAS_RATE = 2u;  // per vent voxel per tick
+
+// Explosive gas ignites from heat (lava or magma in the cell) or a burning
+// neighbour, then burns fast as a front; the flame fades over a few ticks.
+const uint IGNITE_MIN = 6u;
+const uint IGNITE_NEIGHBOUR_FIRE = 96u;
+const uint BURN_RATE = 96u;
+const uint FIRE_DECAY = 40u;
+const uint SMOKE_PER_BURN_DIV = 3u;  // burnt gas leaves some vapour behind

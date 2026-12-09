@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// One invocation per light cell (4x4x4 voxels). Stores how much lava the cell
+// One invocation per light cell (4x4x4 voxels). Stores how much lava or magma the cell
 // holds (emission) and how open it is (fraction of air), which the light
 // propagation pass uses as source and blocker. Also clears the light volumes.
 
@@ -24,14 +24,14 @@ void main() {
         for (int y = 0; y < 4; ++y) {
             for (int x = 0; x < 4; ++x) {
                 uint m = imageLoad(materialImg, c * 4 + ivec3(x, y, z)).r;
-                if (m == MAT_LAVA) lava++;
+                if (isHot(m)) lava++;
                 if (m == MAT_AIR) air++;
             }
         }
     }
     // A lava cell needs some air in it (an exposed surface) to emit.
     float exposed = (lava > 0 && air > 0) ? 1.0 : 0.0;
-    vec3 emission = vec3(1.0, 0.32, 0.06) * float(lava) / 64.0 * exposed * 6.0;
+    vec3 emission = LAVA_LIGHT * float(lava) / 64.0 * exposed;
     float openness = float(air) / 64.0;
     imageStore(lightInit, c, vec4(emission, openness));
     imageStore(lightA, c, vec4(0.0));

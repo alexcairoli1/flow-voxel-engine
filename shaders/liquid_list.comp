@@ -2,8 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// One invocation per brick. A brick simulates this tick if:
-//   - it had water movement last tick, or it holds a spring, or
+// One invocation per brick. A brick simulates its liquids (water and lava)
+// this tick if:
+//   - it had movement last tick, or it holds a source (spring or vent), or
 //   - a neighbour had movement last tick AND water could cross the face they
 //     share: either the neighbour has water on that face, or this brick holds
 //     water at all (so the pair flow is computed on both sides).
@@ -18,7 +19,7 @@ layout(binding = 10, std430) buffer ActiveList {
     uint groupsX;
     uint groupsY;
     uint groupsZ;
-    uint pad;
+    uint materialChanges;
     uint bricks[];
 };
 

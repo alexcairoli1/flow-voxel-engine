@@ -35,8 +35,11 @@ The stats panel in the top-left (F1 toggles it; the title bar shows the same) ha
 simulation, light and ray-march passes, and how many water bricks are active. Fly to a few places
 (a big chamber, near a waterfall, over a lava pool) and note the numbers.
 
-Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Tab release the mouse,
-F1 stats, F11 fullscreen, Esc quit.
+Controls: WASD move, mouse look, Space and C up and down, Shift fast, L head lamp, Q sonar, M micro-voxels,
+G gas fog, Tab release the mouse, F1 stats, F11 fullscreen, Esc quit.
+
+Since the flows work (see [flows.md](flows.md)) the stats show liquid (water and lava) and gas
+time per tick separately, and `water_sim.comp`/`water_list.comp` are now `liquid_sim.comp`/`liquid_list.comp`.
 
 ## Frame budget (guess, to be measured)
 
@@ -71,7 +74,7 @@ moving neighbour can pass water across their shared face, so still pools and dry
 waterfall cost nothing.
 
 Two rules keep the water cost bounded however long the world runs. Springs pause while more
-bricks are awake than `--spring-budget` (default 24000), so flowing water settles, bricks sleep and
+bricks are awake than `--spring-budget` (default 24000; 12000 since the flows, see flows.md), so flowing water settles, bricks sleep and
 the springs resume. A thin film that no neighbour can spread into dries out by one unit a tick, so it
 stops holding its brick awake. Light only depends on lava, which is static, so propagation stops
 once it has converged; `Engine::invalidateLight()` restarts it after terrain edits.

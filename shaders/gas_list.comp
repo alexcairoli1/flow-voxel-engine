@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// One invocation per gas tile (8x8x8 gas cells, one 32^3 coarse cell). Same
+// rule as the liquid list: a tile simulates this tick if it changed last tick,
+// or a neighbour changed and gas could cross the face they share. Liquids
+// wake tiles they emit steam or vent gas into by marking them changed.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 4, r32ui) uniform readonly uimage3D coarseOcc;
+layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
+layout(binding = 17, std430) buffer GasActiveList {
+    uint groupsX;
+    uint groupsY;
+    uint groupsZ;
+    uint fireTiles;
+    uint tiles[];
+};
+
+uint lastTick(ivec3 t) {
+    if (any(lessThan(t, ivec3(0))) || any(greaterThanEqual(t, gasTileDims()))) {
+        return 0u;
+    }
+    uint prevOffset = pc.misc.y * uint(gasTileDims().x * gasTileDims().y * gasTileDims().z);
+    return gasChanged[prevOffset + gasTileIndex(t)];
+}
+
+bool wokenBy(ivec3 n, uint faceTowardUs, bool haveGas) {
+    uint m = lastTick(n);
+    return (m & CHANGED_BIT) != 0u && (haveGas || (m & faceTowardUs) != 0u);
+}
+
+void main() {
+    ivec3 t = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(t, gasTileDims()))) {
+        return;
+    }
+    bool haveGas = (imageLoad(coarseOcc, t).r & OCC_GAS) != 0u;
+    bool isActive = (lastTick(t) & CHANGED_BIT) != 0u ||
+                    wokenBy(t + ivec3(1, 0, 0), FACE_NEG_X, haveGas) ||
+                    wokenBy(t - ivec3(1, 0, 0), FACE_POS_X, haveGas) ||
+                    wokenBy(t + ivec3(0, 1, 0), FACE_NEG_Y, haveGas) ||
+                    wokenBy(t - ivec3(0, 1, 0), FACE_POS_Y, haveGas) ||
+                    wokenBy(t + ivec3(0, 0, 1), FACE_NEG_Z, haveGas) ||
+                    wokenBy(t - ivec3(0, 0, 1), FACE_POS_Z, haveGas);
+    if (isActive) {
+        uint slot = atomicAdd(groupsX, 1u);
+        tiles[slot] = gasTileIndex(t);
+    }
+}

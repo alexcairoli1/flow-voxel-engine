@@ -3,15 +3,24 @@
 #include "common.glsl"
 
 // Light as a flow: each iteration a cell takes its own emission plus the
-// average of its six neighbours, scaled by a decay factor. Solid cells block.
+// average of its six neighbours, scaled by a decay factor. Solid cells block;
+// steam and toxic gas dim it, burning gas adds light.
 // Run several iterations a frame, ping-ponging between lightA and lightB;
 // the result converges to soft, bounced-looking lava glow.
+//
+// The dispatch covers either the whole volume (after generation or an edit)
+// or a window around the camera while flows are changing the light; the
+// window's first cell is in pc.sonar.xyz. Outside the window A and B already
+// hold the same converged values, so the ping-pong stays consistent.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout(binding = 5, rgba16f) uniform image3D lightA;
 layout(binding = 6, rgba16f) uniform image3D lightB;
 layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
+layout(binding = 13, rgba8) uniform readonly image3D gasA;
+
+const vec3 FIRE_LIGHT = vec3(3.0, 1.2, 0.3) * 4.0;
 
 vec3 readLight(ivec3 c) {
     if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, lightDims()))) {
@@ -21,18 +30,19 @@ vec3 readLight(ivec3 c) {
 }
 
 void main() {
-    ivec3 c = ivec3(gl_GlobalInvocationID);
+    ivec3 c = ivec3(gl_GlobalInvocationID) + ivec3(pc.sonar.xyz);
     if (any(greaterThanEqual(c, lightDims()))) {
         return;
     }
     vec4 init = imageLoad(lightInit, c);
     vec3 result = vec3(0.0);
     if (init.a > 0.0) {
+        vec4 g = imageLoad(gasA, c);
         vec3 sum = readLight(c + ivec3(1, 0, 0)) + readLight(c - ivec3(1, 0, 0)) + readLight(c + ivec3(0, 1, 0)) +
                    readLight(c - ivec3(0, 1, 0)) + readLight(c + ivec3(0, 0, 1)) + readLight(c - ivec3(0, 0, 1));
-        // Partly solid cells pass less light on.
-        float transmit = mix(0.5, 1.0, init.a);
-        result = init.rgb + sum * (pc.params.z / 6.0) * transmit;
+        // Partly solid cells pass less light on, and so does thick gas.
+        float transmit = mix(0.5, 1.0, init.a) * (1.0 - 0.35 * g.r - 0.25 * g.g);
+        result = init.rgb + FIRE_LIGHT * g.a * g.a + sum * (pc.params.z / 6.0) * transmit;
     }
     if (pc.misc.y == 0u) {
         imageStore(lightB, c, vec4(result, 1.0));

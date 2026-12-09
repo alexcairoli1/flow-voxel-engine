@@ -5,11 +5,13 @@
 #include <SDL3/SDL_main.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "camera.h"
 #include "engine.h"
@@ -34,12 +36,17 @@ struct Options {
     float renderScale = 1.0f;
     int lightIterations = 8;
     int lightConverge = 768;
-    int springBudget = 24000;
+    int springBudget = 12000;
+    bool listSources = false;
+    bool noFog = false;
+    float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
     float sonarM = 0.0f;     // headless: freeze a sonar pulse at this radius (metres)
     bool hasCamera = false;
     float camera[5] = {};  // x, y, z (metres), yaw, pitch (degrees)
+    // Headless: more views of the final state, saved next to --screenshot.
+    std::vector<std::array<float, 5>> extraCameras;
 };
 
 void printUsage() {
@@ -52,18 +59,36 @@ void printUsage() {
         "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
         "  --light-iters N     light propagation steps per frame while converging (default 8)\n"
         "  --light-converge N  light steps after a change before light stops updating (default 768)\n"
-        "  --spring-budget N   springs pause while more water bricks than this are awake (default 24000)\n"
+        "  --spring-budget N   springs and vents pause while more liquid bricks than this are awake (default 12000)\n"
+        "  --light-window-m N  size of the light update cube around the camera while flows change light (default 77)\n"
         "  --vsync             cap to display refresh (default uncapped)\n"
         "  --validation        enable Vulkan validation layers\n"
         "  --headless          render offscreen, no window\n"
+        "  --list-sources      headless: print where springs and vents are, in metres\n"
         "  --frames N          frames to run in headless mode (default 120)\n"
         "  --screenshot PATH   save the last headless frame as a .ppm\n"
         "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
+        "  --also-camera x,y,z,yaw,pitch   headless: also save the final state from here (repeatable;\n"
+        "                      files are the --screenshot name plus _1, _2, ...)\n"
         "  --micro-m N         radius in metres of real sub-voxel geometry; 0 shades it only (default 12)\n"
         "  --sonar-range-m N   sonar reach in metres (default 40)\n"
         "  --sonar-m N         headless: show a sonar pulse frozen at radius N metres from the camera\n"
+        "  --no-fog            do not draw gas (G toggles it in the window)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse,\n"
-        "          M micro-voxels on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n");
+        "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n");
+}
+
+// Parses "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
+bool parseCamera(const std::string& value, float out[5]) {
+    int count = 0;
+    size_t pos = 0;
+    while (count < 5 && pos <= value.size()) {
+        const size_t comma = value.find(',', pos);
+        out[count++] = float(std::atof(value.substr(pos, comma - pos).c_str()));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return count == 5;
 }
 
 Options parseOptions(int argc, char** argv) {
@@ -78,6 +103,8 @@ Options parseOptions(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--headless") o.headless = true;
+        else if (a == "--list-sources") o.listSources = true;
+        else if (a == "--no-fog") o.noFog = true;
         else if (a == "--validation") o.validation = true;
         else if (a == "--vsync") o.vsync = true;
         else if (a == "--frames") o.frames = std::atoi(next());
@@ -91,21 +118,15 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--light-iters") o.lightIterations = std::atoi(next());
         else if (a == "--light-converge") o.lightConverge = std::atoi(next());
         else if (a == "--spring-budget") o.springBudget = std::atoi(next());
+        else if (a == "--light-window-m") o.lightWindowM = float(std::atof(next()));
         else if (a == "--micro-m") o.microM = float(std::atof(next()));
         else if (a == "--sonar-range-m") o.sonarRangeM = float(std::atof(next()));
         else if (a == "--sonar-m") o.sonarM = float(std::atof(next()));
         else if (a == "--camera") {
-            // Parse "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
-            std::string value = next();
-            int count = 0;
-            size_t pos = 0;
-            while (count < 5 && pos <= value.size()) {
-                const size_t comma = value.find(',', pos);
-                o.camera[count++] = float(std::atof(value.substr(pos, comma - pos).c_str()));
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
-            }
-            o.hasCamera = count == 5;
+            o.hasCamera = parseCamera(next(), o.camera);
+        } else if (a == "--also-camera") {
+            std::array<float, 5> c{};
+            if (parseCamera(next(), c.data())) o.extraCameras.push_back(c);
         } else if (a == "--help" || a == "-h") {
             printUsage();
             std::exit(0);
@@ -129,6 +150,7 @@ struct ViewEffects {
     float sonarOrigin[3] = {};
     float sonarRadius = 0.0f;  // <= 0: no pulse
     float sonarRange = 40.0f;
+    bool gasFog = true;
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -150,6 +172,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     }
     s.sonarRadius = fx.sonarRadius / voxelSize;
     s.sonarRange = fx.sonarRange / voxelSize;
+    s.gasFog = fx.gasFog;
     return s;
 }
 
@@ -193,9 +216,18 @@ int runHeadless(const Options& o) {
     config.lightIterations = o.lightIterations;
     config.lightConvergeSteps = o.lightConverge;
     config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
+    config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
     Engine engine(gpu, config);
     printWorld(gpu, engine, o);
     engine.generateWorld();
+    if (o.listSources) {
+        const char* names[] = {"", "", "", "", "spring", "", "lava vent", "toxic vent", "explosive vent"};
+        const float vs = engine.voxelSize();
+        for (const Engine::Source& src : engine.findSources()) {
+            std::printf("%-15s %7.1f %7.1f %7.1f\n", names[src.material], src.voxel[0] * vs, src.voxel[1] * vs,
+                        src.voxel[2] * vs);
+        }
+    }
 
     FlyCamera cam;
     placeDefaultCamera(cam, engine, o);
@@ -203,6 +235,7 @@ int runHeadless(const Options& o) {
     fx.microM = o.microM;
     fx.sonarRange = o.sonarRangeM;
     fx.sonarRadius = o.sonarM;
+    fx.gasFog = !o.noFog;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -217,16 +250,16 @@ int runHeadless(const Options& o) {
     VkFence fence = VK_NULL_HANDLE;
     VK_CHECK(vkCreateFence(gpu.device(), &fenceInfo, nullptr, &fence));
 
-    double sumSim = 0, sumLight = 0, sumMarch = 0;
+    double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
-    double settledSim = 0, settledLight = 0, settledMarch = 0;
+    double settledSim = 0, settledGas = 0, settledLight = 0, settledMarch = 0;
     int settled = 0;
     for (int frame = 0; frame < o.frames; ++frame) {
         if (frame == o.frames - 1 && !o.screenshot.empty()) {
             const FrameStats& s = engine.stats();
             char l1[128];
-            std::snprintf(l1, sizeof(l1), "GPU MS   WATER %.2f   LIGHT %.2f   MARCH %.2f", s.simMs, s.lightMs,
-                          s.marchMs);
+            std::snprintf(l1, sizeof(l1), "GPU MS   LIQUID %.2f   GAS %.2f   LIGHT %.2f   MARCH %.2f", s.simMs, s.gasMs,
+                          s.lightMs, s.marchMs);
             engine.setOverlayText({"HEADLESS TEST", l1});
         }
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
@@ -247,41 +280,73 @@ int runHeadless(const Options& o) {
         const FrameStats& s = engine.stats();
         if (frame >= 2) {
             sumSim += s.simMs;
+            sumGas += s.gasMs;
             sumLight += s.lightMs;
             sumMarch += s.marchMs;
             ++counted;
             if (s.lightStepsLeft == 0) {
                 settledSim += s.simMs;
+                settledGas += s.gasMs;
                 settledLight += s.lightMs;
                 settledMarch += s.marchMs;
                 ++settled;
             }
         }
         if (frame % 30 == 0 || frame == o.frames - 1) {
-            std::printf("frame %4d | sim %.2f ms (%u bricks) | light %.2f ms (%d steps left) | march %.2f ms\n",
-                        frame, s.simMs, s.activeBricks, s.lightMs, s.lightStepsLeft, s.marchMs);
+            std::printf("frame %4d | liquid %.2f ms (%u bricks, %u lava changes) | gas %.2f ms (%u tiles, %u burning) | "
+                        "light %.2f ms (%s) | march %.2f ms\n",
+                        frame, s.simMs, s.activeBricks, s.materialChanges, s.gasMs, s.activeGasTiles, s.fireTiles,
+                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.marchMs);
         }
     }
     if (counted > 0) {
-        std::printf("Average over %d frames: sim %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n", counted,
-                    sumSim / counted, sumLight / counted, sumMarch / counted,
-                    (sumSim + sumLight + sumMarch) / counted);
+        std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
+                    counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
+                    (sumSim + sumGas + sumLight + sumMarch) / counted);
     }
     if (settled > 0) {
-        std::printf("After light settled (%d frames): sim %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
-                    settled, settledSim / settled, settledLight / settled, settledMarch / settled,
-                    (settledSim + settledLight + settledMarch) / settled);
+        std::printf("After light settled (%d frames): liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, "
+                    "total %.2f ms\n",
+                    settled, settledSim / settled, settledGas / settled, settledLight / settled,
+                    settledMarch / settled, (settledSim + settledGas + settledLight + settledMarch) / settled);
     }
     if (!o.screenshot.empty()) {
         engine.saveScreenshot(o.screenshot);
         std::printf("Saved %s\n", o.screenshot.c_str());
+        // Extra views: one more frame each, with no flow tick, so they show
+        // the same moment.
+        const std::string stem = o.screenshot.substr(0, o.screenshot.rfind('.'));
+        for (size_t i = 0; i < o.extraCameras.size(); ++i) {
+            const auto& c = o.extraCameras[i];
+            cam.x = c[0];
+            cam.y = c[1];
+            cam.z = c[2];
+            cam.yaw = c[3] * 3.14159265f / 180.0f;
+            cam.pitch = c[4] * 3.14159265f / 180.0f;
+            VK_CHECK(vkResetCommandBuffer(cmd, 0));
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+            engine.recordFrame(cmd, 0,
+                               toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, fx),
+                               float(o.frames) / 30.0f, 0);
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &cmd;
+            VK_CHECK(vkQueueSubmit(gpu.queue(), 1, &submit, fence));
+            VK_CHECK(vkWaitForFences(gpu.device(), 1, &fence, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
+            const std::string path = stem + "_" + std::to_string(i + 1) + ".ppm";
+            engine.saveScreenshot(path);
+            std::printf("Saved %s\n", path.c_str());
+        }
     }
     vkDestroyFence(gpu.device(), fence, nullptr);
     return 0;
 }
 
 int runWindowed(const Options& o) {
-    SDL_Window* window = SDL_CreateWindow("Flow Voxel Engine (Phase 0)", int(o.width), int(o.height),
+    SDL_Window* window = SDL_CreateWindow("Flow Voxel Engine", int(o.width), int(o.height),
                                           SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (window == nullptr) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -310,6 +375,7 @@ int runWindowed(const Options& o) {
     config.lightIterations = o.lightIterations;
     config.lightConvergeSteps = o.lightConverge;
     config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
+    config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
     auto engine = std::make_unique<Engine>(*gpu, config);
     printWorld(*gpu, *engine, o);
     engine->generateWorld();
@@ -375,6 +441,7 @@ int runWindowed(const Options& o) {
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_ESCAPE) running = false;
                 if (e.key.key == SDLK_L) fx.lamp = !fx.lamp;
+                if (e.key.key == SDLK_G) fx.gasFog = !fx.gasFog;
                 if (e.key.key == SDLK_M) fx.microM = fx.microM > 0.0f ? 0.0f : (microOn > 0.0f ? microOn : 12.0f);
                 if (e.key.key == SDLK_Q) {
                     fx.sonarOrigin[0] = cam.x;
@@ -508,10 +575,10 @@ int runWindowed(const Options& o) {
             const FrameStats& s = engine->stats();
             char title[256];
             std::snprintf(title, sizeof(title),
-                          "FVE Phase 0 | %.0f fps | frame %.2f ms (worst %.2f) | GPU sim %.2f light %.2f march %.2f "
-                          "| %u active bricks | %ux%u %s",
+                          "FVE | %.0f fps | frame %.2f ms (worst %.2f) | GPU liquid %.2f gas %.2f light %.2f march %.2f "
+                          "| %u bricks %u gas tiles | %ux%u %s",
                           1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs(), s.simMs,
-                          s.lightMs, s.marchMs, s.activeBricks, render.width, render.height,
+                          s.gasMs, s.lightMs, s.marchMs, s.activeBricks, s.activeGasTiles, render.width, render.height,
                           swapchain->presentModeName());
             SDL_SetWindowTitle(window, title);
 
@@ -519,18 +586,19 @@ int runWindowed(const Options& o) {
                 char l1[128], l2[128], l3[128], l4[128];
                 std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
                               1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
-                std::snprintf(l2, sizeof(l2), "GPU MS   WATER/TICK %.2f   LIGHT %.2f   MARCH %.2f   TOTAL %.2f", s.simMs,
-                              s.lightMs, s.marchMs, s.gpuTotalMs);
+                std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f  MARCH %.2f  TOTAL %.2f",
+                              s.simMs, s.gasMs, s.lightMs, s.marchMs, s.gpuTotalMs);
                 char lightState[32];
                 if (s.lightStepsLeft > 0) {
                     std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLING %d", s.lightStepsLeft);
                 } else {
-                    std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLED");
+                    std::snprintf(lightState, sizeof(lightState), s.lightWindow ? "LIGHT NEAR" : "LIGHT SETTLED");
                 }
-                std::snprintf(l3, sizeof(l3), "WATER BRICKS AWAKE %u   %s   %uX%u %s", s.activeBricks, lightState,
-                              render.width, render.height, swapchain->presentModeName());
-                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  L LAMP  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
-                              fx.microM > 0.0f ? "ON" : "OFF");
+                std::snprintf(l3, sizeof(l3), "AWAKE: LIQUID BRICKS %u  GAS TILES %u  BURNING %u   %s   %uX%u %s",
+                              s.activeBricks, s.activeGasTiles, s.fireTiles, lightState, render.width, render.height,
+                              swapchain->presentModeName());
+                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  G GAS %s  L LAMP  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
+                              fx.microM > 0.0f ? "ON" : "OFF", fx.gasFog ? "ON" : "OFF");
                 engine->setOverlayText({l1, l2, l3, l4});
             }
             timer.resetWindow();

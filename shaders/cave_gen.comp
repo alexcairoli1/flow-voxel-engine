@@ -4,8 +4,9 @@
 #include "noise.glsl"
 
 // Fills the voxel volume with a cave system: large chambers, worm tunnels,
-// a spawn chamber in the centre, lava pools at the bottom, lava veins in the
-// walls and a few water springs in the ceilings.
+// a spawn chamber in the centre, lava pools at the bottom, glowing magma veins
+// in the walls, and sources on sparse grids: water springs and lava vents in
+// ceilings, toxic gas vents in floors, explosive gas vents in ceilings.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
@@ -38,6 +39,11 @@ bool isAir(ivec3 p) {
     return chambers > 0.14 || giants > 0.45 || tunnel || spawn;
 }
 
+// True on a 3x3-voxel outlet centred at (cx, cz) of every period-voxel square.
+bool outletColumn(ivec3 p, int period, int cx, int cz) {
+    return abs((p.x % period) - cx) <= 1 && abs((p.z % period) - cz) <= 1;
+}
+
 void main() {
     ivec3 p = ivec3(gl_GlobalInvocationID);
     if (!inVolume(p)) {
@@ -46,29 +52,45 @@ void main() {
     float vs = pc.params.y;
     vec3 w = vec3(p) * vs;
     vec3 ext = vec3(pc.dims.xyz) * vs;
+    // Lava pools fill the lowest air up to one flat level, so they start at
+    // rest instead of all flowing at once.
+    float lavaLevel = ext.y * 0.2;
 
     uint mat = MAT_AIR;
+    uint fluid = 0u;
     if (isAir(p)) {
-        // Lava pools fill the lowest air.
-        if (w.y < ext.y * 0.2 + 1.5 * snoise(w / 12.0)) {
+        if (w.y < lavaLevel) {
             mat = MAT_LAVA;
+            fluid = WATER_CAP;
         }
     } else {
         mat = MAT_ROCK;
         float vein = snoise(w / 9.0 + vec3(3.7, 1.1, 8.2));
         if (abs(vein) < 0.018 && w.y < ext.y * 0.45) {
-            mat = MAT_LAVA;
+            mat = MAT_MAGMA;
         } else if (w.y < ext.y * 0.32 + 4.0 * snoise(w / 18.0)) {
             mat = MAT_BASALT;
         }
-        // Springs: 3x3-voxel outlets on a sparse grid, in ceilings of the upper half.
-        bool column = abs((p.x % 64) - 32) <= 1 && abs((p.z % 64) - 32) <= 1;
-        if (column && w.y > ext.y * 0.45 && isAir(p - ivec3(0, 1, 0))) {
+        bool ceiling = isAir(p - ivec3(0, 1, 0));
+        bool floor_ = isAir(p + ivec3(0, 1, 0)) && w.y > lavaLevel + 1.0;
+        // Springs in ceilings of the upper half.
+        if (outletColumn(p, 64, 32, 32) && ceiling && w.y > ext.y * 0.45) {
             mat = MAT_SPRING;
+        }
+        // Lava vents in ceilings of the middle levels, sparser.
+        if (outletColumn(p, 128, 0, 64) && ceiling && w.y > ext.y * 0.25 && w.y < ext.y * 0.5) {
+            mat = MAT_LAVA_VENT;
+        }
+        // Gas vents.
+        if (outletColumn(p, 128, 96, 16) && floor_ && w.y < ext.y * 0.5) {
+            mat = MAT_TOXIC_VENT;
+        }
+        if (outletColumn(p, 128, 16, 96) && ceiling && w.y > ext.y * 0.3) {
+            mat = MAT_FIRE_VENT;
         }
     }
 
     imageStore(materialImg, p, uvec4(mat));
-    imageStore(waterA, p, uvec4(0u));
-    imageStore(waterB, p, uvec4(0u));
+    imageStore(waterA, p, uvec4(fluid));
+    imageStore(waterB, p, uvec4(fluid));
 }
