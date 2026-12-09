@@ -261,7 +261,7 @@ vec3 materialColour(uint m, ivec3 v) {
         base = mix(vec3(0.30, 0.27, 0.24), vec3(0.40, 0.36, 0.31), n2) * (0.85 + 0.3 * n);
     } else if (m == MAT_BASALT) {
         base = mix(vec3(0.10, 0.10, 0.11), vec3(0.17, 0.16, 0.16), n2) * (0.85 + 0.3 * n);
-    } else if (m == MAT_SPRING) {
+    } else if (m == MAT_SPRING || m == MAT_SEEP) {
         base = vec3(0.22, 0.30, 0.33);
     } else if (m == MAT_TOXIC_VENT) {
         base = vec3(0.20, 0.30, 0.08);

@@ -16,16 +16,17 @@ const uint MAT_AIR = 0u;
 const uint MAT_ROCK = 1u;
 const uint MAT_BASALT = 2u;
 const uint MAT_LAVA = 3u;
-const uint MAT_SPRING = 4u;       // water source, feeds the cell below
+const uint MAT_SPRING = 4u;       // surface water inlet in the cap over a shaft, feeds the cell below
 const uint MAT_MAGMA = 5u;        // glowing vein in the rock: emits light and heat, never flows
 const uint MAT_LAVA_VENT = 6u;    // lava source, feeds the cell below
 const uint MAT_TOXIC_VENT = 7u;   // toxic gas source in a floor, feeds the gas cell above
 const uint MAT_FIRE_VENT = 8u;    // explosive gas source in a ceiling, feeds the gas cell below
+const uint MAT_SEEP = 9u;         // aquifer seep in an upper ceiling: drips water into the cell below
 // MAT_LAVA is liquid: its amount lives in the fluid images like water's.
 // A cell holds water when its material is AIR, lava when it is LAVA.
 
 bool isHot(uint m) { return m == MAT_LAVA || m == MAT_MAGMA || m == MAT_LAVA_VENT; }
-bool isSource(uint m) { return m == MAT_SPRING || m >= MAT_LAVA_VENT; }
+bool isSource(uint m) { return m == MAT_SPRING || m >= MAT_LAVA_VENT; }  // includes MAT_SEEP
 
 const uint OCC_SOLID = 1u;
 const uint OCC_WATER = 2u;

@@ -884,3 +884,80 @@ std::vector<Engine::Source> Engine::findSources() {
     return out;
 }
 
+Engine::WaterStats Engine::waterStats() {
+    const uint32_t w = uint32_t(dims_[0]), h = uint32_t(dims_[1]), d = uint32_t(dims_[2]);
+    WaterStats out;
+    const uint32_t col = 40;  // 8 m at 20 cm voxels
+    const uint32_t cx = (w + col - 1) / col, cz = (d + col - 1) / col;
+    std::vector<WaterStats::Pool> columns(size_t(cx) * cz);
+    const uint32_t slab = 32;
+    const VkDeviceSize bytes = VkDeviceSize(w) * h * slab;
+    GpuBuffer mats = gpu_.createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    GpuBuffer amts = gpu_.createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    for (uint32_t z0 = 0; z0 < d; z0 += slab) {
+        gpu_.immediate([&](VkCommandBuffer cmd) {
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageOffset = {0, 0, int32_t(z0)};
+            region.imageExtent = {w, h, slab};
+            vkCmdCopyImageToBuffer(cmd, material_.image, VK_IMAGE_LAYOUT_GENERAL, mats.buffer, 1, &region);
+            vkCmdCopyImageToBuffer(cmd, waterA_.image, VK_IMAGE_LAYOUT_GENERAL, amts.buffer, 1, &region);
+        });
+        const auto* m = static_cast<const uint8_t*>(mats.mapped);
+        const auto* a = static_cast<const uint8_t*>(amts.mapped);
+        // Walk each column upwards: a cell is pooled when it is nearly full
+        // and rests on rock or on pooled water all the way down. A falling
+        // column of full cells (a waterfall) does not count.
+        for (uint32_t z = 0; z < slab; ++z) {
+            for (uint32_t x = 0; x < w; ++x) {
+                bool resting = false;  // the cell below is rock or pooled water
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint64_t i = (uint64_t(z) * h + y) * w + x;
+                    if (m[i] != 0) {
+                        resting = true;
+                        continue;
+                    }
+                    const uint8_t amount = a[i];
+                    const bool pooled = resting && amount >= 240;
+                    resting = pooled;
+                    if (amount == 0) continue;
+                    out.units += amount;
+                    ++out.wetCells;
+                    if (!pooled) continue;
+                    ++out.poolCells;
+                    out.poolUnits += amount;
+                    const uint32_t gz = z0 + z;
+                    WaterStats::Pool& c = columns[size_t(gz / col) * cx + x / col];
+                    // Sum positions weighted by water; divided below.
+                    c.units += amount;
+                    c.sum[0] += double(x) * amount;
+                    c.sum[1] += double(y) * amount;
+                    c.sum[2] += double(gz) * amount;
+                    // Open surface: dry air for 3 cells above (not the top of a
+                    // waterfall landing on the pool). Kept with its x, z.
+                    bool open = y + 3 < h;
+                    for (uint32_t k = 1; open && k <= 3; ++k) {
+                        const uint64_t j = i + uint64_t(k) * w;
+                        open = m[j] == 0 && a[j] == 0;
+                    }
+                    if (open && int(y) > c.surface[1]) {
+                        c.surface[0] = int(x);
+                        c.surface[1] = int(y);
+                        c.surface[2] = int(gz);
+                    }
+                }
+            }
+        }
+    }
+    gpu_.destroyBuffer(mats);
+    gpu_.destroyBuffer(amts);
+    std::sort(columns.begin(), columns.end(), [](const auto& a, const auto& b) { return a.units > b.units; });
+    for (const auto& c : columns) {
+        if (c.units <= 0.0 || out.pools.size() >= 8) break;
+        WaterStats::Pool p = c;
+        for (int k = 0; k < 3; ++k) p.sum[k] /= c.units;
+        out.pools.push_back(p);
+    }
+    return out;
+}
+
