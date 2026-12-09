@@ -82,6 +82,11 @@ First headless run, 2026-12-09: `fve.exe --headless --frames 300` (one 30 Hz wat
 | GPU | Voxel size | Extent | Resolution | Sim ms | Light ms | March ms | GPU total ms |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | RTX 3070 Laptop | 20 cm | 128 m | 2560x1440 | 4.94 avg (2.2 to 7.0) | 1.41 | 0.98 | 7.33 |
+| RTX 3070 Laptop, after water changes (7dee4ba) | 20 cm | 128 m | 2560x1440 | 0.88 avg (0.48 to 1.20) | 1.36 | 0.92 | 3.17 |
+
+After the water changes, active bricks at frame 300 fell from 69,648 to 23,564 and the cost per
+1,000 active bricks halved (0.10 to 0.05 ms). Every pass is now inside its budget on the GPU. Still
+to check: frame times in a live window while flying around, and water cost over a longer run.
 
 - Rendering is well inside budget: light plus ray march is about 2.4 ms at 1440p.
 - Water is over its 1.5 ms budget and still rising at frame 300: active bricks grew from 23k to 70k,
