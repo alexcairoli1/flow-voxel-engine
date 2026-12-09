@@ -64,8 +64,9 @@ needed for 10 cm voxels at full size, come in Phase 1.
 | Ray march and shade | `march.comp` | per frame |
 
 Water moves as flows between pairs of cells computed from the previous state, so each pass is
-conservative and needs no atomics. A brick sleeps when neither it nor its neighbours moved water
-last tick, so still pools cost nothing.
+conservative and needs no atomics. A brick sleeps when it did not move water last tick and no
+moving neighbour can pass water across their shared face, so still pools and dry air beside a
+waterfall cost nothing.
 
 ## Known limits (accepted for the spike)
 
@@ -87,3 +88,12 @@ First headless run, 2026-12-09: `fve.exe --headless --frames 300` (one 30 Hz wat
   roughly 0.1 ms per 1,000 active bricks. Flowing water from the springs keeps whole rivers awake.
 - In a live window at 120 fps the tick runs on every 4th frame, so the average cost is lower but the
   tick frame spikes. Next: cut the active set (settle rule, spread ticks across frames) before the gate.
+
+Water changes after that run (measured on the software driver at 64 m, 300 frames; same picture):
+
+| Change | Active bricks at frame 300 | Sim time (software) |
+| --- | --- | --- |
+| First version | 8,276 | 98 ms |
+| Thin water (under 12/255) stops spreading; springs capped at 48 per tick | 6,441 | 53 ms |
+| Brick plus border loaded into shared memory once | 6,441 | 54 ms (gain expected on a real GPU only) |
+| Neighbours wake only if water can cross the shared face | 2,680 | 28 ms |

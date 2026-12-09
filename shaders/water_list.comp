@@ -2,10 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// One invocation per brick. A brick simulates this tick if it, or one of its
-// six neighbours, had any water movement last tick, or if it holds a spring.
+// One invocation per brick. A brick simulates this tick if:
+//   - it had water movement last tick, or it holds a spring, or
+//   - a neighbour had movement last tick AND water could cross the face they
+//     share: either the neighbour has water on that face, or this brick holds
+//     water at all (so the pair flow is computed on both sides).
 // Active bricks are appended to a list that drives an indirect dispatch, so a
-// still lake or dry rock costs nothing.
+// still lake, dry rock and dry air next to a waterfall cost nothing.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -19,12 +22,19 @@ layout(binding = 10, std430) buffer ActiveList {
     uint bricks[];
 };
 
-bool changedLastTick(ivec3 b) {
+uint lastTick(ivec3 b) {
     if (any(lessThan(b, ivec3(0))) || any(greaterThanEqual(b, brickDims()))) {
-        return false;
+        return 0u;
     }
     uint prevOffset = pc.misc.y * uint(brickDims().x * brickDims().y * brickDims().z);
-    return changed[prevOffset + brickIndex(b)] != 0u;
+    return changed[prevOffset + brickIndex(b)];
+}
+
+// Neighbour n moved water last tick, and has water on its face toward us
+// (faceTowardUs) or we have water ourselves.
+bool wokenBy(ivec3 n, uint faceTowardUs, bool haveWater) {
+    uint m = lastTick(n);
+    return (m & CHANGED_BIT) != 0u && (haveWater || (m & faceTowardUs) != 0u);
 }
 
 void main() {
@@ -32,10 +42,15 @@ void main() {
     if (any(greaterThanEqual(b, brickDims()))) {
         return;
     }
-    bool isActive = (imageLoad(brickOcc, b).r & OCC_SPRING) != 0u || changedLastTick(b) ||
-                  changedLastTick(b + ivec3(1, 0, 0)) || changedLastTick(b - ivec3(1, 0, 0)) ||
-                  changedLastTick(b + ivec3(0, 1, 0)) || changedLastTick(b - ivec3(0, 1, 0)) ||
-                  changedLastTick(b + ivec3(0, 0, 1)) || changedLastTick(b - ivec3(0, 0, 1));
+    uint occ = imageLoad(brickOcc, b).r;
+    bool haveWater = (occ & OCC_WATER) != 0u;
+    bool isActive = (occ & OCC_SPRING) != 0u || (lastTick(b) & CHANGED_BIT) != 0u ||
+                    wokenBy(b + ivec3(1, 0, 0), FACE_NEG_X, haveWater) ||
+                    wokenBy(b - ivec3(1, 0, 0), FACE_POS_X, haveWater) ||
+                    wokenBy(b + ivec3(0, 1, 0), FACE_NEG_Y, haveWater) ||
+                    wokenBy(b - ivec3(0, 1, 0), FACE_POS_Y, haveWater) ||
+                    wokenBy(b + ivec3(0, 0, 1), FACE_NEG_Z, haveWater) ||
+                    wokenBy(b - ivec3(0, 0, 1), FACE_POS_Z, haveWater);
     if (isActive) {
         uint slot = atomicAdd(groupsX, 1u);
         bricks[slot] = brickIndex(b);

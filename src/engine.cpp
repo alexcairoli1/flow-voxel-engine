@@ -286,8 +286,9 @@ void Engine::generateWorld() {
         dispatch(cmd, OccCoarse, pc, groups(bx / 4, 4), groups(by / 4, 4), groups(bz / 4, 4));
         dispatch(cmd, LightInit, pc, groups(bx * 2, 4), groups(by * 2, 4), groups(bz * 2, 4));
 
-        // Every brick starts "changed" so the first water tick visits them all.
-        vkCmdFillBuffer(cmd, changed_.buffer, 0, VK_WHOLE_SIZE, 1u);
+        // Every brick starts "changed" with water on all faces, so the first
+        // water tick visits them all (CHANGED_BIT | all six face bits).
+        vkCmdFillBuffer(cmd, changed_.buffer, 0, VK_WHOLE_SIZE, 127u);
         vkCmdFillBuffer(cmd, activeList_.buffer, 0, VK_WHOLE_SIZE, 0u);
         computeBarrier(cmd);
         const uint32_t yz[2] = {1u, 1u};

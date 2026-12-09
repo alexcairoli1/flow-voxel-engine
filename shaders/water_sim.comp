@@ -10,6 +10,9 @@
 //   pass 0 (vertical):   waterA -> waterB, water falls into the cell below.
 //   pass 1 (horizontal): waterB -> waterA, water levels out sideways.
 // Lava under water boils it away (steam arrives in Phase 2); springs refill.
+//
+// The brick plus a one-voxel border (10x10x10) is loaded into shared memory
+// once, so each cell's neighbour reads come from shared memory, not the image.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
@@ -27,16 +30,25 @@ layout(binding = 10, std430) buffer ActiveList {
     uint bricks[];
 };
 
+// Water thinner than this does not spread sideways. Without it, every
+// spring eventually smears into a one-voxel film over whole cavern floors,
+// which keeps thousands of bricks awake for no visible change.
+const uint MIN_SPREAD = 12u;
+// How much a spring adds per tick, at most.
+const uint SPRING_RATE = 48u;
+
+const int TILE = 10;
+shared uint tile[TILE * TILE * TILE];  // (material << 8) | water
 shared uint sharedActivity;
 shared uint sharedAnyWater;
+shared uint sharedFaces;  // which brick faces have water on them after this pass
 
-uint mat(ivec3 p) { return inVolume(p) ? imageLoad(materialImg, p).r : MAT_ROCK; }
-bool open(ivec3 p) { return mat(p) == MAT_AIR; }
+int tileIndex(ivec3 t) { return t.x + TILE * (t.y + TILE * t.z); }
 
-uint water(ivec3 p) {
-    if (!inVolume(p)) return 0u;
-    return pc.misc.x == 0u ? imageLoad(waterA, p).r : imageLoad(waterB, p).r;
-}
+// t is a tile coordinate: 0..9 on each axis, the brick itself is 1..8.
+uint mat(ivec3 t) { return tile[tileIndex(t)] >> 8; }
+uint water(ivec3 t) { return tile[tileIndex(t)] & 0xffu; }
+bool open(ivec3 t) { return mat(t) == MAT_AIR; }
 
 // Flow from an upper cell into the cell below it.
 uint fallFlow(ivec3 upper) {
@@ -45,54 +57,77 @@ uint fallFlow(ivec3 upper) {
     return min(water(upper), WATER_CAP - water(lower));
 }
 
-// A cell can spread sideways if it rests on something.
-bool supported(ivec3 p) {
-    ivec3 below = p - ivec3(0, 1, 0);
+// A cell can spread sideways if it rests on something. Needs t.y >= 1.
+bool supported(ivec3 t) {
+    ivec3 below = t - ivec3(0, 1, 0);
     return !open(below) || water(below) >= WATER_CAP - 4u;
 }
 
-// Antisymmetric sideways flow from a to b (integer division truncates
-// toward zero, so flow(a, b) == -flow(b, a)).
-int sideFlow(ivec3 a, ivec3 b) {
-    if (!open(a) || !open(b)) return 0;
-    if (!supported(a) && !supported(b)) return 0;
-    return (int(water(a)) - int(water(b))) / 5;
+// Antisymmetric sideways flow from a (water wa, supported sa) to b (integer
+// division truncates toward zero, so flow(a, b) == -flow(b, a)).
+int sideFlow(uint wa, bool sa, ivec3 b) {
+    if (!open(b)) return 0;
+    uint wb = water(b);
+    if (max(wa, wb) < MIN_SPREAD) return 0;
+    if (!sa && !supported(b)) return 0;
+    return (int(wa) - int(wb)) / 5;
 }
 
 void main() {
+    uint brick = bricks[gl_WorkGroupID.x];
+    ivec3 origin = brickCoord(brick) * 8;
+    uint pass = pc.misc.x;
+
     if (gl_LocalInvocationIndex == 0u) {
         sharedActivity = 0u;
         sharedAnyWater = 0u;
+        sharedFaces = 0u;
+    }
+    for (uint i = gl_LocalInvocationIndex; i < uint(TILE * TILE * TILE); i += 512u) {
+        ivec3 t = ivec3(int(i) % TILE, (int(i) / TILE) % TILE, int(i) / (TILE * TILE));
+        ivec3 g = origin + t - 1;
+        uint m = MAT_ROCK;
+        uint w = 0u;
+        if (inVolume(g)) {
+            m = imageLoad(materialImg, g).r;
+            w = pass == 0u ? imageLoad(waterA, g).r : imageLoad(waterB, g).r;
+        }
+        tile[i] = (m << 8) | w;
     }
     barrier();
 
-    uint brick = bricks[gl_WorkGroupID.x];
-    ivec3 p = brickCoord(brick) * 8 + ivec3(gl_LocalInvocationID);
-    uint pass = pc.misc.x;
+    ivec3 local = ivec3(gl_LocalInvocationID);
+    ivec3 t = local + 1;
+    ivec3 p = origin + local;
 
-    uint before = water(p);
+    uint before = water(t);
     int result = 0;
     bool moved = false;
 
-    if (open(p)) {
+    if (open(t)) {
         if (pass == 0u) {
-            uint down = fallFlow(p);
-            uint in_ = fallFlow(p + ivec3(0, 1, 0));
-            if (mat(p + ivec3(0, 1, 0)) == MAT_SPRING) {
-                in_ = WATER_CAP - before; // springs keep the cell under them full
+            uint down = fallFlow(t);
+            uint in_ = fallFlow(t + ivec3(0, 1, 0));
+            if (mat(t + ivec3(0, 1, 0)) == MAT_SPRING) {
+                in_ = min(SPRING_RATE, WATER_CAP - before); // springs feed the cell under them
             }
             result = int(before) - int(down) + int(in_);
-            if (mat(p - ivec3(0, 1, 0)) == MAT_LAVA && result > 0) {
+            if (mat(t - ivec3(0, 1, 0)) == MAT_LAVA && result > 0) {
                 result -= min(result, 24); // boils off on lava
                 moved = true;
             }
             moved = moved || down != 0u || in_ != 0u;
         } else {
-            int f = sideFlow(p, p + ivec3(1, 0, 0)) + sideFlow(p, p - ivec3(1, 0, 0)) +
-                    sideFlow(p, p + ivec3(0, 0, 1)) + sideFlow(p, p - ivec3(0, 0, 1));
-            result = int(before) - f;
-            moved = sideFlow(p, p + ivec3(1, 0, 0)) != 0 || sideFlow(p, p - ivec3(1, 0, 0)) != 0 ||
-                    sideFlow(p, p + ivec3(0, 0, 1)) != 0 || sideFlow(p, p - ivec3(0, 0, 1)) != 0;
+            // Neighbours on the tile border have no cell below them in the
+            // tile; those are only reached through supported() of the edge
+            // cells, which read t.y - 1 >= 0, so all reads stay in the tile.
+            bool sp = supported(t);
+            int f0 = sideFlow(before, sp, t + ivec3(1, 0, 0));
+            int f1 = sideFlow(before, sp, t - ivec3(1, 0, 0));
+            int f2 = sideFlow(before, sp, t + ivec3(0, 0, 1));
+            int f3 = sideFlow(before, sp, t - ivec3(0, 0, 1));
+            result = int(before) - (f0 + f1 + f2 + f3);
+            moved = f0 != 0 || f1 != 0 || f2 != 0 || f3 != 0;
         }
     }
     uint after = uint(clamp(result, 0, int(WATER_CAP)));
@@ -104,14 +139,20 @@ void main() {
     }
 
     if (moved || after != before) atomicOr(sharedActivity, 1u);
-    if (after != 0u) atomicOr(sharedAnyWater, 1u);
+    if (after != 0u) {
+        atomicOr(sharedAnyWater, 1u);
+        uint faces = (local.x == 7 ? FACE_POS_X : 0u) | (local.x == 0 ? FACE_NEG_X : 0u) |
+                     (local.y == 7 ? FACE_POS_Y : 0u) | (local.y == 0 ? FACE_NEG_Y : 0u) |
+                     (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
+        if (faces != 0u) atomicOr(sharedFaces, faces);
+    }
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
         uint bricksTotal = uint(brickDims().x * brickDims().y * brickDims().z);
         uint curOffset = (1u - pc.misc.y) * bricksTotal;
         if (sharedActivity != 0u) {
-            changed[curOffset + brick] = 1u;
+            atomicOr(changed[curOffset + brick], CHANGED_BIT | sharedFaces);
         }
         if (pass == 1u) {
             ivec3 b = brickCoord(brick);

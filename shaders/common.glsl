@@ -23,6 +23,16 @@ const uint OCC_SPRING = 4u;
 
 const uint WATER_CAP = 255u;
 
+// Per-brick water activity, written by water_sim and read by water_list:
+// CHANGED_BIT if water moved, plus one bit per face that has water on it.
+const uint FACE_POS_X = 1u;
+const uint FACE_NEG_X = 2u;
+const uint FACE_POS_Y = 4u;
+const uint FACE_NEG_Y = 8u;
+const uint FACE_POS_Z = 16u;
+const uint FACE_NEG_Z = 32u;
+const uint CHANGED_BIT = 64u;
+
 ivec3 brickDims() { return pc.dims.xyz / 8; }
 ivec3 coarseDims() { return pc.dims.xyz / 32; }
 ivec3 lightDims() { return pc.dims.xyz / 4; }
