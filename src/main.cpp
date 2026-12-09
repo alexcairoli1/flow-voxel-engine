@@ -76,8 +76,17 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--render-scale") o.renderScale = float(std::atof(next()));
         else if (a == "--light-iters") o.lightIterations = std::atoi(next());
         else if (a == "--camera") {
-            o.hasCamera = std::sscanf(next(), "%f,%f,%f,%f,%f", &o.camera[0], &o.camera[1], &o.camera[2],
-                                      &o.camera[3], &o.camera[4]) == 5;
+            // Parse "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
+            std::string value = next();
+            int count = 0;
+            size_t pos = 0;
+            while (count < 5 && pos <= value.size()) {
+                const size_t comma = value.find(',', pos);
+                o.camera[count++] = float(std::atof(value.substr(pos, comma - pos).c_str()));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            o.hasCamera = count == 5;
         } else if (a == "--help" || a == "-h") {
             printUsage();
             std::exit(0);

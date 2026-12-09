@@ -76,8 +76,14 @@ last tick, so still pools cost nothing.
 
 ## Results
 
-_Fill in measured frame times here when the gate is tested._
+First headless run, 2026-12-09: `fve.exe --headless --frames 300` (one 30 Hz water tick every frame, from the spawn chamber).
 
-| GPU | Voxel size | Extent | Resolution | Sim ms | Light ms | March ms | fps |
+| GPU | Voxel size | Extent | Resolution | Sim ms | Light ms | March ms | GPU total ms |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | |
+| RTX 3070 Laptop | 20 cm | 128 m | 2560x1440 | 4.94 avg (2.2 to 7.0) | 1.41 | 0.98 | 7.33 |
+
+- Rendering is well inside budget: light plus ray march is about 2.4 ms at 1440p.
+- Water is over its 1.5 ms budget and still rising at frame 300: active bricks grew from 23k to 70k,
+  roughly 0.1 ms per 1,000 active bricks. Flowing water from the springs keeps whole rivers awake.
+- In a live window at 120 fps the tick runs on every 4th frame, so the average cost is lower but the
+  tick frame spikes. Next: cut the active set (settle rule, spread ticks across frames) before the gate.
