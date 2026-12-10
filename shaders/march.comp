@@ -641,45 +641,105 @@ void xraySegment(vec3 ro, vec3 rd, float s0, float s1, float radius, float trail
     }
 }
 
-void applySonarXray(vec3 ro, vec3 rd, float distT, float time, inout vec3 colour) {
-    float radius = pc.sonar.w;
-    float range = max(float(pc.misc.x), 1.0);
-    if (radius <= 0.0 || radius > range * 1.4 + 8.0) return;
-    float fade = 1.0 - smoothstep(range * 0.9, range * 1.3, radius);
-    if (fade <= 0.0) return;
-    float trail = XRAY_TRAIL_M / pc.params.y;
-    vec3 oc = ro - pc.sonar.xyz;
-    float b = dot(oc, rd);
-    float cc = dot(oc, oc);
-    float hOut = b * b - (cc - radius * radius);
-    if (hOut <= 0.0) return;
-    hOut = sqrt(hOut);
-    float outA = -b - hOut, outB = -b + hOut;
-    // Only behind the surface: the open space in front is seen directly, and
-    // the first 1.2 m (the wall's own map cells) would only outline it again.
-    float start = max(distT + 6.0, 0.0);
-    float inner = radius - trail;
-    float hIn = inner > 0.0 ? b * b - (cc - inner * inner) : -1.0;
+// The x-ray is shared by each 2x2 block of pixels (a quad of the 8x8
+// workgroup): its four invocations walk the same ray, through the quad's
+// centre, each taking a quarter of the band, and composite the four parts in
+// order. A quarter of the steps per pixel; the overlay is soft anyway.
+shared float xrayDist[64];
+shared vec4 xrayPart[64];
+
+// Called by every invocation of the workgroup (it has barriers), only while
+// a pulse is out and the x-ray is on.
+void applySonarXray(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout vec3 colour) {
+    uint li = gl_LocalInvocationIndex;
+    xrayDist[li] = distT;
+    barrier();
+    uvec2 lp = gl_LocalInvocationID.xy;
+    uint q0 = (lp.x & ~1u) + 8u * (lp.y & ~1u);  // the quad's first invocation
+    uint lane = (lp.x & 1u) + 2u * (lp.y & 1u);
+    // Behind the farthest of the quad's surfaces, so nothing shows in front of a wall.
+    float dq = 0.0;
+    bool seen = false;
+    for (uint k = 0u; k < 4u; ++k) {
+        float d = xrayDist[q0 + (k & 1u) + 8u * (k >> 1u)];
+        if (d < 3999.0) {
+            dq = max(dq, d);
+            seen = true;
+        }
+    }
+
     vec3 acc = vec3(0.0);
     float transmit = 1.0;
-    int budget = XRAY_MAX_STEPS;
-    if (hIn > 0.0) {
-        hIn = sqrt(hIn);
-        xraySegment(ro, rd, max(outA, start), -b - hIn, radius, trail, range, fade, time, acc, transmit, budget);
-        xraySegment(ro, rd, max(-b + hIn, start), outB, radius, trail, range, fade, time, acc, transmit, budget);
-    } else {
-        xraySegment(ro, rd, max(outA, start), outB, radius, trail, range, fade, time, acc, transmit, budget);
+    float radius = pc.sonar.w;
+    float range = max(float(pc.misc.x), 1.0);
+    float fade = 1.0 - smoothstep(range * 0.9, range * 1.3, radius);
+    if (seen && radius > 0.0 && fade > 0.0) {
+        vec2 centre = vec2((pixel & ~1)) + 1.0;
+        vec2 ndc = centre / vec2(size) * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+        vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * pc.camFwd.w * pc.camRight.w +
+                            pc.camUp.xyz * ndc.y * pc.camFwd.w);
+        rd = safeDirection(rd);
+        float trail = XRAY_TRAIL_M / pc.params.y;
+        vec3 oc = ro - pc.sonar.xyz;
+        float b = dot(oc, rd);
+        float cc = dot(oc, oc);
+        float hOut = b * b - (cc - radius * radius);
+        if (hOut > 0.0) {
+            hOut = sqrt(hOut);
+            float outA = -b - hOut, outB = -b + hOut;
+            // Only behind the surface: the open space in front is seen
+            // directly, and the first 1.2 m (the wall's own map cells) would
+            // only outline it again.
+            float start = dq + 6.0;
+            float inner = radius - trail;
+            float hIn = inner > 0.0 ? b * b - (cc - inner * inner) : -1.0;
+            // The band along the ray: one piece, or two where the ray crosses
+            // the inner sphere.
+            vec2 pa = vec2(max(outA, start), outB);
+            vec2 pb = vec2(0.0);
+            if (hIn > 0.0) {
+                hIn = sqrt(hIn);
+                pa = vec2(max(outA, start), -b - hIn);
+                pb = vec2(max(-b + hIn, start), outB);
+            }
+            float la = max(pa.y - pa.x, 0.0), lb = max(pb.y - pb.x, 0.0);
+            // This lane's quarter of the two pieces laid end to end.
+            float total = la + lb;
+            float u0 = total * float(lane) / 4.0, u1 = total * float(lane + 1u) / 4.0;
+            int budget = XRAY_MAX_STEPS / 4 + 2;
+            if (u0 < la) {
+                xraySegment(ro, rd, pa.x + u0, pa.x + min(u1, la), radius, trail, range, fade, time, acc, transmit,
+                            budget);
+            }
+            if (u1 > la) {
+                xraySegment(ro, rd, pb.x + max(u0 - la, 0.0), pb.x + (u1 - la), radius, trail, range, fade, time, acc,
+                            transmit, budget);
+            }
+        }
     }
-    // The rock in front dims a little where something shows through it.
-    colour = colour * mix(1.0, transmit, 0.6) + acc;
+    xrayPart[li] = vec4(acc, transmit);
+    barrier();
+    // Front to back: part 0 is nearest.
+    vec3 sum = vec3(0.0);
+    float through = 1.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        vec4 part = xrayPart[q0 + (k & 1u) + 8u * (k >> 1u)];
+        sum += through * part.rgb;
+        through *= part.a;
+    }
+    if (distT < 3999.0) {
+        // The rock in front dims a little where something shows through it.
+        colour = colour * mix(1.0, through, 0.6) + sum;
+    }
 }
 
 void main() {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(outputImg);
-    if (any(greaterThanEqual(pixel, size))) {
-        return;
-    }
+    // Invocations past the image edge run on (on the last pixel) without
+    // storing: the sonar x-ray needs the whole workgroup at its barriers.
+    bool inImage = all(lessThan(ivec2(gl_GlobalInvocationID.xy), size));
+    ivec2 pixel = min(ivec2(gl_GlobalInvocationID.xy), size - 1);
     vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float tanHalf = pc.camFwd.w;
@@ -753,7 +813,7 @@ void main() {
         temperature = 0.15 + 0.5 * (1.0 - exp(-dot(light, vec3(0.3, 0.6, 0.1)) * 3.0));
     }
 
-    if (pixel == size / 2) {
+    if (inImage && pixel == size / 2) {
         // What the tools aim at: the first solid surface under the crosshair.
         pickPos = vec4(ro + rd * hit.t, hit.solid ? float(hit.material) : -1.0);
         pickNormal = vec4(hit.normal, hit.t);
@@ -794,9 +854,9 @@ void main() {
                      (1.0 - smoothstep(0.25, 0.6, voxelFootprint));
         vec3 cyan = vec3(0.12, 0.7, 1.25);
         colour += cyan * (line * (front * 5.0 + trail * 0.35) + front * 0.25);
-        if ((pc.misc.y & 2u) != 0u) {
-            applySonarXray(ro, rd, distT, time, colour);
-        }
+    }
+    if ((pc.misc.y & 2u) != 0u && sonarRadius > 0.0) {
+        applySonarXray(pixel, size, ro, distT, time, colour);
     }
 
     vec3 outColour = tonemap(colour);
@@ -806,5 +866,5 @@ void main() {
         bool cross = (min(d.x, d.y) <= max(size.y / 720, 0) && max(d.x, d.y) >= len / 2 && max(d.x, d.y) <= len * 2);
         if (cross) outColour = mix(outColour, vec3(0.85, 0.9, 0.85), 0.75);
     }
-    imageStore(outputImg, pixel, vec4(outColour, 1.0));
+    if (inImage) imageStore(outputImg, pixel, vec4(outColour, 1.0));
 }
