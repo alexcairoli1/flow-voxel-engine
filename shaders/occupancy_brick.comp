@@ -5,8 +5,10 @@
 // One workgroup per 8x8x8 brick of a freshly generated box (window voxels
 // pc.camPos.xyz, size pc.camFwd.xyz; dispatched as size / 8 groups), one
 // invocation per voxel: records whether the brick holds any solid voxel, any
-// liquid (water or lava), or a source. Bricks holding liquid are woken for
-// the next flow tick (it settles, then they sleep); the rest start asleep.
+// liquid (water or lava), or a source. Bricks holding liquid that can move
+// (it has open, dry space below it or beside it) are woken for the next flow
+// tick (it settles, then they sleep); the rest start asleep, like level pools
+// and the flooded stream level, until something nearby wakes them.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
@@ -16,6 +18,32 @@ layout(binding = 3, r8ui) uniform writeonly uimage3D brickOcc;
 layout(binding = 9, std430) buffer Changed { uint changed[]; };
 
 shared uint sharedFlags;
+
+const uint MOVES = 0x100u;  // local flag: some liquid here can flow
+
+// Liquid at p (lava if lava) would move into q: q is open and dry, or holds
+// the other liquid (water meets lava).
+bool flowsInto(ivec3 q, bool lava) {
+    if (!inVolume(q)) return false;
+    uint m = imageLoad(materialImg, pV(q)).r;
+    uint a = imageLoad(waterA, pV(q)).r;
+    if (m == MAT_AIR) return a == 0u || lava;
+    return m == MAT_LAVA && !lava;
+}
+
+// q holds the other liquid (water over lava, lava under water).
+bool otherLiquid(ivec3 q, bool lava) {
+    if (!inVolume(q)) return false;
+    uint m = imageLoad(materialImg, pV(q)).r;
+    if (lava) return m == MAT_AIR && imageLoad(waterA, pV(q)).r != 0u;
+    return m == MAT_LAVA;
+}
+
+bool liquidCanMove(ivec3 p, bool lava) {
+    return flowsInto(p - ivec3(0, 1, 0), lava) || flowsInto(p + ivec3(1, 0, 0), lava) ||
+           flowsInto(p - ivec3(1, 0, 0), lava) || flowsInto(p + ivec3(0, 0, 1), lava) ||
+           flowsInto(p - ivec3(0, 0, 1), lava) || otherLiquid(p + ivec3(0, 1, 0), lava);
+}
 
 void main() {
     ivec3 b = ivec3(pc.camPos.xyz) / 8 + ivec3(gl_WorkGroupID);
@@ -27,14 +55,19 @@ void main() {
     uint flags = 0u;
     if (m != MAT_AIR) flags |= OCC_SOLID;
     if (isSource(m)) flags |= OCC_SPRING;
-    if (imageLoad(waterA, pV(p)).r != 0u) flags |= OCC_WATER;
+    if (imageLoad(waterA, pV(p)).r != 0u) {
+        flags |= OCC_WATER;
+        if (liquidCanMove(p, m == MAT_LAVA)) flags |= MOVES;
+    }
     if (flags != 0u) atomicOr(sharedFlags, flags);
     barrier();
     if (gl_LocalInvocationIndex != 0u) return;
     flags = sharedFlags;
+    bool moves = (flags & MOVES) != 0u;
+    flags &= ~MOVES;
     imageStore(brickOcc, pB(b), uvec4(flags));
     uint total = uint(brickDims().x * brickDims().y * brickDims().z);
-    uint wake = (flags & OCC_WATER) != 0u ? (CHANGED_BIT | 63u) : 0u;
+    uint wake = moves ? (CHANGED_BIT | 63u) : 0u;
     changed[brickIndex(b)] = wake;
     changed[total + brickIndex(b)] = wake;
 }
