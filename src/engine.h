@@ -60,6 +60,20 @@ struct CameraState {
     // The sonar wave shows caves, water, lava and gas behind the rock it
     // passes through (see march.comp, applySonarXray).
     bool sonarXray;
+    // Horror lighting: lava glow kept local, darker shadows, dust in the
+    // air that shows the lamp beams, drifting motes (see march.comp).
+    bool horror;
+};
+
+// A spot light with a shadow map: the helmet lamp, a vehicle headlight.
+// World voxels; angles in radians from the axis.
+struct SpotLight {
+    float position[3];
+    float direction[3];  // unit
+    float colour[3];     // linear, brightness included
+    float range;         // voxels
+    float outerAngle;
+    float innerAngle;
 };
 
 // GPU-side times for the last completed frame, in milliseconds.
@@ -296,6 +310,8 @@ public:
     }
     const Nearby& nearby() const { return nearby_; }
     void setVehicle(const VehicleView& v) { vehicle_ = v; }
+    // Up to three spot lights for the next frames (more are ignored).
+    void setSpots(const std::vector<SpotLight>& spots) { spots_ = spots; }
 
     // Stats text drawn in the top-left corner. Empty hides the overlay.
     void setOverlayText(const std::vector<std::string>& lines);
@@ -320,6 +336,7 @@ private:
         MapView,
         GasSeed,
         NearbyCopy,
+        SpotShadow,
         PassCount
     };
 
@@ -430,12 +447,14 @@ private:
     // Sonar map of chunks outside the window (8^3 cells each, compressed).
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
+    GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
     GpuBuffer nearbyBuffer_;
     float nearbyCentre_[3] = {};
     int nearbyOrigin_[kFramesInFlight][3] = {};
     bool nearbyRecorded_[kFramesInFlight]{};
     Nearby nearby_;
     VehicleView vehicle_;
+    std::vector<SpotLight> spots_;
     MapViewState mapView_;
     float scanRadius_ = 0.0f;  // how far the current pulse has mapped (voxels)
     float scanOrigin_[3] = {}; // its origin, world voxels
