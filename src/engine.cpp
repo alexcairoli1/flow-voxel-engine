@@ -1224,7 +1224,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     pc.camRight[3] = camera.aspect;
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
     pc.misc[0] = uint32_t(std::max(0.0f, camera.sonarRange));
-    pc.misc[1] = camera.gasFog ? 1u : 0u;
+    pc.misc[1] = (camera.gasFog ? 1u : 0u) | (camera.sonarXray ? 2u : 0u);
     pc.dims[3] = int32_t(std::max(0.0f, camera.microRadius));
     for (int i = 0; i < 3; ++i) {
         pc.sonar[i] = camera.sonarOrigin[i];

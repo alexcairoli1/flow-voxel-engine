@@ -57,6 +57,9 @@ struct CameraState {
     float sonarRadius;
     float sonarRange;
     bool gasFog;  // draw gas as volumetric fog
+    // The sonar wave shows caves, water, lava and gas behind the rock it
+    // passes through (see march.comp, applySonarXray).
+    bool sonarXray;
 };
 
 // GPU-side times for the last completed frame, in milliseconds.

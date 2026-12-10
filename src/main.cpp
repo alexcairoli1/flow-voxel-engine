@@ -68,6 +68,7 @@ struct Options {
     bool listSources = false;
     bool waterStats = false;
     bool noFog = false;
+    bool noXray = false;
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -124,6 +125,7 @@ void printUsage() {
         "  --sonar-range-m N   sonar reach in metres (default 40)\n"
         "  --sonar-m N         headless: show a sonar pulse frozen at radius N metres from the camera\n"
         "  --no-fog            do not draw gas (G toggles it in the window)\n"
+        "  --no-xray           the sonar wave does not show what is behind the rock\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --snap F            headless: also save frame F, named after --screenshot plus _fF (repeatable)\n"
@@ -191,6 +193,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--list-sources") o.listSources = true;
         else if (a == "--water-stats") o.waterStats = true;
         else if (a == "--no-fog") o.noFog = true;
+        else if (a == "--no-xray") o.noXray = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -306,6 +309,7 @@ struct ViewEffects {
     float sonarRadius = 0.0f;  // <= 0: no pulse
     float sonarRange = 40.0f;
     bool gasFog = true;
+    bool sonarXray = true;
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -432,6 +436,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.sonarRadius = fx.sonarRadius / voxelSize;
     s.sonarRange = fx.sonarRange / voxelSize;
     s.gasFog = fx.gasFog;
+    s.sonarXray = fx.sonarXray;
     return s;
 }
 
@@ -557,6 +562,7 @@ int runHeadless(const Options& o) {
     fx.sonarRange = o.sonarRangeM;
     fx.sonarRadius = o.sonarM;
     fx.gasFog = !o.noFog;
+    fx.sonarXray = !o.noXray;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -992,6 +998,8 @@ int runWindowed(const Options& o) {
     ViewEffects fx;
     fx.microM = o.microM;
     fx.sonarRange = o.sonarRangeM;
+    fx.gasFog = !o.noFog;
+    fx.sonarXray = !o.noXray;
     const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
