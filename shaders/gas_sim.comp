@@ -109,10 +109,10 @@ void main() {
         uint packed = 0u;
         uint flags = 0u;
         if (all(greaterThanEqual(g, ivec3(0))) && all(lessThan(g, gd))) {
-            vec4 v = pass == 0u ? imageLoad(gasA, g) : imageLoad(gasB, g);
+            vec4 v = pass == 0u ? imageLoad(gasA, pL(g)) : imageLoad(gasB, pL(g));
             uvec4 u = uvec4(v * 255.0 + 0.5);
             packed = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
-            vec4 li = imageLoad(lightInit, g);
+            vec4 li = imageLoad(lightInit, pL(g));
             flags = (li.a > 0.1 ? 1u : 0u) | (li.r > 0.2 ? 2u : 0u);
         }
         gtile[i] = packed;
@@ -129,8 +129,8 @@ void main() {
     // Consume new gas every pass-1 tick, open cell or not, so it never piles up.
     uint emitted = 0u;
     if (pass == 1u) {
-        emitted = imageLoad(gasEmit, g).r;
-        if (emitted != 0u) imageStore(gasEmit, g, uvec4(0u));
+        emitted = imageLoad(gasEmit, pL(g)).r;
+        if (emitted != 0u) imageStore(gasEmit, pL(g), uvec4(0u));
     }
 
     if (open(t)) {
@@ -193,9 +193,9 @@ void main() {
     uvec4 after = uvec4(clamp(result, ivec4(0), ivec4(int(GAS_CAP))));
 
     if (pass == 0u) {
-        imageStore(gasB, g, vec4(after) / 255.0);
+        imageStore(gasB, pL(g), vec4(after) / 255.0);
     } else {
-        imageStore(gasA, g, vec4(after) / 255.0);
+        imageStore(gasA, pL(g), vec4(after) / 255.0);
     }
 
     if (any(notEqual(after, before))) atomicOr(sharedActivity, 1u);
@@ -220,9 +220,9 @@ void main() {
         if (pass == 1u) {
             ivec3 c = gasTileCoord(tileId);
             if (sharedVisible != 0u) {
-                imageAtomicOr(coarseOcc, c, OCC_GAS);
+                imageAtomicOr(coarseOcc, pC(c), OCC_GAS);
             } else {
-                imageAtomicAnd(coarseOcc, c, ~OCC_GAS);
+                imageAtomicAnd(coarseOcc, pC(c), ~OCC_GAS);
             }
             if (sharedFire != 0u) atomicAdd(fireTiles, 1u);
             if (sharedBurnt != 0u) {

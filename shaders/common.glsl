@@ -49,6 +49,40 @@ const uint FACE_NEG_Z = 32u;
 const uint CHANGED_BIT = 64u;
 const uint MATERIAL_BIT = 128u;  // liquids: a material changed this tick (light sources need a refresh)
 
+// --- Streaming window ----------------------------------------------------------
+// The volume is a window onto an endless world (endless in x and z; y is the
+// full height). Shaders work in window coordinates: 0..pc.dims on each axis,
+// the camera near the middle. The images are a ring: window cell p is stored
+// at (p + ring) mod dims, so when the window moves only the cells that come
+// into view are written, and nothing is copied. Every load and store of a
+// world grid goes through pV / pL / pB / pC (voxels, light and gas cells,
+// bricks, coarse cells); brick and tile indices are of the stored cell.
+// win.origin is the world voxel at window (0, 0, 0): looks that must not
+// change as the window moves (colours, erosion, noise) use world positions.
+layout(binding = 22, std140) uniform WorldWindow {
+    ivec4 ring;    // xyz: ring offset in voxels (multiples of 32, y always 0)
+    ivec4 origin;  // xyz: world voxel of window cell (0, 0, 0)
+} win;
+
+ivec3 wrapGrid(ivec3 p, int shift) {
+    ivec3 d = pc.dims.xyz >> shift;
+    ivec3 r = p + (win.ring.xyz >> shift);
+    return r - d * ivec3(greaterThanEqual(r, d));
+}
+ivec3 unwrapGrid(ivec3 s, int shift) {
+    ivec3 d = pc.dims.xyz >> shift;
+    ivec3 r = s - (win.ring.xyz >> shift);
+    return r + d * ivec3(lessThan(r, ivec3(0)));
+}
+ivec3 pV(ivec3 p) { return wrapGrid(p, 0); }  // voxel
+ivec3 pL(ivec3 c) { return wrapGrid(c, 2); }  // light or gas cell (4 voxels)
+ivec3 pB(ivec3 b) { return wrapGrid(b, 3); }  // brick (8 voxels)
+ivec3 pC(ivec3 c) { return wrapGrid(c, 5); }  // coarse cell, gas tile (32 voxels)
+// Texture coordinates for the light and gas volumes (sampled with repeat).
+vec3 lightUvw(vec3 voxelPos) { return (voxelPos + vec3(win.ring.xyz)) / vec3(pc.dims.xyz); }
+ivec3 worldVoxel(ivec3 p) { return p + win.origin.xyz; }
+vec3 worldPos(vec3 p) { return p + vec3(win.origin.xyz); }
+
 ivec3 brickDims() { return pc.dims.xyz / 8; }
 ivec3 coarseDims() { return pc.dims.xyz / 32; }
 ivec3 lightDims() { return pc.dims.xyz / 4; }
@@ -58,12 +92,13 @@ ivec3 gasDims() { return pc.dims.xyz / 4; }
 ivec3 gasTileDims() { return pc.dims.xyz / 32; }
 uint gasTileIndex(ivec3 t) {
     ivec3 d = gasTileDims();
+    t = pC(t);
     return uint(t.x + d.x * (t.y + d.y * t.z));
 }
 ivec3 gasTileCoord(uint index) {
     ivec3 d = gasTileDims();
     int i = int(index);
-    return ivec3(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
+    return unwrapGrid(ivec3(i % d.x, (i / d.x) % d.y, i / (d.x * d.y)), 5);
 }
 
 // Gas sources reach the gas simulation through an r32ui image on the gas
@@ -82,13 +117,22 @@ bool inVolume(ivec3 p) { return all(greaterThanEqual(p, ivec3(0))) && all(lessTh
 
 uint brickIndex(ivec3 b) {
     ivec3 bd = brickDims();
+    b = pB(b);
     return uint(b.x + bd.x * (b.y + bd.y * b.z));
 }
 
 ivec3 brickCoord(uint index) {
     ivec3 bd = brickDims();
     int i = int(index);
-    return ivec3(i % bd.x, (i / bd.x) % bd.y, i / (bd.x * bd.y));
+    return unwrapGrid(ivec3(i % bd.x, (i / bd.x) % bd.y, i / (bd.x * bd.y)), 3);
+}
+
+// Coarse cell (32^3 voxels) index, for per-cell buffers such as the chunk
+// dirty flags.
+uint coarseIndex(ivec3 c) {
+    ivec3 d = pc.dims.xyz / 32;
+    c = pC(c);
+    return uint(c.x + d.x * (c.y + d.y * c.z));
 }
 
 uint hash3(uvec3 v) {

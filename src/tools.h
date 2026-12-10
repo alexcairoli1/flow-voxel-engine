@@ -60,6 +60,7 @@ public:
     bool drilling() const { return tool_ == Tool::Drill && drillHeld_; }
 
     size_t chargeCount() const { return charges_.size(); }
+    void clearCharges() { charges_.clear(); }
     int detonations() const { return detonations_; }
     const Tuning& tuning() const { return tuning_; }
 

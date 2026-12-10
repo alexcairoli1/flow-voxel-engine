@@ -9,13 +9,14 @@
 
 struct SDL_Window;
 
+// Prints the failure at once (a lost device can hang the clean-up that runs
+// before the exception is reported); a lost device also prints the GPU's last
+// checkpoints and ends the program there.
+void vkCheckFailed(const char* expr, VkResult result);
 #define VK_CHECK(expr)                                                                                     \
     do {                                                                                                   \
         VkResult vkCheckResult_ = (expr);                                                                  \
-        if (vkCheckResult_ != VK_SUCCESS) {                                                                \
-            throw std::runtime_error(std::string(#expr) + " failed with VkResult " +                     \
-                                     std::to_string(static_cast<int>(vkCheckResult_)));                   \
-        }                                                                                                  \
+        if (vkCheckResult_ != VK_SUCCESS) vkCheckFailed(#expr, vkCheckResult_);                         \
     } while (0)
 
 struct GpuImage {
@@ -60,6 +61,17 @@ public:
     void destroyBuffer(GpuBuffer& buffer);
     VkShaderModule loadShader(const std::string& path);
 
+    // GPU hang diagnostics. With VK_NV_device_diagnostic_checkpoints (NVIDIA)
+    // checkpoint() marks a point in a command buffer; after a lost device or a
+    // fence that never signals, the last checkpoints the GPU reached are
+    // printed, named by describeCheckpoint.
+    void checkpoint(VkCommandBuffer cmd, uint32_t tag) const;
+    void printCheckpoints() const;
+    std::string (*describeCheckpoint)(uint32_t tag) = nullptr;
+    // Waits for a fence, printing what it waits for every 5 s; after 30 s it
+    // prints the checkpoints and ends the program.
+    void waitFence(VkFence fence, const char* what) const;
+
     // Records and submits a one-off command buffer, then waits for it.
     template <typename F>
     void immediate(F&& record) {
@@ -85,6 +97,9 @@ private:
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties properties_{};
     VkPhysicalDeviceMemoryProperties memoryProperties_{};
+    bool hasCheckpoints = false;
+    PFN_vkCmdSetCheckpointNV setCheckpoint = nullptr;
+    PFN_vkGetQueueCheckpointDataNV getCheckpoints = nullptr;
 };
 
 // Inserts a full compute/transfer barrier. Phase 0 favours simple, correct

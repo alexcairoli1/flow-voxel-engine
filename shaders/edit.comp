@@ -29,6 +29,7 @@ layout(binding = 9, std430) buffer Changed { uint changed[]; };
 layout(binding = 13, rgba8) uniform image3D gasA;
 layout(binding = 15, r32ui) uniform uimage3D gasEmit;
 layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
 
 shared uint sharedChanged;
 
@@ -68,23 +69,23 @@ void main() {
         float edge = r * (0.80 + 0.24 * hash01((p >> 1) + seedOffset) + 0.10 * hash01(p + seedOffset.zxy));
         if (dot(d, d) > edge * edge) continue;
         if (chance < 255u && (hash3(uvec3(p + seedOffset)) & 255u) >= chance) continue;
-        uint m = imageLoad(materialImg, p).r;
+        uint m = imageLoad(materialImg, pV(p)).r;
         uint newMat = m;
         if (m == MAT_ROCK || m == MAT_BASALT) {
             newMat = MAT_AIR;
         } else if (blast && m == MAT_MAGMA) {
             newMat = MAT_LAVA;
-            imageStore(waterA, p, uvec4(WATER_CAP));
+            imageStore(waterA, pV(p), uvec4(WATER_CAP));
         } else if (blast && m == MAT_AIR) {
-            uint w = imageLoad(waterA, p).r;
+            uint w = imageLoad(waterA, pV(p)).r;
             if (w != 0u) {
-                imageStore(waterA, p, uvec4(0u));
-                imageAtomicAdd(gasEmit, p >> 2, min(w / 8u + 1u, 6u) << EMIT_STEAM_SHIFT);
+                imageStore(waterA, pV(p), uvec4(0u));
+                imageAtomicAdd(gasEmit, pL(p >> 2), min(w / 8u + 1u, 6u) << EMIT_STEAM_SHIFT);
                 sharedChanged = 1u;
             }
         }
         if (newMat != m) {
-            imageStore(materialImg, p, uvec4(newMat));
+            imageStore(materialImg, pV(p), uvec4(newMat));
             sharedChanged = 1u;
         }
     }
@@ -104,10 +105,20 @@ void main() {
             vec3 d = vec3(q) * 4.0 + 2.0 - c;
             float dd = dot(d, d);
             if (dd > fireR * fireR) continue;
-            vec4 g = imageLoad(gasA, q);
+            vec4 g = imageLoad(gasA, pL(q));
             g.a = 1.0;
             if (kind == EDIT_BLAST && dd < r * r) g.r = min(1.0, g.r + float(BLAST_DUST) / 255.0);
-            imageStore(gasA, q, g);
+            imageStore(gasA, pL(q), g);
+        }
+    }
+
+    // The coarse cells it changed are kept when the window moves away.
+    if (sharedChanged != 0u) {
+        ivec3 clo = lo >> 5;
+        ivec3 csize = (hi >> 5) - clo + 1;
+        uint ccount = uint(csize.x * csize.y * csize.z);
+        for (uint i = lid; i < ccount; i += 256u) {
+            dirty[coarseIndex(clo + boxCoord(i, csize))] = 1u;
         }
     }
 
@@ -123,14 +134,14 @@ void main() {
             for (int z = 0; z < 4; ++z) {
                 for (int y = 0; y < 4; ++y) {
                     for (int x = 0; x < 4; ++x) {
-                        uint m = imageLoad(materialImg, lc * 4 + ivec3(x, y, z)).r;
+                        uint m = imageLoad(materialImg, pV(lc * 4 + ivec3(x, y, z))).r;
                         if (isHot(m)) hot++;
                         if (m == MAT_AIR) air++;
                     }
                 }
             }
             float exposed = (hot > 0 && air > 0) ? 1.0 : 0.0;
-            imageStore(lightInit, lc, vec4(LAVA_LIGHT * float(hot) / 64.0 * exposed, float(air) / 64.0));
+            imageStore(lightInit, pL(lc), vec4(LAVA_LIGHT * float(hot) / 64.0 * exposed, float(air) / 64.0));
         }
     }
 

@@ -1,5 +1,13 @@
 #include "gpu.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+const Gpu* g_gpu = nullptr;  // for vkCheckFailed's checkpoint dump
+}
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -158,6 +166,18 @@ Gpu::Gpu(SDL_Window* window, bool validation) {
     if (surface_ != VK_NULL_HANDLE) {
         deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, exts.data());
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME) == 0) {
+                deviceExtensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+                hasCheckpoints = true;
+            }
+        }
+    }
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     deviceInfo.queueCreateInfoCount = 1;
@@ -167,6 +187,12 @@ Gpu::Gpu(SDL_Window* window, bool validation) {
     deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     VK_CHECK(vkCreateDevice(physical_, &deviceInfo, nullptr, &device_));
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
+    if (hasCheckpoints) {
+        setCheckpoint = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(vkGetDeviceProcAddr(device_, "vkCmdSetCheckpointNV"));
+        getCheckpoints =
+            reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(device_, "vkGetQueueCheckpointDataNV"));
+    }
+    g_gpu = this;
 
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -175,6 +201,7 @@ Gpu::Gpu(SDL_Window* window, bool validation) {
 }
 
 Gpu::~Gpu() {
+    if (g_gpu == this) g_gpu = nullptr;
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
         vkDestroyCommandPool(device_, commandPool_, nullptr);
@@ -267,9 +294,23 @@ GpuBuffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool ho
     vkGetBufferMemoryRequirements(device_, result.buffer, &req);
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = findMemoryType(
-        req.memoryTypeBits, hostVisible ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                                        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (hostVisible) {
+        // Cached where the GPU offers it: the CPU reads readbacks (chunks
+        // leaving the window, collision boxes) byte by byte, which is very
+        // slow from uncached, write-combined memory.
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc.memoryTypeIndex = UINT32_MAX;
+        for (uint32_t i = 0; i < memoryProperties_.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = memoryProperties_.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) && (f & want) == want && (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+                alloc.memoryTypeIndex = i;
+                break;
+            }
+        }
+        if (alloc.memoryTypeIndex == UINT32_MAX) alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, want);
+    } else {
+        alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
     VK_CHECK(vkAllocateMemory(device_, &alloc, nullptr, &result.memory));
     VK_CHECK(vkBindBufferMemory(device_, result.buffer, result.memory, 0));
     if (hostVisible) {
@@ -302,6 +343,57 @@ VkShaderModule Gpu::loadShader(const std::string& path) {
     return module;
 }
 
+void Gpu::checkpoint(VkCommandBuffer cmd, uint32_t tag) const {
+    if (setCheckpoint != nullptr) setCheckpoint(cmd, reinterpret_cast<void*>(uintptr_t(tag)));
+}
+
+void Gpu::printCheckpoints() const {
+    if (getCheckpoints == nullptr) {
+        std::fprintf(stderr, "  (no GPU checkpoints on this driver)\n");
+        return;
+    }
+    uint32_t n = 0;
+    getCheckpoints(queue_, &n, nullptr);
+    std::vector<VkCheckpointDataNV> data(n, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+    getCheckpoints(queue_, &n, data.data());
+    std::fprintf(stderr, "  GPU checkpoints (%u):\n", n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t tag = uint32_t(reinterpret_cast<uintptr_t>(data[i].pCheckpointMarker));
+        std::string name = describeCheckpoint != nullptr ? describeCheckpoint(tag) : std::to_string(tag);
+        std::fprintf(stderr, "    stage 0x%x reached: %s (tag %u)\n", unsigned(data[i].stage), name.c_str(), tag);
+    }
+    std::fflush(stderr);
+}
+
+void Gpu::waitFence(VkFence fence, const char* what) const {
+    for (int waited = 0;; waited += 5) {
+        const VkResult r = vkWaitForFences(device_, 1, &fence, VK_TRUE, 5ull * 1000 * 1000 * 1000);
+        if (r == VK_SUCCESS) return;
+        if (r != VK_TIMEOUT) VK_CHECK(r);
+        std::fprintf(stderr, "Still waiting for the GPU after %d s: %s\n", waited + 5, what);
+        printCheckpoints();
+        if (waited + 5 >= 30) {
+            std::fprintf(stderr, "GPU hang: giving up after 30 s.\n");
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(4);
+        }
+    }
+}
+
+void vkCheckFailed(const char* expr, VkResult result) {
+    std::fprintf(stderr, "Vulkan call failed: %s returned VkResult %d\n", expr, int(result));
+    if (result == VK_ERROR_DEVICE_LOST) {
+        std::fprintf(stderr, "The GPU device was lost (a GPU fault or a shader that ran too long).\n");
+        if (g_gpu != nullptr) g_gpu->printCheckpoints();
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    std::fflush(stderr);
+    throw std::runtime_error(std::string(expr) + " failed with VkResult " + std::to_string(int(result)));
+}
+
 VkCommandBuffer Gpu::beginImmediate() {
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = commandPool_;
@@ -330,7 +422,7 @@ void computeBarrier(VkCommandBuffer cmd) {
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask =
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
-        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
                              VK_PIPELINE_STAGE_TRANSFER_BIT,

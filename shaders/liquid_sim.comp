@@ -55,6 +55,7 @@ layout(binding = 13, rgba8) uniform readonly image3D gasA;
 layout(binding = 15, r32ui) uniform uimage3D gasEmit;
 layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
 layout(binding = 17, std430) buffer GasActiveList { uint gasAwake; };  // last tick's count
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };  // per coarse cell: changed since generated
 
 // Sources pause while more bricks than pc.dims.w are awake (groupsX holds
 // this tick's awake count). Flowing liquid settles, bricks fall asleep, and
@@ -186,13 +187,13 @@ int lavaSide(uint la, bool sa, ivec3 b) {
 void emitGas(ivec3 voxel, uint amount, uint shift) {
     if (amount == 0u || !inVolume(voxel)) return;
     uint cap = shift == EMIT_STEAM_SHIFT ? EMIT_STEAM_MAX : EMIT_GAS_MAX;
-    imageAtomicAdd(gasEmit, voxel >> 2, min(amount, cap) << shift);
+    imageAtomicAdd(gasEmit, pL(voxel >> 2), min(amount, cap) << shift);
     sharedEmitted = 1u;
 }
 
 uint gasAmount(ivec3 voxel, int channel) {
     if (!inVolume(voxel)) return 255u;
-    return uint(imageLoad(gasA, voxel >> 2)[channel] * 255.0 + 0.5);
+    return uint(imageLoad(gasA, pL(voxel >> 2))[channel] * 255.0 + 0.5);
 }
 
 void main() {
@@ -219,8 +220,8 @@ void main() {
         uint m = MAT_ROCK;
         uint w = 0u;
         if (inVolume(g)) {
-            m = imageLoad(materialImg, g).r;
-            w = pass == 0u ? imageLoad(waterA, g).r : imageLoad(waterB, g).r;
+            m = imageLoad(materialImg, pV(g)).r;
+            w = pass == 0u ? imageLoad(waterA, pV(g)).r : imageLoad(waterB, pV(g)).r;
         }
         tile[i] = (m << 8) | w;
     }
@@ -345,14 +346,14 @@ void main() {
         emitGas(p, max(1u, steam / STEAM_PER_WATER_DIV), EMIT_STEAM_SHIFT);
     }
     if (newMat != m) {
-        imageStore(materialImg, p, uvec4(newMat));
+        imageStore(materialImg, pV(p), uvec4(newMat));
         sharedMatChanged = 1u;
         moved = true;
     }
     if (pass == 0u) {
-        imageStore(waterB, p, uvec4(after));
+        imageStore(waterB, pV(p), uvec4(after));
     } else {
-        imageStore(waterA, p, uvec4(after));
+        imageStore(waterA, pV(p), uvec4(after));
     }
 
     if (moved || after != before) {
@@ -381,6 +382,9 @@ void main() {
         uint curOffset = (1u - pc.misc.y) * bricksTotal;
         if (sharedActivity != 0u) {
             atomicOr(changed[curOffset + brick], CHANGED_BIT | sharedFaces);
+            // The world here no longer matches the generator: keep it when
+            // the window moves away.
+            dirty[coarseIndex(origin >> 5)] = 1u;
         }
         if (sharedEmitted != 0u) {
             // The gas list for this tick reads the "previous" half.
@@ -397,13 +401,13 @@ void main() {
                               (changed[curOffset + brick] & MATERIAL_BIT) != 0u)) ? 1u : 0u;
         if (pass == 1u) {
             ivec3 b = brickCoord(brick);
-            uint flags = imageLoad(brickOcc, b).r & OCC_SPRING;
+            uint flags = imageLoad(brickOcc, pB(b)).r & OCC_SPRING;
             if (sharedAnyLiquid != 0u) flags |= OCC_WATER;
             if (sharedAnySolid != 0u) flags |= OCC_SOLID;
             if ((flags & (OCC_WATER | OCC_SOLID)) != 0u) {
-                imageAtomicOr(coarseOcc, b >> 2, flags & (OCC_WATER | OCC_SOLID));
+                imageAtomicOr(coarseOcc, pC(b >> 2), flags & (OCC_WATER | OCC_SOLID));
             }
-            imageStore(brickOcc, b, uvec4(flags));
+            imageStore(brickOcc, pB(b), uvec4(flags));
         }
     }
     barrier();
@@ -422,6 +426,6 @@ void main() {
         float hot = float(sharedHot[i]);
         float air = float(sharedAir[i]);
         float exposed = (hot > 0.0 && air > 0.0) ? 1.0 : 0.0;
-        imageStore(lightInit, c, vec4(LAVA_LIGHT * hot / 64.0 * exposed, air / 64.0));
+        imageStore(lightInit, pL(c), vec4(LAVA_LIGHT * hot / 64.0 * exposed, air / 64.0));
     }
 }

@@ -37,7 +37,7 @@ void main() {
     if (any(greaterThanEqual(t, gasTileDims()))) {
         return;
     }
-    bool haveGas = (imageLoad(coarseOcc, t).r & OCC_GAS) != 0u;
+    bool haveGas = (imageLoad(coarseOcc, pC(t)).r & OCC_GAS) != 0u;
     bool isActive = (lastTick(t) & CHANGED_BIT) != 0u ||
                     wokenBy(t + ivec3(1, 0, 0), FACE_NEG_X, haveGas) ||
                     wokenBy(t - ivec3(1, 0, 0), FACE_POS_X, haveGas) ||

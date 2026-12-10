@@ -4,6 +4,7 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -35,21 +36,62 @@ enum Binding : uint32_t {
     BindEdits = 19,
     BindAudioGrid = 20,
     BindAudioProbe = 21,
-    BindingCount = 22,
+    BindWindow = 22,
+    BindChunkIO = 23,
+    BindDirty = 24,
+    BindingCount = 25,
 };
 
 bool isBufferBinding(uint32_t b) {
     return b == BindChanged || b == BindActiveList || b == BindOverlay || b == BindGasChanged ||
-           b == BindGasActiveList || b == BindEdits || b == BindAudioGrid || b == BindAudioProbe;
+           b == BindGasActiveList || b == BindEdits || b == BindAudioGrid || b == BindAudioProbe ||
+           b == BindChunkIO || b == BindDirty;
 }
+bool isUniformBinding(uint32_t b) { return b == BindWindow; }
 bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
 
 const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
     "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
-    "audio_probe.comp.spv",
+    "audio_probe.comp.spv",    "chunk_io.comp.spv",
 };
+
+// Streaming (shaders/chunk_io.comp): a chunk is one 32^3 coarse cell; its
+// materials and liquid amounts travel as 2 x 8192 words.
+constexpr VkDeviceSize kChunkWords = 2 * 8192;
+constexpr int kChunk = 32;
+// Light steps run around a freshly generated box, and how far around it.
+constexpr int kBoxLightSteps = 96;
+constexpr int kBoxLightMargin = 12;  // light cells
+
+int imod(int a, int m) { return ((a % m) + m) % m; }
+int floorDiv(int a, int b) { return (a - imod(a, b)) / b; }
+
+// Run-length coding of a chunk's 65536 bytes: (run - 1, value) pairs.
+std::vector<uint8_t> compressChunk(const uint8_t* bytes, size_t n) {
+    std::vector<uint8_t> out;
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t v = bytes[i];
+        size_t run = 1;
+        while (i + run < n && run < 256 && bytes[i + run] == v) ++run;
+        out.push_back(uint8_t(run - 1));
+        out.push_back(v);
+        i += run;
+    }
+    return out;
+}
+bool decompressChunk(const std::vector<uint8_t>& in, uint8_t* bytes, size_t n) {
+    size_t o = 0;
+    for (size_t i = 0; i + 1 < in.size(); i += 2) {
+        const size_t run = size_t(in[i]) + 1;
+        if (o + run > n) return false;
+        std::memset(bytes + o, in[i + 1], run);
+        o += run;
+    }
+    return o == n;
+}
 
 // The edit buffer (binding 19), laid out as in shaders/edits.glsl: the gas
 // blast list header and entries, the player's edits, the pick result, then
@@ -87,11 +129,20 @@ constexpr uint32_t kReadbackBytes = kReadbackAudio + uint32_t(kProbeBytes);
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
 
-enum Query : uint32_t { QueryStart = 0, QuerySim = 1, QueryGas = 2, QueryLight = 3, QueryMarch = 4, QueryCount = 5 };
+enum Query : uint32_t {
+    QueryStart = 0,
+    QuerySim = 1,
+    QueryGas = 2,
+    QueryLight = 3,
+    QueryMarch = 4,
+    QueryStream = 5,
+    QueryCount = 6
+};
 
 } // namespace
 
 Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config) {
+    gpu_.describeCheckpoint = &Engine::describeCheckpoint;
     config_.lightIterations = std::max(2, config_.lightIterations & ~1);
     config_.lightConvergeSteps = std::max(0, config_.lightConvergeSteps & ~1);
     // Grid sizes must be multiples of 32 (one coarse occupancy cell).
@@ -103,6 +154,12 @@ Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config
     brickCount_ = uint32_t(dims_[0] / 8) * uint32_t(dims_[1] / 8) * uint32_t(dims_[2] / 8);
     gasTileCount_ = uint32_t(dims_[0] / 32) * uint32_t(dims_[1] / 32) * uint32_t(dims_[2] / 32);
     config_.lightWindowSteps = std::max(2, config_.lightWindowSteps & ~1);
+    // One pack area holds a whole slab of chunks leaving the window; one
+    // upload area a frame's worth of generated chunks.
+    packCapacity_ = uint32_t(dims_[1] / kChunk) * uint32_t(std::max(dims_[0], dims_[2]) / kChunk);
+    config_.streamChunksPerFrame = std::max(config_.streamChunksPerFrame, dims_[1] / kChunk);
+    // Up to four boxes a frame when a backlog builds.
+    uploadCapacity_ = uint32_t(config_.streamChunksPerFrame) * 4;
 
     gpu_.requireFormat(VK_FORMAT_R8_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, "voxel materials (r8ui storage)");
     gpu_.requireFormat(VK_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT, "occupancy (r32ui atomics)");
@@ -125,6 +182,7 @@ Engine::~Engine() {
         vkDestroyPipeline(dev, p, nullptr);
     }
     vkDestroyQueryPool(dev, queryPool_, nullptr);
+    vkDestroyQueryPool(dev, detailPool_, nullptr);
     vkDestroyDescriptorPool(dev, descriptorPool_, nullptr);
     vkDestroyPipelineLayout(dev, pipelineLayout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
@@ -142,6 +200,9 @@ Engine::~Engine() {
     gpu_.destroyBuffer(edits_);
     gpu_.destroyBuffer(audioGrid_);
     gpu_.destroyBuffer(audioProbe_);
+    gpu_.destroyBuffer(windowUbo_);
+    gpu_.destroyBuffer(chunkIo_);
+    gpu_.destroyBuffer(dirty_);
 }
 
 uint64_t Engine::gpuBytes() const {
@@ -152,7 +213,7 @@ uint64_t Engine::gpuBytes() const {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
-           audioGrid_.size + audioProbe_.size;
+           audioGrid_.size + audioProbe_.size + dirty_.size;
 }
 
 void Engine::createResources() {
@@ -202,6 +263,11 @@ void Engine::createResources() {
                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                     false);
     readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    windowUbo_ = gpu_.createBuffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    dirty_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    chunkIo_ = gpu_.createBuffer(slotAreaBase(kFramesInFlight) * sizeof(uint32_t),
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     overlay_ = gpu_.createBuffer((256 + 4 + kOverlayLines * kOverlayLineLength) * sizeof(uint32_t),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     {
@@ -214,9 +280,10 @@ void Engine::createResources() {
     VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     samplerInfo.magFilter = VK_FILTER_LINEAR;
     samplerInfo.minFilter = VK_FILTER_LINEAR;
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    // The volumes are rings (see common.glsl): filtering wraps across the seam.
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     VK_CHECK(vkCreateSampler(gpu_.device(), &samplerInfo, nullptr, &lightSampler_));
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
@@ -236,6 +303,8 @@ void Engine::createResources() {
         queryInfo.queryCount = QueryCount * kFramesInFlight;
         VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &queryPool_));
         timestampPeriodNs_ = gpu_.properties().limits.timestampPeriod;
+        queryInfo.queryCount = kDetailStamps * kFramesInFlight;
+        VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &detailPool_));
     }
 }
 
@@ -265,7 +334,9 @@ void Engine::createPipelines() {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        if (isBufferBinding(i)) {
+        if (isUniformBinding(i)) {
+            bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        } else if (isBufferBinding(i)) {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         } else if (isSamplerBinding(i)) {
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -288,12 +359,13 @@ void Engine::createPipelines() {
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 3;
+    poolInfo.poolSizeCount = 4;
     poolInfo.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(dev, &poolInfo, nullptr, &descriptorPool_));
 
@@ -357,6 +429,11 @@ void Engine::writeDescriptors() {
     storageBuffer(BindEdits, edits_);
     storageBuffer(BindAudioGrid, audioGrid_);
     storageBuffer(BindAudioProbe, audioProbe_);
+    bufferInfos[BindWindow] = {windowUbo_.buffer, 0, VK_WHOLE_SIZE};
+    writes[BindWindow].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[BindWindow].pBufferInfo = &bufferInfos[BindWindow];
+    storageBuffer(BindChunkIO, chunkIo_);
+    storageBuffer(BindDirty, dirty_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSet_;
@@ -384,38 +461,293 @@ Engine::PushConstants Engine::basePush(float timeSeconds) const {
 void Engine::dispatch(VkCommandBuffer cmd, Pass pass, PushConstants& pc, uint32_t x, uint32_t y, uint32_t z) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[pass]);
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+    // Hang diagnostics: frame number and pass, before and after the dispatch.
+    gpu_.checkpoint(cmd, (frameIndex_ << 9) | (uint32_t(pass) << 1));
     vkCmdDispatch(cmd, x, y, z);
+    gpu_.checkpoint(cmd, (frameIndex_ << 9) | (uint32_t(pass) << 1) | 1u);
+}
+
+std::string Engine::describeCheckpoint(uint32_t tag) {
+    const uint32_t pass = (tag >> 1) & 255u;
+    std::string name = pass < sizeof(kShaderFiles) / sizeof(kShaderFiles[0]) ? kShaderFiles[pass] : "pass " + std::to_string(pass);
+    return std::string(tag & 1u ? "after " : "before ") + name + " in frame " + std::to_string(tag >> 9);
+}
+
+void Engine::placeWindow(const float worldVoxel[3]) {
+    for (int a : {0, 2}) {
+        const int cell = floorDiv(int(std::floor(worldVoxel[a])), kChunk);
+        origin_[a] = (cell - dims_[a] / kChunk / 2) * kChunk;
+        ring_[a] = imod(origin_[a], dims_[a]);
+    }
+    origin_[1] = 0;
+    ring_[1] = 0;
+}
+
+uint64_t Engine::chunkKey(int x, int y, int z) {
+    // 24 bits a side (+-8 M chunks, far beyond any walk), y gets 16.
+    return (uint64_t(uint32_t(x + (1 << 23)) & 0xffffffu) << 40) | (uint64_t(uint32_t(y) & 0xffffu) << 24) |
+           uint64_t(uint32_t(z + (1 << 23)) & 0xffffffu);
+}
+
+int Engine::physical(int logical, int axis, int scale) const {
+    return imod(logical + ring_[axis] / scale, dims_[axis] / scale);
+}
+
+VkDeviceSize Engine::packAreaWords() const { return 4 + VkDeviceSize(packCapacity_) * (4 + kChunkWords); }
+VkDeviceSize Engine::uploadAreaWords() const { return 4 + VkDeviceSize(uploadCapacity_) * (4 + kChunkWords); }
+VkDeviceSize Engine::slotAreaBase(uint32_t slot) const { return VkDeviceSize(slot) * (packAreaWords() + uploadAreaWords()); }
+
+void Engine::writeWindowUbo(VkCommandBuffer cmd) {
+    const int32_t data[8] = {ring_[0], ring_[1], ring_[2], 0, origin_[0], origin_[1], origin_[2], 0};
+    computeBarrier(cmd);
+    vkCmdUpdateBuffer(cmd, windowUbo_.buffer, 0, sizeof(data), data);
+    computeBarrier(cmd);
+}
+
+void Engine::fillRock(VkCommandBuffer cmd, const int voxel[3], const int size[3]) {
+    // Plain rock with no liquid, gas or light, asleep: cheap, and safe for
+    // the flows next to it until the real thing is generated.
+    PushConstants pc = basePush(0.0f);
+    for (int i = 0; i < 3; ++i) {
+        pc.camPos[i] = float(voxel[i]);
+        pc.camFwd[i] = float(size[i]);
+    }
+    pc.misc[0] = 1;
+    dispatch(cmd, CaveGen, pc, groups(uint32_t(size[0]), 8), groups(uint32_t(size[1]), 8),
+             groups(uint32_t(size[2]), 8));
+    computeBarrier(cmd);
+    stampDetail(cmd, "rock");
+    // The rock fill wrote brick occupancy and the light cells itself.
+    pc.misc[0] = 0;
+    dispatch(cmd, OccCoarse, pc, groups(uint32_t(size[0] / 32), 4), groups(uint32_t(size[1] / 32), 4),
+             groups(uint32_t(size[2] / 32), 4));
+    computeBarrier(cmd);
+    stampDetail(cmd, "coarse");
+}
+
+void Engine::recordPack(VkCommandBuffer cmd, uint32_t slot, const int voxel[3], const int size[3]) {
+    const VkDeviceSize base = slotAreaBase(slot);
+    computeBarrier(cmd);
+    vkCmdFillBuffer(cmd, chunkIo_.buffer, base * 4, 4, 0u);
+    computeBarrier(cmd);
+    PushConstants pc = basePush(0.0f);
+    for (int i = 0; i < 3; ++i) {
+        pc.camPos[i] = float(voxel[i]);
+        pc.camFwd[i] = float(size[i]);
+    }
+    pc.misc[0] = 0;
+    pc.misc[1] = uint32_t(base);
+    pc.misc[2] = packCapacity_;
+    const uint32_t cells = uint32_t(size[0] / kChunk) * uint32_t(size[1] / kChunk) * uint32_t(size[2] / kChunk);
+    dispatch(cmd, ChunkIO, pc, cells, 1, 1);
+    computeBarrier(cmd);
+    packPending_[slot] = true;
+    for (int i = 0; i < 3; ++i) packOrigin_[slot][i] = origin_[i];
+}
+
+void Engine::collectPack(uint32_t slot) {
+    if (!packPending_[slot]) return;
+    packPending_[slot] = false;
+    const auto* words = static_cast<const uint32_t*>(chunkIo_.mapped) + slotAreaBase(slot);
+    const uint32_t n = std::min(words[0], packCapacity_);
+    const uint32_t* table = words + 4;
+    const uint32_t* data = table + VkDeviceSize(packCapacity_) * 4;
+    std::vector<uint8_t> raw(kChunkWords * 4);
+    for (uint32_t i = 0; i < n; ++i) {
+        const int cell[3] = {int(table[i * 4]) + packOrigin_[slot][0] / kChunk, int(table[i * 4 + 1]),
+                             int(table[i * 4 + 2]) + packOrigin_[slot][2] / kChunk};
+        // One bulk copy out of mapped memory, then compress from the copy.
+        std::memcpy(raw.data(), data + VkDeviceSize(i) * kChunkWords, raw.size());
+        std::vector<uint8_t> packed = compressChunk(raw.data(), raw.size());
+        auto& entry = store_[chunkKey(cell[0], cell[1], cell[2])];
+        storeBytes_ = storeBytes_ - entry.size() + packed.size();
+        entry = std::move(packed);
+    }
+    lastPackCount_ = n;
+}
+
+bool Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]) {
+    // Keep the camera within a chunk of the middle; move one chunk a frame.
+    float off[3] = {};
+    for (int a : {0, 2}) off[a] = cameraWorld[a] - (float(origin_[a]) + float(dims_[a]) * 0.5f);
+    const int axis = std::abs(off[0]) >= std::abs(off[2]) ? 0 : 2;
+    if (std::abs(off[axis]) <= float(kChunk)) return false;
+    const int dir = off[axis] > 0.0f ? 1 : -1;
+    collectPack(slot);  // the caller waited for this slot, so its last pack is in
+
+    // The slab leaving the window keeps whatever changed in it.
+    int box[3] = {0, 0, 0};
+    int size[3] = {dims_[0], dims_[1], dims_[2]};
+    size[axis] = kChunk;
+    box[axis] = dir > 0 ? 0 : dims_[axis] - kChunk;
+    recordPack(cmd, slot, box, size);
+    stampDetail(cmd, "pack");
+
+    origin_[axis] += dir * kChunk;
+    ring_[axis] = imod(origin_[axis], dims_[axis]);
+    writeWindowUbo(cmd);
+    stampDetail(cmd, "ubo");
+
+    // The slab coming in is plain rock until its generation comes round.
+    box[axis] = dir > 0 ? dims_[axis] - kChunk : 0;
+    fillRock(cmd, box, size);
+    const int other = axis == 0 ? 2 : 0;
+    const int cellsY = dims_[1] / kChunk;
+    const int run = std::max(1, config_.streamChunksPerFrame / cellsY);
+    for (int c = 0; c < dims_[other] / kChunk; c += run) {
+        ChunkBox b{};
+        b.cell[axis] = (origin_[axis] + box[axis]) / kChunk;
+        b.cell[1] = 0;
+        b.cell[other] = origin_[other] / kChunk + c;
+        b.size[axis] = 1;
+        b.size[1] = cellsY;
+        b.size[other] = std::min(run, dims_[other] / kChunk - c);
+        pending_.push_back(b);
+    }
+    ++windowMoves_;
+    return true;
+}
+
+void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
+    // Boxes for this frame, clipped to the window (window voxels).
+    struct Box {
+        int voxel[3];
+        int size[3];
+    };
+    std::vector<Box> boxes;
+    uint32_t cells = 0;
+    while (!pending_.empty()) {
+        const ChunkBox& b = pending_.front();
+        Box w{};
+        bool empty = false;
+        for (int a = 0; a < 3; ++a) {
+            const int lo = std::max(b.cell[a] - origin_[a] / kChunk, 0);
+            const int hi = std::min(b.cell[a] + b.size[a] - origin_[a] / kChunk, dims_[a] / kChunk);
+            empty = empty || hi <= lo;
+            w.voxel[a] = lo * kChunk;
+            w.size[a] = (hi - lo) * kChunk;
+        }
+        if (empty) {
+            pending_.pop_front();
+            continue;
+        }
+        const uint32_t n = uint32_t(w.size[0] / kChunk) * uint32_t(w.size[1] / kChunk) * uint32_t(w.size[2] / kChunk);
+        if (cells + n > uploadCapacity_ && !boxes.empty()) break;
+        // One box a frame, more while a backlog builds (flying fast).
+        if (!all && boxes.size() >= std::min<size_t>(2, 1 + pending_.size() / 12)) break;
+        boxes.push_back(w);
+        cells += n;
+        pending_.pop_front();
+    }
+    if (boxes.empty()) return;
+
+    // Generate, put the stored chunks back, then occupancy and light.
+    for (const Box& b : boxes) {
+        PushConstants pc = basePush(0.0f);
+        for (int i = 0; i < 3; ++i) {
+            pc.camPos[i] = float(b.voxel[i]);
+            pc.camFwd[i] = float(b.size[i]);
+        }
+        dispatch(cmd, CaveGen, pc, groups(uint32_t(b.size[0]), 8), groups(uint32_t(b.size[1]), 8),
+                 groups(uint32_t(b.size[2]), 8));
+    }
+    computeBarrier(cmd);
+    stampDetail(cmd, "gen");
+    const VkDeviceSize area = slotAreaBase(slot) + packAreaWords();
+    auto* words = static_cast<uint32_t*>(chunkIo_.mapped) + area;
+    uint32_t* table = words + 4;
+    auto* data = reinterpret_cast<uint8_t*>(table + VkDeviceSize(uploadCapacity_) * 4);
+    uint32_t uploads = 0;
+    for (const Box& b : boxes) {
+        for (int z = 0; z < b.size[2] / kChunk; ++z) {
+            for (int y = 0; y < b.size[1] / kChunk; ++y) {
+                for (int x = 0; x < b.size[0] / kChunk; ++x) {
+                    const int cell[3] = {b.voxel[0] / kChunk + x, b.voxel[1] / kChunk + y, b.voxel[2] / kChunk + z};
+                    auto it = store_.find(chunkKey(cell[0] + origin_[0] / kChunk, cell[1], cell[2] + origin_[2] / kChunk));
+                    if (it == store_.end() || uploads >= uploadCapacity_) continue;
+                    if (!decompressChunk(it->second, data + VkDeviceSize(uploads) * kChunkWords * 4, kChunkWords * 4)) {
+                        continue;
+                    }
+                    table[uploads * 4] = uint32_t(cell[0]);
+                    table[uploads * 4 + 1] = uint32_t(cell[1]);
+                    table[uploads * 4 + 2] = uint32_t(cell[2]);
+                    ++uploads;
+                }
+            }
+        }
+    }
+    words[0] = uploads;
+    if (uploads > 0) {
+        PushConstants pc = basePush(0.0f);
+        pc.misc[0] = 1;
+        pc.misc[1] = uint32_t(area);
+        pc.misc[2] = uploadCapacity_;
+        dispatch(cmd, ChunkIO, pc, uploads, 1, 1);
+        computeBarrier(cmd);
+        stampDetail(cmd, "unpack");
+    }
+    for (const Box& b : boxes) {
+        PushConstants pc = basePush(0.0f);
+        for (int i = 0; i < 3; ++i) {
+            pc.camPos[i] = float(b.voxel[i]);
+            pc.camFwd[i] = float(b.size[i]);
+        }
+        dispatch(cmd, OccBrick, pc, uint32_t(b.size[0] / 8), uint32_t(b.size[1] / 8), uint32_t(b.size[2] / 8));
+    }
+    computeBarrier(cmd);
+    stampDetail(cmd, "occ");
+    for (const Box& b : boxes) {
+        PushConstants pc = basePush(0.0f);
+        for (int i = 0; i < 3; ++i) {
+            pc.camPos[i] = float(b.voxel[i]);
+            pc.camFwd[i] = float(b.size[i]);
+        }
+        dispatch(cmd, OccCoarse, pc, groups(uint32_t(b.size[0] / 32), 4), groups(uint32_t(b.size[1] / 32), 4),
+                 groups(uint32_t(b.size[2] / 32), 4));
+        dispatch(cmd, LightInit, pc, groups(uint32_t(b.size[0] / 4), 4), groups(uint32_t(b.size[1] / 4), 4),
+                 groups(uint32_t(b.size[2] / 4), 4));
+        // Light from lava in the new box spreads into it over the next frames.
+        LightJob job{};
+        for (int i = 0; i < 3; ++i) {
+            job.voxel[i] = b.voxel[i] + origin_[i] - kBoxLightMargin * 4;
+            job.size[i] = b.size[i] / 4 + 2 * kBoxLightMargin;
+        }
+        job.stepsLeft = kBoxLightSteps;
+        lightJobs_.push_back(job);
+    }
+    computeBarrier(cmd);
+    stampDetail(cmd, "lightinit");
+    // Light changes near the camera, too (lava coming into view).
+    lightWindowFrames_ = std::max(lightWindowFrames_, 30);
+}
+
+void Engine::updateStreamStats() {
+    uint32_t pending = 0;
+    for (const ChunkBox& b : pending_) pending += uint32_t(b.size[0] * b.size[1] * b.size[2]);
+    stats_.windowMoves = windowMoves_;
+    stats_.pendingChunks = pending;
+    stats_.storedChunks = store_.size();
+    stats_.storedBytes = storeBytes_;
+    stats_.chunksSavedLastMove = lastPackCount_;
 }
 
 void Engine::generateWorld() {
     FVE_ZONE("GenerateWorld");
-    const uint32_t bx = uint32_t(dims_[0] / 8), by = uint32_t(dims_[1] / 8), bz = uint32_t(dims_[2] / 8);
+    vkDeviceWaitIdle(gpu_.device());
+    for (uint32_t s = 0; s < kFramesInFlight; ++s) packPending_[s] = false;
+    pending_.clear();
+    lightJobs_.clear();
     gpu_.immediate([&](VkCommandBuffer cmd) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0,
                                 nullptr);
-        PushConstants pc = basePush(0.0f);
-        dispatch(cmd, CaveGen, pc, bx, by, bz);
-        computeBarrier(cmd);
-        dispatch(cmd, OccBrick, pc, groups(bx, 4), groups(by, 4), groups(bz, 4));
-        computeBarrier(cmd);
-        dispatch(cmd, OccCoarse, pc, groups(bx / 4, 4), groups(by / 4, 4), groups(bz / 4, 4));
-        dispatch(cmd, LightInit, pc, groups(bx * 2, 4), groups(by * 2, 4), groups(bz * 2, 4));
-
-        // Every brick starts "changed" with liquid on all faces, so the first
-        // tick visits them all (CHANGED_BIT | all six face bits).
-        vkCmdFillBuffer(cmd, changed_.buffer, 0, VK_WHOLE_SIZE, 127u);
+        writeWindowUbo(cmd);
+        // Generation wakes the bricks that hold liquid and puts gas to sleep
+        // (occupancy passes); these start clean.
         vkCmdFillBuffer(cmd, activeList_.buffer, 0, VK_WHOLE_SIZE, 0u);
-        // No gas anywhere yet: vents and steam wake their tiles when they emit.
-        vkCmdFillBuffer(cmd, gasChanged_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, gasActiveList_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, edits_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, audioGrid_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, audioProbe_.buffer, 0, VK_WHOLE_SIZE, 0u);
-        VkClearColorValue zero{};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        for (GpuImage* img : {&gasA_, &gasB_, &gasEmit_}) {
-            vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
-        }
         computeBarrier(cmd);
         const uint32_t yz[2] = {1u, 1u};
         vkCmdUpdateBuffer(cmd, activeList_.buffer, 4, sizeof(yz), yz);
@@ -423,8 +755,31 @@ void Engine::generateWorld() {
         vkCmdUpdateBuffer(cmd, edits_.buffer, 4, sizeof(yz), yz);
         computeBarrier(cmd);
     });
+    // The whole window, box by box (each box's stored chunks fit the upload area).
+    const int cellsY = dims_[1] / kChunk;
+    const int run = std::max(1, config_.streamChunksPerFrame / cellsY);
+    for (int x = 0; x < dims_[0] / kChunk; ++x) {
+        for (int z = 0; z < dims_[2] / kChunk; z += run) {
+            ChunkBox b{};
+            b.cell[0] = origin_[0] / kChunk + x;
+            b.cell[2] = origin_[2] / kChunk + z;
+            b.size[0] = 1;
+            b.size[1] = cellsY;
+            b.size[2] = std::min(run, dims_[2] / kChunk - z);
+            pending_.push_back(b);
+        }
+    }
+    while (!pending_.empty()) {
+        gpu_.immediate([&](VkCommandBuffer cmd) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0,
+                                    nullptr);
+            generatePending(cmd, 0, true);
+        });
+    }
+    lightJobs_.clear();
     parity_ = 0;
     invalidateLight();
+    updateStreamStats();
 }
 
 void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t stampQuery, uint32_t slot,
@@ -512,7 +867,7 @@ void Engine::recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const Came
     probedAudio_[slot].clear();
     for (uint32_t i = 0; i < kAudioQueries; ++i) {
         const bool used = i < audioQueries_.size();
-        for (int k = 0; k < 3; ++k) queries[i * 4 + k] = used ? audioQueries_[i].position[k] : 0.0f;
+        for (int k = 0; k < 3; ++k) queries[i * 4 + k] = used ? audioQueries_[i].position[k] - float(origin_[k]) : 0.0f;
         queries[i * 4 + 3] = used ? 0.0f : -1.0f;
         if (used) probedAudio_[slot].push_back(audioQueries_[i].id);
     }
@@ -564,7 +919,7 @@ void Engine::readAudio(uint32_t slot) {
         uint32_t counts[8];
         std::memcpy(pos, e, sizeof(pos));
         std::memcpy(counts, e + 16, sizeof(counts));
-        for (int k = 0; k < 3; ++k) em.position[k] = pos[k];
+        for (int k = 0; k < 3; ++k) em.position[k] = pos[k] + float(slotOrigin_[slot][k]);
         em.rock = pos[3];
         for (int k = 0; k < AudioEmitter::kChannels; ++k) em.amount[k] = float(counts[k]);
         a.emitters.push_back(em);
@@ -602,12 +957,39 @@ void Engine::recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraSta
                  groups(uint32_t(size[2]), 4));
         computeBarrier(cmd);
     }
+    // Boxes the window just generated: light spreads into them from their
+    // own lava and from around. The whole-volume pass covers them anyway.
+    if (lightStepsLeft_ > 0) lightJobs_.clear();
+    const int full[3] = {lx, ly, lz};
+    for (LightJob& job : lightJobs_) {
+        int lo[3], hi[3];
+        bool empty = false;
+        for (int i = 0; i < 3; ++i) {
+            lo[i] = std::max(0, floorDiv(job.voxel[i] - origin_[i], 4));
+            hi[i] = std::min(full[i], floorDiv(job.voxel[i] - origin_[i], 4) + job.size[i]);
+            empty = empty || hi[i] <= lo[i];
+        }
+        // Four steps a frame per box (24 frames each), so a run of boxes
+        // spreads its light cost instead of stacking it.
+        const int n = std::min(4, job.stepsLeft) & ~1;
+        job.stepsLeft = empty ? 0 : job.stepsLeft - n;
+        if (empty) continue;
+        for (int i = 0; i < 3; ++i) pc.sonar[i] = float(lo[i]);
+        for (int i = 0; i < n; ++i) {
+            pc.misc[1] = uint32_t(i & 1);
+            dispatch(cmd, LightPropagate, pc, groups(uint32_t(hi[0] - lo[0]), 4), groups(uint32_t(hi[1] - lo[1]), 4),
+                     groups(uint32_t(hi[2] - lo[2]), 4));
+            computeBarrier(cmd);
+        }
+    }
+    lightJobs_.erase(std::remove_if(lightJobs_.begin(), lightJobs_.end(), [](const LightJob& j) { return j.stepsLeft <= 0; }),
+                     lightJobs_.end());
     for (int i = 0; i < 3; ++i) {
         pc.sonar[i] = 0.0f;
     }
 }
 
-void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& camera, float timeSeconds,
+void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& worldCamera, float timeSeconds,
                          int simTicks) {
     FVE_ZONE("RecordFrame");
     ++frameIndex_;
@@ -618,6 +1000,33 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     if (queryPool_ != VK_NULL_HANDLE) {
         vkCmdResetQueryPool(cmd, queryPool_, q, QueryCount);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, q + QueryStart);
+    }
+
+    // Streaming: the window follows the camera; new ground is generated a
+    // box a frame. From here on positions go to the GPU in window voxels.
+    const auto cpuStart = std::chrono::steady_clock::now();
+    detailSlot_ = slot;
+    detailCount_[slot] = 0;
+    detailOn_ = true;
+    if (detailPool_ != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, detailPool_, slot * kDetailStamps, kDetailStamps);
+    stampDetail(cmd, "start");
+    collectPack(slot);
+    // A frame that moves the window packs, fills and queues; generation
+    // waits for the next frame so the two costs don't stack.
+    if (!streamWindow(cmd, slot, worldCamera.position)) generatePending(cmd, slot, false);
+    stampDetail(cmd, "end");
+    detailOn_ = false;
+    stats_.streamCpuMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart).count();
+    for (int i = 0; i < 3; ++i) slotOrigin_[slot][i] = origin_[i];
+    CameraState camera = worldCamera;
+    for (int i = 0; i < 3; ++i) {
+        camera.position[i] -= float(origin_[i]);
+        camera.sonarOrigin[i] -= float(origin_[i]);
+    }
+    if (queryPool_ != VK_NULL_HANDLE) {
+        computeBarrier(cmd);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryStream);
     }
 
     PushConstants pc = basePush(timeSeconds);
@@ -640,7 +1049,8 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         for (size_t i = 0; i < n; ++i) {
             const EditRequest& e = pendingEdits_[i];
             editSeed_ = editSeed_ * 1664525u + 1013904223u;
-            upload.push_back({{e.centre[0], e.centre[1], e.centre[2], e.radius},
+            upload.push_back({{e.centre[0] - float(origin_[0]), e.centre[1] - float(origin_[1]),
+                               e.centre[2] - float(origin_[2]), e.radius},
                               {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), 0u}});
         }
         pendingEdits_.erase(pendingEdits_.begin(), pendingEdits_.begin() + ptrdiff_t(n));
@@ -653,7 +1063,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         uint32_t info[4] = {uint32_t(std::min<size_t>(charges_.size(), kMaxCharges)), crosshair_ ? 1u : 0u, 0u, 0u};
         float centres[kMaxCharges * 4] = {};
         for (uint32_t i = 0; i < info[0]; ++i) {
-            for (int k = 0; k < 3; ++k) centres[i * 4 + k] = charges_[i].centre[k];
+            for (int k = 0; k < 3; ++k) centres[i * 4 + k] = charges_[i].centre[k] - float(origin_[k]);
             centres[i * 4 + 3] = charges_[i].blink;
         }
         vkCmdUpdateBuffer(cmd, edits_.buffer, kChargeInfoOffset, sizeof(info), info);
@@ -675,9 +1085,11 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             VkBufferImageCopy r{};
             r.bufferOffset = VkDeviceSize(slot) * kReadbackBytes + kReadbackCharges + i * 4;
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            r.imageOffset = {std::clamp(int32_t(c.centre[0]) / 4, 0, dims_[0] / 4 - 1),
-                             std::clamp(int32_t(c.centre[1]) / 4, 0, dims_[1] / 4 - 1),
-                             std::clamp(int32_t(c.centre[2]) / 4, 0, dims_[2] / 4 - 1)};
+            int cell[3];
+            for (int k = 0; k < 3; ++k) {
+                cell[k] = std::clamp(int32_t(std::floor(c.centre[k] - float(origin_[k]))) / 4, 0, dims_[k] / 4 - 1);
+            }
+            r.imageOffset = {physical(cell[0], 0, 4), cell[1], physical(cell[2], 2, 4)};
             r.imageExtent = {1, 1, 1};
             regions.push_back(r);
             probedCharges_[slot].push_back(c.id);
@@ -744,6 +1156,8 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
 
 void Engine::collectStats(uint32_t slot) {
     const int ticks = lastTicks_[slot];
+    collectPack(slot);
+    updateStreamStats();
     if (probeRecorded_[slot]) readAudio(slot);
     stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;
@@ -754,7 +1168,7 @@ void Engine::collectStats(uint32_t slot) {
         pick_.valid = p[3] >= 0.0f && p[7] < 1e29f;
         pick_.material = pick_.valid ? uint32_t(p[3] + 0.5f) : 0u;
         for (int i = 0; i < 3; ++i) {
-            pick_.position[i] = p[i];
+            pick_.position[i] = p[i] + float(slotOrigin_[slot][i]);
             pick_.normal[i] = p[4 + i];
         }
         pick_.distance = p[7];
@@ -772,6 +1186,7 @@ void Engine::collectStats(uint32_t slot) {
         stats_.fireTiles = words[7];
         stats_.gasBlasts = words[8];
         std::memcpy(stats_.firstGasBlast, back + kReadbackBlast + 16, sizeof(stats_.firstGasBlast));
+        for (int i = 0; i < 3; ++i) stats_.firstGasBlast[i] += float(slotOrigin_[slot][i]);
         // Lava moving or gas drifting or burning changes the light: keep the
         // window around the camera updating for a while after the last change.
         if (stats_.materialChanges > 0 || stats_.fireTiles > 0 || stats_.activeGasTiles > 0) {
@@ -794,11 +1209,34 @@ void Engine::collectStats(uint32_t slot) {
     // halves; earlier ticks (when a frame runs two) are split the same way.
     if (ticks > 0) {
         stats_.gasMs = ms(ts[QuerySim], ts[QueryGas]);
-        stats_.simMs = ms(ts[QueryStart], ts[QueryGas]) / ticks - stats_.gasMs;
+        stats_.simMs = ms(ts[QueryStream], ts[QueryGas]) / ticks - stats_.gasMs;
     }
     stats_.lightMs = ms(ts[QueryGas], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
+    stats_.streamMs = ms(ts[QueryStart], ts[QueryStream]);
+    stats_.streamParts.clear();
+    const uint32_t nd = detailCount_[slot];
+    if (detailPool_ != VK_NULL_HANDLE && nd > 2) {
+        uint64_t d[kDetailStamps] = {};
+        if (vkGetQueryPoolResults(gpu_.device(), detailPool_, slot * kDetailStamps, nd, sizeof(d), d, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            char part[48];
+            for (uint32_t i = 1; i < nd; ++i) {
+                std::snprintf(part, sizeof(part), "%s%s %.2f", i > 1 ? " " : "", detailLabel_[slot][i], ms(d[i - 1], d[i]));
+                stats_.streamParts += part;
+            }
+        }
+    }
+}
+
+void Engine::stampDetail(VkCommandBuffer cmd, const char* label) {
+    uint32_t& n = detailCount_[detailSlot_];
+    if (!detailOn_ || detailPool_ == VK_NULL_HANDLE || n >= kDetailStamps) return;
+    if (n > 0) computeBarrier(cmd);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, detailPool_, detailSlot_ * kDetailStamps + n);
+    detailLabel_[detailSlot_][n] = label;
+    ++n;
 }
 
 void Engine::queueEdit(const EditRequest& edit) { pendingEdits_.push_back(edit); }
@@ -866,7 +1304,9 @@ std::vector<Engine::Source> Engine::findSources() {
                     const uint8_t v = m[(uint64_t(z) * h + y) * w + x];
                     if (v != 4 && v < 6) continue;
                     // Outlets are up to 3x3 voxels: report one voxel per outlet.
-                    const int p[3] = {int(x), int(y), int(z0 + z)};
+                    // Stored position -> world voxel.
+                    const int p[3] = {imod(int(x) - ring_[0], dims_[0]) + origin_[0], int(y),
+                                      imod(int(z0 + z) - ring_[2], dims_[2]) + origin_[2]};
                     bool known = false;
                     for (const Source& s : out) {
                         if (s.material == v && std::abs(s.voxel[0] - p[0]) <= 3 && std::abs(s.voxel[1] - p[1]) <= 3 &&
@@ -928,11 +1368,14 @@ Engine::WaterStats Engine::waterStats() {
                     out.poolUnits += amount;
                     const uint32_t gz = z0 + z;
                     WaterStats::Pool& c = columns[size_t(gz / col) * cx + x / col];
+                    // World voxel of this stored cell.
+                    const int wx = imod(int(x) - ring_[0], dims_[0]) + origin_[0];
+                    const int wz = imod(int(gz) - ring_[2], dims_[2]) + origin_[2];
                     // Sum positions weighted by water; divided below.
                     c.units += amount;
-                    c.sum[0] += double(x) * amount;
+                    c.sum[0] += double(wx) * amount;
                     c.sum[1] += double(y) * amount;
-                    c.sum[2] += double(gz) * amount;
+                    c.sum[2] += double(wz) * amount;
                     // Open surface: dry air for 3 cells above (not the top of a
                     // waterfall landing on the pool). Kept with its x, z.
                     bool open = y + 3 < h;
@@ -941,9 +1384,9 @@ Engine::WaterStats Engine::waterStats() {
                         open = m[j] == 0 && a[j] == 0;
                     }
                     if (open && int(y) > c.surface[1]) {
-                        c.surface[0] = int(x);
+                        c.surface[0] = wx;
                         c.surface[1] = int(y);
-                        c.surface[2] = int(gz);
+                        c.surface[2] = wz;
                     }
                 }
             }
@@ -961,3 +1404,122 @@ Engine::WaterStats Engine::waterStats() {
     return out;
 }
 
+
+// --- Saving and loading --------------------------------------------------------
+// File: "FVEWORLD", version, voxel size, window size (voxels), window origin,
+// extra bytes for the game, then every stored chunk: world chunk x, y, z,
+// length, run-length coded bytes (materials, then liquid amounts).
+
+namespace {
+constexpr char kSaveMagic[8] = {'F', 'V', 'E', 'W', 'O', 'R', 'L', 'D'};
+constexpr uint32_t kSaveVersion = 1;
+
+template <typename T>
+void put(std::ofstream& out, const T& v) {
+    out.write(reinterpret_cast<const char*>(&v), sizeof(T));
+}
+template <typename T>
+bool get(std::ifstream& in, T& v) {
+    in.read(reinterpret_cast<char*>(&v), sizeof(T));
+    return bool(in);
+}
+} // namespace
+
+bool Engine::saveWorld(const std::string& path, const std::vector<uint8_t>& extra, std::string& error) {
+    // Everything changed in the window goes into the store first, a slab at a time.
+    vkDeviceWaitIdle(gpu_.device());
+    for (uint32_t s = 0; s < kFramesInFlight; ++s) collectPack(s);
+    for (int x = 0; x < dims_[0] / kChunk; ++x) {
+        const int voxel[3] = {x * kChunk, 0, 0};
+        const int size[3] = {kChunk, dims_[1], dims_[2]};
+        gpu_.immediate([&](VkCommandBuffer cmd) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0,
+                                    nullptr);
+            recordPack(cmd, 0, voxel, size);
+        });
+        collectPack(0);
+    }
+    updateStreamStats();
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        error = "cannot write " + path;
+        return false;
+    }
+    out.write(kSaveMagic, sizeof(kSaveMagic));
+    put(out, kSaveVersion);
+    put(out, config_.voxelSize);
+    for (int i = 0; i < 3; ++i) put(out, int32_t(dims_[i]));
+    for (int i = 0; i < 3; ++i) put(out, int32_t(origin_[i]));
+    put(out, uint32_t(extra.size()));
+    out.write(reinterpret_cast<const char*>(extra.data()), std::streamsize(extra.size()));
+    put(out, uint64_t(store_.size()));
+    for (const auto& [key, bytes] : store_) {
+        put(out, key);
+        put(out, uint32_t(bytes.size()));
+        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    }
+    if (!out) {
+        error = "failed writing " + path;
+        return false;
+    }
+    return true;
+}
+
+bool Engine::loadWorld(const std::string& path, std::vector<uint8_t>& extra, std::string& error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "cannot open " + path;
+        return false;
+    }
+    char magic[8] = {};
+    in.read(magic, sizeof(magic));
+    uint32_t version = 0;
+    float voxelSize = 0.0f;
+    int32_t dims[3] = {}, origin[3] = {};
+    if (!in || std::memcmp(magic, kSaveMagic, sizeof(magic)) != 0 || !get(in, version) || version != kSaveVersion) {
+        error = path + " is not a saved world of this version";
+        return false;
+    }
+    get(in, voxelSize);
+    for (int i = 0; i < 3; ++i) get(in, dims[i]);
+    for (int i = 0; i < 3; ++i) get(in, origin[i]);
+    if (voxelSize != config_.voxelSize || dims[0] != dims_[0] || dims[1] != dims_[1] || dims[2] != dims_[2]) {
+        error = "the save was made with another voxel size or window size (--voxel-cm, --extent-m, --height-m)";
+        return false;
+    }
+    uint32_t extraBytes = 0;
+    get(in, extraBytes);
+    extra.resize(extraBytes);
+    in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extraBytes));
+    uint64_t count = 0;
+    get(in, count);
+    std::unordered_map<uint64_t, std::vector<uint8_t>> store;
+    size_t bytesTotal = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t key = 0;
+        uint32_t n = 0;
+        if (!get(in, key) || !get(in, n) || n > kChunkWords * 8) {
+            error = path + " is cut short or damaged";
+            return false;
+        }
+        std::vector<uint8_t> bytes(n);
+        in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(n));
+        if (!in) {
+            error = path + " is cut short or damaged";
+            return false;
+        }
+        bytesTotal += n;
+        store[key] = std::move(bytes);
+    }
+    vkDeviceWaitIdle(gpu_.device());
+    store_ = std::move(store);
+    storeBytes_ = bytesTotal;
+    for (int i = 0; i < 3; ++i) {
+        origin_[i] = origin[i];
+        ring_[i] = imod(origin_[i], dims_[i]);
+    }
+    pendingEdits_.clear();
+    generateWorld();
+    return true;
+}
