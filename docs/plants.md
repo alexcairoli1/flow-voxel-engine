@@ -29,11 +29,13 @@ Every flow tick (30 a second), each 80 cm light cell in a box around the camera 
 
 Plants are terrain: they are kept when the window moves away and saved, and the pickaxe, drill, vehicle bore and blasts clear them. A change marks the chunk as kept; a new plant in the air marks its brick and coarse cell as solid for the ray marcher; a plant that goes away wakes the liquid brick so water or lava can move in. Liquids treat plants as solid.
 
-Dead vines are hung by `plants.comp` in its seed mode (`pc.misc.x == 1`), right after the generator fills a box and before stored chunks go back, so kept terrain (burnt or living vines) wins. One invocation per voxel column: wherever bare rock has air under it, `DEAD_VINE_PATCHES` of 3.2 m patches carry strands on `DEAD_VINE_DENSITY` of their ceiling voxels, 0.4 to 3.2 m long.
+Dead vines are hung by `plants.comp` in its seed mode (`pc.misc.x == 1`), right after the generator fills a box and before stored chunks go back, so kept terrain (burnt or living vines) wins. One invocation per voxel column: wherever bare rock has air under it, `DEAD_VINE_PATCHES` of 3.2 m patches carry strands on `DEAD_VINE_DENSITY` of their ceiling voxels, 0.4 to 2.2 m long.
 
 ## How they look (`shaders/march.comp`)
 
 Fungi and vines are always traced as sub-voxels (like the near micro-voxels, but at any distance): a vine is a strand one sub-voxel (6.7 cm) thick whose column is set per strand so it lines up from voxel to voxel, with a leaf here and there on living ones; a fungus is a stalk under a cap. Moss is the rock's surface in deep blue-green. Living plants glow faintly: fungus caps a slow cyan pulse, specks of moss and vine leaves. Dead vines are a dry grey-brown.
+
+Drawing cost: bricks and coarse cells that hold fungi or vines but nothing else carry `OCC_PLANT` instead of `OCC_SOLID`, so the ray marcher skips them past 48 m, and per voxel it draws dead vines only within about 22 m and living fungi and vines within about 40 m (jittered per strand). Spot-light shadows and the sound rays ignore them. On the 3070 the first version's dead vines cost +1.0 ms of march in the hall view; fewer, shorter strands plus the reach cut that to about a third (measured on lavapipe: +17% march down to +6%).
 
 The sonar reads fungi and vines as air. The miner walks through them (`physics.cpp`).
 

@@ -53,7 +53,7 @@ void main() {
     ivec3 p = b * 8 + ivec3(gl_LocalInvocationID);
     uint m = imageLoad(materialImg, pV(p)).r;
     uint flags = 0u;
-    if (m != MAT_AIR) flags |= OCC_SOLID;
+    flags |= occFor(m);
     if (isSource(m)) flags |= OCC_SPRING;
     if (imageLoad(waterA, pV(p)).r != 0u) {
         flags |= OCC_WATER;

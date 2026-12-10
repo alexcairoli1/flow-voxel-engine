@@ -362,12 +362,13 @@ void main() {
         // Dry: no liquid and no source within two cells, so nothing can
         // move. Only the brick's next image and occupancy need writing.
         imageStore(waterNext, pV(p), uvec4(0u));
-        if (matS(t + 1) != MAT_AIR) atomicOr(sharedAnySolid, 1u);
+        uint occ = occFor(matS(t + 1));
+        if (occ != 0u) atomicOr(sharedAnySolid, occ);
         barrier();
         if (gl_LocalInvocationIndex == 0u) {
             ivec3 b = brickCoord(brick);
-            uint flags = (imageLoad(brickOcc, pB(b)).r & OCC_SPRING) | (sharedAnySolid != 0u ? OCC_SOLID : 0u);
-            if (flags != 0u) imageAtomicOr(coarseOcc, pC(b >> 2), flags & OCC_SOLID);
+            uint flags = (imageLoad(brickOcc, pB(b)).r & OCC_SPRING) | sharedAnySolid;
+            if (sharedAnySolid != 0u) imageAtomicOr(coarseOcc, pC(b >> 2), sharedAnySolid);
             imageStore(brickOcc, pB(b), uvec4(flags));
         }
         return;
@@ -470,7 +471,8 @@ void main() {
                      (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
         if (faces != 0u) atomicOr(sharedFaces, faces);
     }
-    if (hz.mat != MAT_AIR) atomicOr(sharedAnySolid, 1u);
+    uint occ = occFor(hz.mat);
+    if (occ != 0u) atomicOr(sharedAnySolid, occ);
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
@@ -495,9 +497,9 @@ void main() {
         ivec3 b = brickCoord(brick);
         uint flags = imageLoad(brickOcc, pB(b)).r & OCC_SPRING;
         if (sharedAnyLiquid != 0u) flags |= OCC_WATER;
-        if (sharedAnySolid != 0u) flags |= OCC_SOLID;
-        if ((flags & (OCC_WATER | OCC_SOLID)) != 0u) {
-            imageAtomicOr(coarseOcc, pC(b >> 2), flags & (OCC_WATER | OCC_SOLID));
+        flags |= sharedAnySolid;  // OCC_SOLID and OCC_PLANT
+        if ((flags & (OCC_WATER | OCC_SOLID | OCC_PLANT)) != 0u) {
+            imageAtomicOr(coarseOcc, pC(b >> 2), flags & (OCC_WATER | OCC_SOLID | OCC_PLANT));
         }
         imageStore(brickOcc, pB(b), uvec4(flags));
     }

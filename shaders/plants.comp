@@ -63,8 +63,8 @@ void setMat(ivec3 p, uint m, bool fromAir) {
     atomicOr(dirty[coarseIndex(p >> 5)], DIRTY_TERRAIN);
     if (fromAir) {
         ivec3 b = p >> 3;
-        imageStore(brickOcc, pB(b), uvec4(imageLoad(brickOcc, pB(b)).r | OCC_SOLID));
-        imageAtomicOr(coarseOcc, pC(p >> 5), OCC_SOLID);
+        imageStore(brickOcc, pB(b), uvec4(imageLoad(brickOcc, pB(b)).r | occFor(m)));
+        imageAtomicOr(coarseOcc, pC(p >> 5), occFor(m));
     }
     if (m == MAT_AIR) {
         ivec3 bd = brickDims();
