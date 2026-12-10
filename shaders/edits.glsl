@@ -12,4 +12,8 @@ layout(binding = 19, std430) buffer Edits {
     vec4 charges[MAX_CHARGES];  // xyz: centre in voxels; w: blink 0..1
     vec4 vehiclePose;  // xyz: underside middle in voxels; w: yaw
     vec4 vehicleInfo;  // x: drill pitch; y: drill spin; z: visible (1); w: lights (1)
+    uvec4 spotInfo;    // x: spot light count
+    // Per spot, three vec4: position (voxels), range (voxels); direction,
+    // cos of the outer cone angle; colour, cos of the inner cone angle.
+    vec4 spots[MAX_SPOTS * 3u];
 };
