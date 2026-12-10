@@ -35,13 +35,25 @@ once it has.
 `--sonar-range-m` (default 40). Its front outlines the 20 cm voxel edges in cyan; inside
 it the view switches to a thermal palette driven by the lava light volume (cold rock deep
 purple, through magenta and orange, to white-hot lava); water reads cool. After the range
-the reveal fades out by 1.4x the range. Seeing through walls is a later feature.
+the reveal fades out by 1.4x the range.
+
+**Through the walls.** The band just behind the front (7 m deep, brightest at the front)
+also shows what lies behind the visible rock, from the sonar map that the same pulse is
+filling: hidden caves and tunnels as cyan-edged ghost cells tinted by heat, water deep
+blue with streaks sliding down, lava white-hot, and toxic and explosive gas (read live from
+the gas volume) pulsing green and amber, so hazards stand out through rock. The first
+1.2 m behind a surface is skipped so walls don't outline themselves again.
+`applySonarXray` in `march.comp`: each 2x2 block of pixels walks one ray (through its
+centre), each of the four invocations a quarter of the band, at most 10 map cells each,
+and the parts are composited through shared memory. Only while a pulse is out.
+`--no-xray` turns it off (for A/B timings).
 
 ## Options and keys
 
 - `--micro-m N` radius of real sub-voxels in metres; 0 keeps only the shaded look
 - `--sonar-range-m N` sonar reach in metres
 - `--sonar-m N` headless only: a pulse frozen at radius N metres from the camera
+- `--no-xray` the pulse does not show what is behind the rock
 - `M` toggles micro-voxels in the window (A/B for timings), `Q` sends a sonar pulse
 
 Push constants are kept at 128 bytes: the march pass reuses `dims.w` (micro radius) and
