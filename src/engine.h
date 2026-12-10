@@ -255,6 +255,7 @@ private:
         Overlay,
         AudioProbe,
         ChunkIO,
+        GasSeed,
         PassCount
     };
 
