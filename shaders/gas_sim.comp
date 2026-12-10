@@ -71,11 +71,24 @@ uint rise(ivec3 lower, int c, uint div) {
     return min(gas(lower)[c], GAS_CAP - gas(upper)[c]) / div;
 }
 
-// Gas sinking from upper into the cell below it.
-uint sink(ivec3 upper, int c, uint div) {
-    ivec3 lower = upper - UP;
-    if (!open(lower) || !open(upper)) return 0u;
-    return min(gas(upper)[c], GAS_CAP - gas(lower)[c]) / div;
+// Vertical exchange of a buoyant gas between a cell and the one above it, as
+// one rule that can come to rest: gas moves towards the side it floats to
+// until the cell on that side holds `lean` more, and back if it holds more
+// than that; differences under `div` don't move. Returns the amount moved up
+// (negative: down). Both cells of the pair compute the same value, so it is
+// conservative; each pair moves at most half a cell's gas, so a cell giving
+// to both neighbours never goes below zero.
+// (Buoyancy used to always push and diffusion pushed back across every
+// layer's surface, so the amounts cycled and gas tiles never slept.)
+int lean(ivec3 lower, int c, int lift, uint div) {
+    ivec3 upper = lower + UP;
+    if (!open(lower) || !open(upper)) return 0;
+    int l = int(gas(lower)[c]);
+    int u = int(gas(upper)[c]);
+    int f = (l - u + lift) / int(div);
+    if (f > 0) return min(f, min(l / 2, int(GAS_CAP) - u));
+    if (f < 0) return -min(-f, min(u / 2, int(GAS_CAP) - l));
+    return 0;
 }
 
 // Antisymmetric mixing from a to b.
@@ -136,18 +149,21 @@ void main() {
     if (open(t)) {
         if (pass == 0u) {
             result.r = int(before.r) - int(rise(t, 0, STEAM_RISE_DIV)) + int(rise(t - UP, 0, STEAM_RISE_DIV));
-            result.g = int(before.g) - int(sink(t, 1, TOXIC_SINK_DIV)) + int(sink(t + UP, 1, TOXIC_SINK_DIV));
-            result.b = int(before.b) - int(rise(t, 2, FIRE_GAS_RISE_DIV)) + int(rise(t - UP, 2, FIRE_GAS_RISE_DIV));
+            result.g = int(before.g) - lean(t, 1, -TOXIC_LEAN, TOXIC_SINK_DIV) + lean(t - UP, 1, -TOXIC_LEAN, TOXIC_SINK_DIV);
+            result.b = int(before.b) - lean(t, 2, FIRE_GAS_LEAN, FIRE_GAS_RISE_DIV) + lean(t - UP, 2, FIRE_GAS_LEAN, FIRE_GAS_RISE_DIV);
             result.a = int(before.a);
         } else {
             ivec3 outflow = ivec3(0);
             uint neighbourFire = 0u;
             for (int i = 0; i < 6; ++i) {
                 ivec3 n = t + FACES6[i];
+                neighbourFire = max(neighbourFire, gas(n).a);
+                // Up and down are pass 0's job; mixing them here too fought
+                // buoyancy at every layer's surface.
+                if (FACES6[i].y != 0) continue;
                 outflow.x += diffuse(before.r, n, 0, STEAM_DIFFUSE_DIV);
                 outflow.y += diffuse(before.g, n, 1, TOXIC_DIFFUSE_DIV);
                 outflow.z += diffuse(before.b, n, 2, FIRE_GAS_DIFFUSE_DIV);
-                neighbourFire = max(neighbourFire, gas(n).a);
             }
             result.rgb = ivec3(before.rgb) - outflow;
 
@@ -198,14 +214,18 @@ void main() {
         imageStore(gasA, pL(g), vec4(after) / 255.0);
     }
 
-    if (any(notEqual(after, before))) atomicOr(sharedActivity, 1u);
-    if (after.r + after.g + after.b + after.a != 0u) {
-        atomicOr(sharedAny, 1u);
+    // Face bits: a cell on that face changed. Only then can the neighbour
+    // across it have anything new to do (every rule looks one cell across),
+    // so gas_list wakes neighbours on these alone. Waking every neighbour
+    // that held gas kept about as many idle tiles awake as busy ones.
+    if (any(notEqual(after, before))) {
+        atomicOr(sharedActivity, 1u);
         uint faces = (local.x == 7 ? FACE_POS_X : 0u) | (local.x == 0 ? FACE_NEG_X : 0u) |
                      (local.y == 7 ? FACE_POS_Y : 0u) | (local.y == 0 ? FACE_NEG_Y : 0u) |
                      (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
         if (faces != 0u) atomicOr(sharedFaces, faces);
     }
+    if (after.r + after.g + after.b + after.a != 0u) atomicOr(sharedAny, 1u);
     if (after.a != 0u) sharedFire = 1u;
     // Only tiles with gas thick enough to see are flagged for the fog walk.
     if (max(max(after.r, after.g), max(after.b, after.a)) >= GAS_VISIBLE) sharedVisible = 1u;

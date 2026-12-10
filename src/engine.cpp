@@ -56,6 +56,7 @@ const char* kShaderFiles[] = {
     "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
     "audio_probe.comp.spv",    "chunk_io.comp.spv",        "sonar_scan.comp.spv",       "map_view.comp.spv",
+    "gas_seed.comp.spv",
 };
 
 // Streaming (shaders/chunk_io.comp): a chunk is one 32^3 coarse cell; its
@@ -739,6 +740,17 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
     }
     computeBarrier(cmd);
     stampDetail(cmd, "lightinit");
+    // Gas zones' pockets (they need the openness and heat light_init wrote).
+    for (const Box& b : boxes) {
+        PushConstants pc = basePush(0.0f);
+        for (int i = 0; i < 3; ++i) {
+            pc.camPos[i] = float(b.voxel[i]);
+            pc.camFwd[i] = float(b.size[i]);
+        }
+        dispatch(cmd, GasSeed, pc, uint32_t(b.size[0] / 32), uint32_t(b.size[1] / 32), uint32_t(b.size[2] / 32));
+    }
+    computeBarrier(cmd);
+    stampDetail(cmd, "gasseed");
     // Light changes near the camera, too (lava coming into view).
     lightWindowFrames_ = std::max(lightWindowFrames_, 30);
 }

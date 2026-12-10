@@ -13,8 +13,8 @@ Gate from the plan: **water meets lava and makes steam; the simulation stays und
 | Lava | Pools at the bottom (one flat level, so they start at rest); lava vents in mid-level ceilings | Same rules as water but viscous: falls at most 32/255 a tick, needs a thick layer to spread, spreads slowly | Thin, still lava crusts to basalt; touching water it quenches to basalt; lights its surroundings as it moves |
 | Magma veins | In the rock (were static "lava" in Phase 0) | Never moves | Glows, heats: boils water and ignites gas |
 | Steam | Made by boiling water | Rises about 4 m/s, spreads under ceilings | Condenses away from heat; dims light; drawn as white fog lit by the lava |
-| Toxic gas | Vents in floors | Sinks, pools in low pockets, spreads slowly | Dims light; drawn as a green haze |
-| Explosive gas | Vents in ceilings | Rises, collects in ceiling pockets | Ignites from heat or flame next door; burns as a fast front that lights the cave and leaves some vapour |
+| Toxic gas | Vents in floors; pockets in toxic zones from the start | Sinks, pools in low pockets, spreads slowly | Dims light; drawn as a green haze |
+| Explosive gas | Vents in ceilings; pockets in firedamp zones from the start | Rises, collects in ceiling pockets | Ignites from heat or flame next door; burns as a fast front that lights the cave and leaves some vapour |
 
 All rates are in `shaders/reactions.glsl`, the first form of the plan's reaction table
 (compile-time constants for now; live tuning through a debug UI comes later).
@@ -51,15 +51,54 @@ toxic and explosive gas (they mix) plus a flame value, as RGBA8. At 256 m that i
 64 MB, plus 64 MB for new gas arriving from the liquids. A gas tile is 8x8x8 cells, which
 is exactly one 32^3 coarse occupancy cell.
 
-`gas_list.comp` and `gas_sim.comp` mirror the liquids: tiles sleep unless they or a
-neighbour with gas on the shared face changed last tick; pass 0 moves gas up or down
-between cell pairs (buoyancy), pass 1 mixes with the six neighbours, then adds new gas
-and runs ignition, burning and condensation. A cell is open when at least a tenth of its
-voxels are air.
+`gas_list.comp` and `gas_sim.comp` mirror the liquids: tiles sleep unless they changed
+last tick or a neighbour changed a cell on the face they share; pass 0 moves gas up or
+down between cell pairs (buoyancy), pass 1 mixes with the four sideways neighbours, then
+adds new gas and runs ignition, burning and condensation. A cell is open when at least a
+tenth of its voxels are air.
+
+Settling. Steam always rises. Toxic and explosive gas use one vertical rule (`lean` in
+`gas_sim.comp`) that comes to rest: gas moves towards the floor (toxic) or ceiling
+(explosive) until the cell on that side holds `TOXIC_LEAN`/`FIRE_GAS_LEAN` (48) more,
+and back if it holds more than that, with a dead zone so small differences don't move.
+Before, buoyancy always pushed and six-way mixing pushed back across every layer's
+surface, so amounts cycled by a unit or two forever and gas tiles never slept; and any
+neighbour holding gas was woken whenever a tile changed, which kept about as many idle
+tiles in the list as busy ones.
+
+Vents breathe: each blows for 15 s of every 60 s (`VENT_ON_TICKS`, `VENT_CYCLE_TICKS`),
+at its own phase, so its plume settles and sleeps in between. A vent that blew forever
+kept its whole plume busy, and that was most of the gas cost. The hiss stops and comes
+back, which is something to listen for.
 
 Liquids hand gas over through `gasEmit`, an r32ui image on the gas grid that the liquid
 pass adds to with atomics (12 bits of steam, 10 each of toxic and explosive) and the gas
 pass reads and clears. Whoever emits also marks the gas tile changed, so it wakes.
+
+### Gas zones
+
+`shaders/gas_zones.glsl` marks blobs of rock, from low-frequency noise, where gas
+gathers. Each spans several chambers and the tunnels between them, so it is an area to
+cross, seal off, vent or blow up rather than one vent's puff.
+
+- **Toxic zones** sit in the low and middle levels (24% to 58% of the height, above the
+  lava pools). **Firedamp zones** sit in the upper levels (above 53%, clear of the magma
+  veins and lava vents below). The spawn chamber is kept clear.
+- Inside a zone, `cave_gen.comp` adds vents on a denser, jittered grid (one 3x3 column
+  candidate per 48 voxels square, against 128 for the world-wide grid): toxic vents in
+  floors, explosive vents in ceilings. At 128 x 64 m that is 44 toxic and 136 explosive
+  vents, against 27 and 78 before.
+- `gas_seed.comp` runs once after `light_init` and fills the zones' pockets so gas is
+  there from the start: toxic gas (170) in open cells on a level patch of floor,
+  explosive gas (150) in open cells under a level patch of ceiling, except within 1.6 m
+  of anything hot so nothing burns at load. Seeded tiles start asleep, like the lava
+  pools: the gas rests until something nearby moves (a vent, steam, a blast, a dug
+  opening) and wakes it. Waking them all at load kept 15,000 gas tiles busy at 256 m.
+- Explosive gas is drawn very faintly on purpose (firedamp you hear, smell or sense
+  rather than see); toxic gas shows as the green haze.
+
+Gas vents still pause above an eighth of `--spring-budget` in awake gas tiles (1500 at
+the default); with gas settling and vents breathing the 128 x 64 m window stays near 900.
 
 ### Light
 
@@ -101,6 +140,8 @@ Good views in the 128 x 64 m world (`--extent-m 128 --height-m 64`) after 300 fr
 ## Known limits
 
 - Steam condenses into nothing rather than back into water.
+- Gas does not mix up or down by diffusion any more, only sideways; stacked layers
+  come from the lean rule.
 - Burning gas does not push other fluids. (Dense burning gas now blows out rock; see
   [digging.md](digging.md).)
 - Lava cells draw as full blocks whatever their amount, so a thin flow looks chunky

@@ -272,6 +272,7 @@ private:
         ChunkIO,
         SonarScan,
         MapView,
+        GasSeed,
         PassCount
     };
 

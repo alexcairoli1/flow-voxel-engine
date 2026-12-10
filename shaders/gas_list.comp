@@ -4,12 +4,11 @@
 
 // One invocation per gas tile (8x8x8 gas cells, one 32^3 coarse cell). Same
 // rule as the liquid list: a tile simulates this tick if it changed last tick,
-// or a neighbour changed and gas could cross the face they share. Liquids
+// or a neighbour changed a cell on the face they share. Liquids
 // wake tiles they emit steam or vent gas into by marking them changed.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
-layout(binding = 4, r32ui) uniform readonly uimage3D coarseOcc;
 layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
 layout(binding = 17, std430) buffer GasActiveList {
     uint groupsX;
@@ -27,9 +26,10 @@ uint lastTick(ivec3 t) {
     return gasChanged[prevOffset + gasTileIndex(t)];
 }
 
-bool wokenBy(ivec3 n, uint faceTowardUs, bool haveGas) {
+// A neighbour wakes us only if a cell on the face we share changed.
+bool wokenBy(ivec3 n, uint faceTowardUs) {
     uint m = lastTick(n);
-    return (m & CHANGED_BIT) != 0u && (haveGas || (m & faceTowardUs) != 0u);
+    return (m & CHANGED_BIT) != 0u && (m & faceTowardUs) != 0u;
 }
 
 void main() {
@@ -37,14 +37,13 @@ void main() {
     if (any(greaterThanEqual(t, gasTileDims()))) {
         return;
     }
-    bool haveGas = (imageLoad(coarseOcc, pC(t)).r & OCC_GAS) != 0u;
     bool isActive = (lastTick(t) & CHANGED_BIT) != 0u ||
-                    wokenBy(t + ivec3(1, 0, 0), FACE_NEG_X, haveGas) ||
-                    wokenBy(t - ivec3(1, 0, 0), FACE_POS_X, haveGas) ||
-                    wokenBy(t + ivec3(0, 1, 0), FACE_NEG_Y, haveGas) ||
-                    wokenBy(t - ivec3(0, 1, 0), FACE_POS_Y, haveGas) ||
-                    wokenBy(t + ivec3(0, 0, 1), FACE_NEG_Z, haveGas) ||
-                    wokenBy(t - ivec3(0, 0, 1), FACE_POS_Z, haveGas);
+                    wokenBy(t + ivec3(1, 0, 0), FACE_NEG_X) ||
+                    wokenBy(t - ivec3(1, 0, 0), FACE_POS_X) ||
+                    wokenBy(t + ivec3(0, 1, 0), FACE_NEG_Y) ||
+                    wokenBy(t - ivec3(0, 1, 0), FACE_POS_Y) ||
+                    wokenBy(t + ivec3(0, 0, 1), FACE_NEG_Z) ||
+                    wokenBy(t - ivec3(0, 0, 1), FACE_POS_Z);
     if (isActive) {
         uint slot = atomicAdd(groupsX, 1u);
         tiles[slot] = gasTileIndex(t);
