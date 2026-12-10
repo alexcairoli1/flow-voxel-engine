@@ -432,6 +432,116 @@ void applyCharges(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout 
     }
 }
 
+// The drill vehicle: tracks, a hull, a cab and a turning drill head, as
+// boxes and a cone in its own frame (voxels; 5 to the metre). Draws over
+// distT when nearer, like the charges.
+vec2 boxHit(vec3 ro, vec3 invDir, vec3 lo, vec3 hi) { return boxIntersect(ro, invDir, lo, hi); }
+
+float drillSdf(vec3 p, float spin) {
+    // Cone along +z from radius 6.5 at z=0 to a point at z=9, with a spiral flute.
+    float z = clamp(p.z, 0.0, 9.0);
+    float r = 6.5 * (1.0 - z / 9.0);
+    float angle = atan(p.y, p.x);
+    float flute = 0.45 * sin(angle * 2.0 - p.z * 1.3 + spin * 2.0);
+    float side = length(p.xy) - r - flute * (1.0 - z / 9.0);
+    float caps = max(-p.z, p.z - 9.0);
+    return max(side * 0.7, caps);
+}
+
+void applyVehicle(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout vec3 surfaceNormal) {
+    if (vehicleInfo.z < 0.5) return;
+    float yaw = vehiclePose.w;
+    vec3 fwd = vec3(sin(yaw), 0.0, cos(yaw));
+    vec3 right = vec3(cos(yaw), 0.0, -sin(yaw));
+    vec3 o = ro - vehiclePose.xyz;
+    vec3 lro = vec3(dot(o, right), o.y, dot(o, fwd));
+    vec3 lrd = vec3(dot(rd, right), rd.y, dot(rd, fwd));
+    vec3 inv = 1.0 / lrd;
+    // Quick reject: a box round all of it.
+    vec2 all = boxHit(lro, inv, vec3(-7.5, -1.5, -7.0), vec3(7.5, 13.5, 14.5));
+    if (all.y < max(all.x, 0.0) || all.x > distT) return;
+
+    float best = distT;
+    int part = -1;
+    vec3 n = vec3(0.0);
+    // Parts: 0, 1 tracks; 2 hull; 3 cab.
+    vec3 lo[4] = vec3[4](vec3(-4.8, 0.0, -6.0), vec3(2.8, 0.0, -6.0), vec3(-3.0, 1.5, -6.0), vec3(-2.8, 5.0, -5.5));
+    vec3 hi[4] = vec3[4](vec3(-2.8, 2.8, 5.0), vec3(4.8, 2.8, 5.0), vec3(3.0, 5.0, 4.0), vec3(1.8, 7.5, 0.0));
+    for (int i = 0; i < 4; ++i) {
+        vec2 h = boxHit(lro, inv, lo[i], hi[i]);
+        if (h.y >= max(h.x, 0.0) && h.x > 0.0 && h.x < best) {
+            best = h.x;
+            part = i;
+            vec3 p = lro + lrd * h.x;
+            vec3 c = (lo[i] + hi[i]) * 0.5, e = (hi[i] - lo[i]) * 0.5;
+            vec3 d = (p - c) / e;
+            vec3 a = abs(d);
+            n = a.x > a.y && a.x > a.z ? vec3(sign(d.x), 0, 0) : (a.y > a.z ? vec3(0, sign(d.y), 0) : vec3(0, 0, sign(d.z)));
+        }
+    }
+    // Drill head: pivot at the hull's nose, pitched.
+    float pitch = vehicleInfo.x;
+    vec3 pivot = vec3(0.0, 6.0, 4.5);
+    vec3 dz = vec3(0.0, sin(pitch), cos(pitch));
+    vec3 dy = vec3(0.0, cos(pitch), -sin(pitch));
+    vec3 dro = lro - pivot;
+    vec3 cro = vec3(dro.x, dot(dro, dy), dot(dro, dz));
+    vec3 crd = vec3(lrd.x, dot(lrd, dy), dot(lrd, dz));
+    vec2 hb = boxHit(cro, 1.0 / crd, vec3(-7.2, -7.2, -0.2), vec3(7.2, 7.2, 9.2));
+    if (hb.y >= max(hb.x, 0.0) && hb.x < best) {
+        float t = max(hb.x, 0.0);
+        for (int i = 0; i < 40 && t < min(hb.y, best); ++i) {
+            float d = drillSdf(cro + crd * t, vehicleInfo.y);
+            if (d < 0.02) {
+                best = t;
+                part = 4;
+                vec3 p = cro + crd * t;
+                const vec2 e = vec2(0.02, 0.0);
+                vec3 g = normalize(vec3(drillSdf(p + e.xyy, vehicleInfo.y) - drillSdf(p - e.xyy, vehicleInfo.y),
+                                        drillSdf(p + e.yxy, vehicleInfo.y) - drillSdf(p - e.yxy, vehicleInfo.y),
+                                        drillSdf(p + e.yyx, vehicleInfo.y) - drillSdf(p - e.yyx, vehicleInfo.y)));
+                n = g.x * vec3(1, 0, 0) + g.y * dy + g.z * dz;
+                break;
+            }
+            t += max(d, 0.03);
+        }
+    }
+    if (part < 0) return;
+
+    vec3 lp = lro + lrd * best;
+    vec3 wn = normalize(right * n.x + vec3(0.0, n.y, 0.0) + fwd * n.z);
+    vec3 wp = ro + rd * best;
+    vec3 albedo;
+    if (part <= 1) {
+        // Tracks: dark rubber with treads.
+        float tread = step(0.5, fract(lp.z * 0.6));
+        albedo = vec3(0.05, 0.05, 0.05) * (0.7 + 0.5 * tread);
+    } else if (part == 2) {
+        // Hull: worn industrial yellow, hazard stripes on the nose.
+        albedo = vec3(0.55, 0.40, 0.08);
+        if (lp.z > 3.0 && fract((lp.x + lp.y) * 0.25) < 0.5) albedo = vec3(0.06, 0.05, 0.04);
+        albedo *= 0.75 + 0.25 * hash01(ivec3(floor(lp * 2.0)));
+    } else if (part == 3) {
+        // Cab: dark with a lit window toward the front.
+        albedo = vec3(0.10, 0.10, 0.11);
+        if (n.z > 0.5 || (abs(n.x) > 0.5 && lp.z > -3.0 && lp.y > 5.8)) albedo = vec3(0.02, 0.03, 0.035);
+    } else {
+        albedo = vec3(0.32, 0.30, 0.28);  // steel bit
+    }
+    vec3 light = sampleLight(wp, wn) + headLamp(wp, wn, rd, best) + vec3(0.012);
+    vec3 c = albedo * light;
+    // Sheen on the steel and the hull.
+    if (part >= 2) c += vec3(0.08) * pow(max(dot(reflect(rd, wn), normalize(vec3(0.3, 1.0, 0.2))), 0.0), 16.0) * light;
+    // Headlamps on the hull's nose, and a warm cab glow.
+    if (vehicleInfo.w > 0.5) {
+        if (part == 2 && n.z > 0.5 && lp.y > 3.6 && abs(abs(lp.x) - 2.2) < 0.6) c += vec3(5.0, 4.6, 3.6);
+        if (part == 3 && n.z > 0.5) c += vec3(0.25, 0.18, 0.08);
+    }
+    colour = c;
+    distT = best;
+    surfaceNormal = wn;
+}
+
 vec3 tonemap(vec3 x) {
     // ACES fitted (Narkowicz), then gamma 2.2.
     x *= pc.camUp.w;
@@ -524,6 +634,7 @@ void main() {
         pickNormal = vec4(hit.normal, hit.t);
     }
     applyCharges(ro, rd, distT, colour, surfaceNormal);
+    applyVehicle(ro, rd, distT, colour, surfaceNormal);
 
     if ((pc.misc.y & 1u) != 0u) {
         applyGas(ro, rd, distT, time, colour);

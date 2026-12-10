@@ -17,6 +17,7 @@
 #include "crash_report.h"
 #include "engine.h"
 #include "frame_timer.h"
+#include "physics.h"
 #include "gpu.h"
 #include "profile.h"
 #include "swapchain.h"
@@ -52,6 +53,10 @@ struct Options {
     // Headless: camera path, frame -> position in metres (linear in between).
     std::vector<std::array<float, 4>> waypoints;
     std::vector<int> pings;   // headless: sonar pulses at these frames
+    bool startDriving = false;  // headless: start in the drill vehicle
+    bool startWalking = false;  // headless: start on foot
+    // Headless: held controls, frames [F, F+N): throttle/forward, steer/strafe, drill/jump, drill pitch (deg/s).
+    std::vector<std::array<float, 6>> inputs;
     bool mapView = false;     // headless: draw the sonar map
     float mapAngles[4] = {35.0f, -40.0f, 60.0f, 6.0f};  // yaw, pitch (degrees), distance, cut above (metres)
     uint32_t width = 0;   // 0: 1600x900 window, 2560x1440 headless
@@ -92,6 +97,10 @@ void printUsage() {
         "  --ping F            headless: send a sonar pulse from the camera at frame F (repeatable)\n"
         "  --map yaw,pitch,distance,cut   headless: draw the sonar map instead of the view (degrees, metres;\n"
         "                      cut: leave out what is higher than this above the camera)\n"
+        "  --walk              headless: start on foot (the camera is the player's eyes)\n"
+        "  --drive             headless: start in the drill vehicle, placed where the camera is\n"
+        "  --input F:N:a,b,c,d headless: hold controls for N frames from frame F; driving: throttle, steer,\n"
+        "                      drill (0/1), drill aim (degrees per second); on foot: forward, strafe, jump (0/1)\n"
         "  --waypoint F:x,y,z  headless: be at x,y,z metres at frame F, moving in a straight line between\n"
         "                      waypoints (repeatable); the camera keeps its --camera angles\n"
         "  --width N --height N   window size (default 1600x900) or headless size (default 2560x1440)\n"
@@ -126,6 +135,9 @@ void printUsage() {
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
         "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height),\n"
+        "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you\n"
+        "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
+        "          turns the view\n"
         "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
         "Tools:    1 pickaxe, 2 drill, 3 charges; left mouse uses the tool (hold to keep swinging or drilling,\n"
         "          click to place a charge); right mouse or X sets off every charge\n");
@@ -194,6 +206,22 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--save-file") o.saveFile = next();
         else if (a == "--load") o.loadPath = next();
         else if (a == "--ping") o.pings.push_back(std::atoi(next()));
+        else if (a == "--drive") o.startDriving = true;
+        else if (a == "--walk") o.startWalking = true;
+        else if (a == "--input") {
+            const std::string v = next();
+            const size_t c1 = v.find(':'), c2 = v.find(':', c1 + 1);
+            if (c1 == std::string::npos || c2 == std::string::npos) {
+                std::fprintf(stderr, "Bad value for --input (want F:N:a,b,c,d)\n");
+                std::exit(2);
+            }
+            std::array<float, 6> in{float(std::atoi(v.substr(0, c1).c_str())),
+                                    float(std::atoi(v.substr(c1 + 1, c2 - c1 - 1).c_str())), 0, 0, 0, 0};
+            float vals[5] = {};
+            parseCamera(v.substr(c2 + 1) + ",0,0,0,0", vals);
+            for (int i = 0; i < 4; ++i) in[2 + i] = vals[i];
+            o.inputs.push_back(in);
+        }
         else if (a == "--map") {
             float v[5] = {};
             const std::string value = std::string(next()) + ",0";
@@ -292,6 +320,101 @@ Soundscape::Listener listenerOf(const FlyCamera& cam) {
     cam.basis(l.forward, l.right, l.up);
     return l;
 }
+
+// The player: flying (no collision, for looking around and tests), on foot,
+// or driving the drill vehicle. The camera follows whichever it is.
+struct Avatar {
+    enum class Mode { Fly, Walk, Drive } mode = Mode::Fly;
+    Body player;
+    Vehicle vehicle;
+    bool vehiclePlaced = false;
+    float viewYaw = 0.0f;  // driving: the camera's turn around the vehicle
+    static constexpr float kEye = 1.65f;
+
+    void startWalking(const FlyCamera& cam) {
+        mode = Mode::Walk;
+        player.pos[0] = cam.x;
+        player.pos[1] = cam.y - kEye;
+        player.pos[2] = cam.z;
+        for (float& v : player.vel) v = 0.0f;
+    }
+    // Puts the vehicle a few metres ahead of the camera, at foot height.
+    void bringVehicle(const FlyCamera& cam, float ahead) {
+        vehicle.body.pos[0] = cam.x + std::sin(cam.yaw) * ahead;
+        vehicle.body.pos[1] = cam.y - kEye;
+        vehicle.body.pos[2] = cam.z + std::cos(cam.yaw) * ahead;
+        for (float& v : vehicle.body.vel) v = 0.0f;
+        vehicle.speed = 0.0f;
+        vehicle.yaw = cam.yaw;
+        vehiclePlaced = true;
+    }
+    // Like bringVehicle, but no further than the open floor ahead allows.
+    void bringVehicleClear(const FlyCamera& cam, const Nearby& world, float vs, float ahead) {
+        const float eye[3] = {cam.x, cam.y - 0.6f, cam.z};
+        const float dir[3] = {std::sin(cam.yaw), 0.0f, std::cos(cam.yaw)};
+        bringVehicle(cam, std::clamp(clearDistance(world, vs, eye, dir, ahead + 1.5f) - 1.5f, 0.0f, ahead));
+    }
+    float vehicleDistance(const FlyCamera& cam) const {
+        return std::hypot(vehicle.body.pos[0] - cam.x, vehicle.body.pos[2] - cam.z) +
+               std::max(0.0f, std::abs(vehicle.body.pos[1] + 1.0f - cam.y) - 1.5f);
+    }
+    void enterVehicle() {
+        mode = Mode::Drive;
+        viewYaw = 0.0f;
+    }
+    // Out on the vehicle's left, or on top if the left is rock.
+    void exitVehicle(const Nearby& world, float vs) {
+        mode = Mode::Walk;
+        const float sy = std::sin(vehicle.yaw), cy = std::cos(vehicle.yaw);
+        player.pos[0] = vehicle.body.pos[0] - cy * 1.6f;
+        player.pos[1] = vehicle.body.pos[1];
+        player.pos[2] = vehicle.body.pos[2] + sy * 1.6f;
+        const float eye[3] = {vehicle.body.pos[0], vehicle.body.pos[1] + 1.0f, vehicle.body.pos[2]};
+        const float left[3] = {-cy, 0.0f, sy};
+        if (clearDistance(world, vs, eye, left, 1.9f) < 1.5f) {
+            player.pos[0] = vehicle.body.pos[0];
+            player.pos[1] = vehicle.body.pos[1] + vehicle.body.height + 0.05f;
+            player.pos[2] = vehicle.body.pos[2];
+        }
+        for (float& v : player.vel) v = 0.0f;
+    }
+    // World voxel the collision readback should be centred on.
+    void nearbyCentre(const FlyCamera& cam, float vs, float out[3]) const {
+        const float* p = mode == Mode::Drive ? vehicle.body.pos : (mode == Mode::Walk ? player.pos : nullptr);
+        out[0] = (p ? p[0] : cam.x) / vs;
+        out[1] = (p ? p[1] + 1.0f : cam.y) / vs;
+        out[2] = (p ? p[2] : cam.z) / vs;
+    }
+    // Moves the camera to the player's eyes, or behind the vehicle.
+    void placeCamera(FlyCamera& cam, const Nearby& world, float vs) const {
+        if (mode == Mode::Walk) {
+            cam.x = player.pos[0];
+            cam.y = player.pos[1] + kEye;
+            cam.z = player.pos[2];
+        } else if (mode == Mode::Drive) {
+            const float yaw = vehicle.yaw + viewYaw;
+            const float pitch = -0.12f;  // low enough to stay under a drilled tunnel's roof
+            const float back[3] = {-std::sin(yaw) * std::cos(pitch), -std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+            const float pivot[3] = {vehicle.body.pos[0], vehicle.body.pos[1] + 1.9f, vehicle.body.pos[2]};
+            const float d = clearDistance(world, vs, pivot, back, 5.5f);
+            cam.x = pivot[0] + back[0] * d;
+            cam.y = pivot[1] + back[1] * d;
+            cam.z = pivot[2] + back[2] * d;
+            cam.yaw = yaw;
+            cam.pitch = pitch;
+        }
+    }
+    VehicleView view(float vs, bool lights) const {
+        VehicleView v;
+        v.visible = vehiclePlaced;
+        for (int i = 0; i < 3; ++i) v.position[i] = vehicle.body.pos[i] / vs;
+        v.yaw = vehicle.yaw;
+        v.drillPitch = vehicle.drillPitch;
+        v.drillSpin = vehicle.drillSpin;
+        v.lights = lights;
+        return v;
+    }
+};
 
 CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uint32_t h, const ViewEffects& fx) {
     CameraState s{};
@@ -437,6 +560,13 @@ int runHeadless(const Options& o) {
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
+    Avatar avatar;
+    if (o.startDriving) {
+        avatar.bringVehicle(cam, 0.0f);
+        avatar.enterVehicle();
+    } else if (o.startWalking) {
+        avatar.startWalking(cam);
+    }
     if (o.mapView) {
         MapViewState map;
         map.open = true;
@@ -520,8 +650,51 @@ int runHeadless(const Options& o) {
             std::printf("frame %4d | %s\n", frame,
                         ev.kind == ScriptEvent::Dig ? "dig" : (ev.kind == ScriptEvent::Charge ? "charge placed" : "detonate"));
         }
+        // Scripted controls for the player or the vehicle.
+        {
+            float in[4] = {};
+            for (const auto& ev : o.inputs) {
+                if (frame >= int(ev[0]) && frame < int(ev[0] + ev[1])) {
+                    for (int i = 0; i < 4; ++i) in[i] = ev[2 + i];
+                }
+            }
+            const float vs = engine.voxelSize();
+            const float dt = 1.0f / 30.0f;
+            if (avatar.mode == Avatar::Mode::Drive) {
+                VehicleInput vi;
+                vi.throttle = in[0];
+                vi.steer = in[1];
+                vi.drill = in[2] > 0.5f;
+                vi.pitchRate = in[3] * 3.14159265f / 180.0f;
+                if (updateVehicle(avatar.vehicle, vi, engine, vs, dt)) {
+                    float at[3];
+                    drillPoint(avatar.vehicle, at);
+                    tools.vehicleBite(at);
+                }
+                tools.setVehicleDrilling(avatar.vehicle.drilling);
+            } else if (avatar.mode == Avatar::Mode::Walk) {
+                PlayerInput pi;
+                pi.forward = in[0];
+                pi.strafe = in[1];
+                pi.jump = in[2] > 0.5f;
+                pi.yaw = cam.yaw;
+                updatePlayer(avatar.player, pi, engine.nearby(), vs, dt);
+            }
+            avatar.placeCamera(cam, engine.nearby(), vs);
+            float centre[3];
+            avatar.nearbyCentre(cam, vs, centre);
+            engine.setNearbyCentre(centre);
+            engine.setVehicle(avatar.view(vs, true));
+            if (avatar.mode != Avatar::Mode::Fly && frame % 30 == 0) {
+                const Body& b = avatar.mode == Avatar::Mode::Drive ? avatar.vehicle.body : avatar.player;
+                std::printf("frame %4d | %s at %.2f %.2f %.2f m  %s%s%s\n", frame,
+                            avatar.mode == Avatar::Mode::Drive ? "vehicle" : "player", b.pos[0], b.pos[1], b.pos[2],
+                            b.onGround ? "ground" : "air", b.water > 0.3f ? " water" : "",
+                            avatar.mode == Avatar::Mode::Drive && avatar.vehicle.drilling ? " drilling" : "");
+            }
+        }
         const int firedBefore = tools.detonations();
-        tools.update(engine, time, 1.0f / 30.0f, held, pressed);
+        tools.update(engine, time, 1.0f / 30.0f, held, pressed && avatar.mode != Avatar::Mode::Drive);
         if (tools.detonations() != firedBefore) {
             std::printf("frame %4d | %d charge(s) went off\n", frame, tools.detonations() - firedBefore);
         }
@@ -837,6 +1010,13 @@ int runWindowed(const Options& o) {
     uint64_t worldMessageUntil = 0;
     bool usePressed = false;
     bool detonatePressed = false;
+    // On foot by default; the vehicle waits a few metres ahead once the
+    // collision box around the player has arrived.
+    Avatar avatar;
+    avatar.startWalking(cam);
+    bool placeVehicle = true;
+    bool enterPressed = false, bringPressed = false, flyPressed = false;
+    float drillAim = 0.0f;  // mouse Y while driving, radians
 
     FrameTimer timer;
     const uint64_t freq = SDL_GetPerformanceFrequency();
@@ -857,6 +1037,9 @@ int runWindowed(const Options& o) {
                 if (mouseCaptured && map.open) {
                     map.yaw += e.motion.xrel * 0.004f;
                     map.pitch = std::clamp(map.pitch - e.motion.yrel * 0.004f, -1.55f, 1.2f);
+                } else if (mouseCaptured && avatar.mode == Avatar::Mode::Drive) {
+                    avatar.viewYaw = std::clamp(avatar.viewYaw + e.motion.xrel * 0.0025f, -2.6f, 2.6f);
+                    drillAim -= e.motion.yrel * 0.0025f;
                 } else if (mouseCaptured) {
                     cam.look(e.motion.xrel, e.motion.yrel, 0.0025f);
                 }
@@ -898,6 +1081,9 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_LEFTBRACKET) map.cutAbove = std::max(-200.0f, map.cutAbove - 10.0f);
                 if (e.key.key == SDLK_RIGHTBRACKET) map.cutAbove = std::min(400.0f, map.cutAbove + 10.0f);
                 if (e.key.key == SDLK_F9) loadRequested = true;
+                if (e.key.key == SDLK_E) enterPressed = true;
+                if (e.key.key == SDLK_V) bringPressed = true;
+                if (e.key.key == SDLK_F) flyPressed = true;
                 if (e.key.key == SDLK_F1) {
                     showStats = !showStats;
                     if (!showStats) engine->setOverlayText({});
@@ -921,11 +1107,72 @@ int runWindowed(const Options& o) {
 
         const bool* keys = SDL_GetKeyboardState(nullptr);
         // Moving stops while the map is open; the world carries on.
-        const float speed = map.open ? 0.0f : (keys[SDL_SCANCODE_LSHIFT] ? 24.0f : 6.0f) * float(dt);
         engine->setMapView(map);
-        cam.move(speed * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]),
-                 speed * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]),
-                 speed * float(keys[SDL_SCANCODE_SPACE] - keys[SDL_SCANCODE_C]));
+        {
+            const float vs = engine->voxelSize();
+            const Nearby& near = engine->nearby();
+            const float k = map.open ? 0.0f : 1.0f;
+            const float fwd = k * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]);
+            const float side = k * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]);
+            if (flyPressed && avatar.mode != Avatar::Mode::Drive) {
+                if (avatar.mode == Avatar::Mode::Fly) {
+                    avatar.startWalking(cam);
+                } else {
+                    avatar.mode = Avatar::Mode::Fly;
+                }
+            }
+            if (near.valid && (placeVehicle || bringPressed) && avatar.mode != Avatar::Mode::Drive) {
+                avatar.bringVehicleClear(cam, near, vs, 5.0f);
+                placeVehicle = false;
+            }
+            if (enterPressed) {
+                if (avatar.mode == Avatar::Mode::Drive) {
+                    avatar.exitVehicle(near, vs);
+                    cam.yaw = avatar.vehicle.yaw;
+                    cam.pitch = 0.0f;
+                } else if (avatar.vehiclePlaced && avatar.vehicleDistance(cam) < 4.5f) {
+                    avatar.enterVehicle();
+                    drillAim = avatar.vehicle.drillPitch;
+                } else {
+                    worldMessage = avatar.vehiclePlaced ? "TOO FAR FROM THE VEHICLE   V CALLS IT" : "NO VEHICLE YET";
+                    worldMessageUntil = now + freq * 2;
+                }
+            }
+            flyPressed = enterPressed = bringPressed = false;
+            if (avatar.mode == Avatar::Mode::Fly) {
+                const float speed = (keys[SDL_SCANCODE_LSHIFT] ? 24.0f : 6.0f) * float(dt);
+                cam.move(speed * fwd, speed * side, k * speed * float(keys[SDL_SCANCODE_SPACE] - keys[SDL_SCANCODE_C]));
+            } else if (avatar.mode == Avatar::Mode::Walk) {
+                PlayerInput pi;
+                pi.forward = fwd;
+                pi.strafe = side;
+                pi.jump = k > 0.0f && keys[SDL_SCANCODE_SPACE];
+                pi.down = k > 0.0f && keys[SDL_SCANCODE_C];
+                pi.sprint = keys[SDL_SCANCODE_LSHIFT];
+                pi.yaw = cam.yaw;
+                updatePlayer(avatar.player, pi, near, vs, float(dt));
+            } else {
+                VehicleInput vi;
+                vi.throttle = fwd;
+                vi.steer = side;
+                vi.drill = k > 0.0f && mouseCaptured &&
+                           (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
+                drillAim = std::clamp(drillAim, -0.6f, 0.45f);
+                vi.pitchRate = (drillAim - avatar.vehicle.drillPitch) / std::max(float(dt), 1e-3f);
+                vi.pitchRate = std::clamp(vi.pitchRate, -1.2f, 1.2f);
+                if (updateVehicle(avatar.vehicle, vi, *engine, vs, float(dt))) {
+                    float at[3];
+                    drillPoint(avatar.vehicle, at);
+                    tools.vehicleBite(at);
+                }
+            }
+            tools.setVehicleDrilling(avatar.mode == Avatar::Mode::Drive && avatar.vehicle.drilling);
+            avatar.placeCamera(cam, near, vs);
+            float centre[3];
+            avatar.nearbyCentre(cam, vs, centre);
+            engine->setNearbyCentre(centre);
+            engine->setVehicle(avatar.view(vs, true));
+        }
         if (fx.sonarRadius > 0.0f) {
             fx.sonarRadius += kSonarSpeed * float(dt);
             if (fx.sonarRadius > fx.sonarRange * 1.4f) fx.sonarRadius = 0.0f;
@@ -957,6 +1204,8 @@ int runWindowed(const Options& o) {
                 if (engine->loadWorld(o.saveFile, player, error)) {
                     readPlayer(player, cam);
                     tools.clearCharges();
+                    if (avatar.mode != Avatar::Mode::Fly) avatar.startWalking(cam);
+                    placeVehicle = true;
                     worldMessage = "LOADED " + o.saveFile;
                 } else {
                     worldMessage = "LOAD FAILED: " + error;
@@ -970,8 +1219,9 @@ int runWindowed(const Options& o) {
         {
             const double nowSeconds = double(now - start) / double(freq);
             const bool held = mouseCaptured && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
+            const bool onFoot = avatar.mode != Avatar::Mode::Drive;
             if (detonatePressed) tools.detonateAll(nowSeconds);
-            tools.update(*engine, nowSeconds, float(dt), held, usePressed && mouseCaptured);
+            tools.update(*engine, nowSeconds, float(dt), held && onFoot, usePressed && mouseCaptured && onFoot);
             usePressed = false;
             detonatePressed = false;
             soundscape.update(*engine, tools, listenerOf(cam), float(dt), sonarPinged);
@@ -1067,7 +1317,7 @@ int runWindowed(const Options& o) {
             SDL_SetWindowTitle(window, title);
 
             if (showStats) {
-                char l1[128], l2[128], l3[128], l4[128], l5[128];
+                char l1[128], l2[128], l3[128], l4[128], l5[192];
                 std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
                               1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
                 std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f  MARCH %.2f  TOTAL %.2f",
@@ -1089,8 +1339,14 @@ int runWindowed(const Options& o) {
                 if (pick.valid) {
                     std::snprintf(aim, sizeof(aim), "%.1f M", pick.distance * engine->voxelSize());
                 }
-                std::snprintf(l5, sizeof(l5), "TOOL %s   AIM %s   CHARGES %zu   1 PICK  2 DRILL  3 CHARGE  LMB USE  RMB/X DETONATE",
-                              tools.toolName(), aim, tools.chargeCount());
+                if (avatar.mode == Avatar::Mode::Drive) {
+                    std::snprintf(l5, sizeof(l5), "DRIVING %.1f M/S   W/S THROTTLE  A/D STEER  MOUSE LOOK/AIM  LMB DRILL  E GET OUT",
+                                  std::abs(avatar.vehicle.speed));
+                } else {
+                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-3 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
+                                  avatar.mode == Avatar::Mode::Fly ? "FLYING" : "ON FOOT", tools.toolName(), aim,
+                                  tools.chargeCount(), avatar.mode == Avatar::Mode::Fly ? "WALK" : "FLY");
+                }
                 char l6[128];
                 if (map.open) {
                     std::snprintf(l6, sizeof(l6), "SONAR MAP   MOUSE TURN  WHEEL ZOOM  [ ] CUT %.0f M ABOVE YOU   Q PULSE  N CLOSE   %zu CHUNKS MAPPED AWAY",

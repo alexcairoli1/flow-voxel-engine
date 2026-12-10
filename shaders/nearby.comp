@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Copies the voxels around the player (or the vehicle) into a host-visible
+// buffer (binding 26) for the CPU's collision and movement, every frame.
+// The box starts at window voxel pc.camPos.xyz and is pc.camFwd.xyz voxels
+// (x a multiple of 4). One byte per voxel, x fastest, four to a word from
+// word pc.misc.y: bits 0-3 the material, bit 4 water at least a quarter full,
+// bit 5 nearly full. Voxels outside the window read as rock.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
+layout(binding = 26, std430) buffer Nearby { uint nearby[]; };
+
+void main() {
+    ivec3 size = ivec3(pc.camFwd.xyz);
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (g.x * 4 >= size.x || g.y >= size.y || g.z >= size.z) return;
+    uint word = 0u;
+    for (int j = 0; j < 4; ++j) {
+        ivec3 p = ivec3(pc.camPos.xyz) + ivec3(g.x * 4 + j, g.y, g.z);
+        uint b = MAT_ROCK;
+        if (inVolume(p)) {
+            uint m = imageLoad(materialImg, pV(p)).r;
+            uint w = m == MAT_AIR ? imageLoad(waterA, pV(p)).r : 0u;
+            b = (m & 15u) | (w >= 64u ? 16u : 0u) | (w >= 200u ? 32u : 0u);
+        }
+        word |= b << (8 * j);
+    }
+    nearby[pc.misc.y + uint((g.z * size.y + g.y) * (size.x / 4) + g.x)] = word;
+}

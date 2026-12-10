@@ -99,10 +99,37 @@ struct MapViewState {
     float cutAbove = 30.0f;  // voxels above the player: higher cells are left out
 };
 
+// The voxels around the player or the vehicle, read back every frame (a frame
+// or two late) for collision and movement on the CPU.
+struct Nearby {
+    static constexpr int kSize[3] = {48, 40, 48};  // voxels
+    bool valid = false;
+    int origin[3] = {};  // world voxel of the box's first voxel
+    std::vector<uint8_t> cells;  // x fastest: bits 0-3 material, 16 some water, 32 deep water
+    // Out of the box reads as rock.
+    uint8_t at(int x, int y, int z) const {
+        x -= origin[0];
+        y -= origin[1];
+        z -= origin[2];
+        if (!valid || x < 0 || y < 0 || z < 0 || x >= kSize[0] || y >= kSize[1] || z >= kSize[2]) return 1;
+        return cells[(size_t(z) * kSize[1] + size_t(y)) * kSize[0] + size_t(x)];
+    }
+};
+
+// The drill vehicle, for drawing: where it stands and how its drill turns.
+struct VehicleView {
+    bool visible = false;
+    float position[3] = {};  // world voxels, middle of the underside
+    float yaw = 0.0f;        // radians, 0 faces +z
+    float drillPitch = 0.0f; // radians, positive aims up
+    float drillSpin = 0.0f;  // radians, the drill head's turn
+    bool lights = true;
+};
+
 // A change to the terrain, carried out on the GPU at the start of the next
 // flow tick. Positions and sizes are in voxels.
 struct EditRequest {
-    enum Kind : uint32_t { Dig = 0, Blast = 1 };  // matches EDIT_* in common.glsl
+    enum Kind : uint32_t { Dig = 0, Blast = 1, Bore = 3 };  // matches EDIT_* in common.glsl
     Kind kind = Dig;
     float centre[3] = {};
     float radius = 1.0f;
@@ -251,6 +278,14 @@ public:
     // through rock; it travels with the world like kept chunks and is saved.
     void setMapView(const MapViewState& view) { mapView_ = view; }
 
+    // Where to read the voxels for collision from (world voxels, the box's
+    // middle), and what was read.
+    void setNearbyCentre(const float worldVoxel[3]) {
+        for (int i = 0; i < 3; ++i) nearbyCentre_[i] = worldVoxel[i];
+    }
+    const Nearby& nearby() const { return nearby_; }
+    void setVehicle(const VehicleView& v) { vehicle_ = v; }
+
     // Stats text drawn in the top-left corner. Empty hides the overlay.
     void setOverlayText(const std::vector<std::string>& lines);
 
@@ -273,6 +308,7 @@ private:
         SonarScan,
         MapView,
         GasSeed,
+        NearbyCopy,
         PassCount
     };
 
@@ -379,6 +415,12 @@ private:
     // Sonar map of chunks outside the window (8^3 cells each, compressed).
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
+    GpuBuffer nearbyBuffer_;
+    float nearbyCentre_[3] = {};
+    int nearbyOrigin_[kFramesInFlight][3] = {};
+    bool nearbyRecorded_[kFramesInFlight]{};
+    Nearby nearby_;
+    VehicleView vehicle_;
     MapViewState mapView_;
     float scanRadius_ = 0.0f;  // how far the current pulse has mapped (voxels)
     float scanOrigin_[3] = {}; // its origin, world voxels

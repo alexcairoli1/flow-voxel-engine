@@ -26,6 +26,7 @@ add_executable(fve
     src/audio.cpp
     src/soundscape.cpp
     src/crash_report.cpp
+    src/physics.cpp
 )
 
 target_include_directories(fve PRIVATE src)
