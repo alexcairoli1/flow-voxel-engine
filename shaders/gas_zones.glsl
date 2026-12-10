@@ -40,8 +40,8 @@ bool inFireZone(vec3 w, vec3 ext) {
 // 128-voxel grid). salt picks a different column set for each gas.
 const int ZONE_VENT_CELL = 48;
 bool zoneVentColumn(ivec3 p, uint salt) {
-    ivec2 cell = p.xz / ZONE_VENT_CELL;
-    uint h = hash3(uvec3(uint(cell.x), uint(cell.y), salt));
+    ivec2 cell = ivec2(floor(vec2(p.xz) / float(ZONE_VENT_CELL)));  // p is a world voxel: may be negative
+    uint h = hash3(uvec3(uvec2(cell + 1048576), salt));
     ivec2 centre = cell * ZONE_VENT_CELL + 6 + ivec2(int(h & 0xffu), int((h >> 8) & 0xffu)) % (ZONE_VENT_CELL - 12);
     return abs(p.x - centre.x) <= 1 && abs(p.z - centre.y) <= 1;
 }

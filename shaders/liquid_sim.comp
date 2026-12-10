@@ -55,14 +55,13 @@ layout(binding = 13, rgba8) uniform readonly image3D gasA;
 layout(binding = 15, r32ui) uniform uimage3D gasEmit;
 layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
 layout(binding = 17, std430) buffer GasActiveList { uint gasAwake; };  // last tick's count
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };  // per coarse cell: changed since generated
 
 // Sources pause while more bricks than pc.dims.w are awake (groupsX holds
 // this tick's awake count). Flowing liquid settles, bricks fall asleep, and
 // the sources resume, so the cost stays near the budget.
-// Gas vents also pause while more than a quarter that many gas tiles are
-// awake (3000 at the default budget), so gas cost stays bounded too. (It was
-// an eighth until the gas zones, whose pockets keep about 1800 tiles awake at
-// 128 m while they settle.)
+// Gas vents also pause while more than an eighth that many gas tiles are
+// awake (3000 at the default budget), so gas cost stays bounded too.
 bool sourcesOn() { return groupsX < uint(pc.dims.w); }
 // Water sources don't switch off at the budget all at once: they run at full
 // rate up to three quarters of it, then ease off to nothing at the budget, so
@@ -74,7 +73,7 @@ uint waterSourceScale() {
     if (groupsX >= budget) return 0u;
     return (budget - groupsX) * 256u / max(budget / 4u, 1u);
 }
-bool ventsOn() { return sourcesOn() && gasAwake < uint(pc.dims.w) / 4u; }
+bool ventsOn() { return sourcesOn() && gasAwake < uint(pc.dims.w) / 8u; }
 
 const int TILE = 10;
 shared uint tile[TILE * TILE * TILE];  // (material << 8) | amount
@@ -186,25 +185,25 @@ int lavaSide(uint la, bool sa, ivec3 b) {
 }
 
 // Gas vents breathe: each blows for VENT_ON_TICKS of every VENT_CYCLE_TICKS,
-// at its own phase (one per 32^3 coarse cell, so a vent's voxels agree).
-// Between breaths the gas they let out settles and its tiles fall asleep;
-// a vent that blew forever kept its whole plume busy. Also something to
-// listen for: the hiss stops, and comes back.
-bool ventBreathing(ivec3 ventVoxel) {
-    uint phase = hash3(uvec3(ventVoxel >> 5) + uvec3(5u, 6u, 7u)) % VENT_CYCLE_TICKS;
+// at its own phase (one per 32^3 coarse cell of the world, so a vent's voxels
+// agree). Between breaths the gas they let out settles and its tiles fall
+// asleep; a vent that blew forever kept its whole plume busy. Also something
+// to listen for: the hiss stops, and comes back.
+bool ventBreathing(ivec3 ventWorldVoxel) {
+    uint phase = hash3(uvec3(ventWorldVoxel >> 5) + uvec3(5u, 6u, 7u)) % VENT_CYCLE_TICKS;
     return (pc.misc.w + phase) % VENT_CYCLE_TICKS < VENT_ON_TICKS;
 }
 
 void emitGas(ivec3 voxel, uint amount, uint shift) {
     if (amount == 0u || !inVolume(voxel)) return;
     uint cap = shift == EMIT_STEAM_SHIFT ? EMIT_STEAM_MAX : EMIT_GAS_MAX;
-    imageAtomicAdd(gasEmit, voxel >> 2, min(amount, cap) << shift);
+    imageAtomicAdd(gasEmit, pL(voxel >> 2), min(amount, cap) << shift);
     sharedEmitted = 1u;
 }
 
 uint gasAmount(ivec3 voxel, int channel) {
     if (!inVolume(voxel)) return 255u;
-    return uint(imageLoad(gasA, voxel >> 2)[channel] * 255.0 + 0.5);
+    return uint(imageLoad(gasA, pL(voxel >> 2))[channel] * 255.0 + 0.5);
 }
 
 void main() {
@@ -231,8 +230,8 @@ void main() {
         uint m = MAT_ROCK;
         uint w = 0u;
         if (inVolume(g)) {
-            m = imageLoad(materialImg, g).r;
-            w = pass == 0u ? imageLoad(waterA, g).r : imageLoad(waterB, g).r;
+            m = imageLoad(materialImg, pV(g)).r;
+            w = pass == 0u ? imageLoad(waterA, pV(g)).r : imageLoad(waterB, pV(g)).r;
         }
         tile[i] = (m << 8) | w;
     }
@@ -345,7 +344,7 @@ void main() {
             ivec3 outlet = m == MAT_TOXIC_VENT ? t + UP : t - UP;
             int channel = m == MAT_TOXIC_VENT ? 1 : 2;
             ivec3 voxel = origin + outlet - 1;
-            if (open(outlet) && ventBreathing(origin + t - 1) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
+            if (open(outlet) && ventBreathing(worldVoxel(origin + t - 1)) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
                 emitGas(voxel, VENT_GAS_RATE, m == MAT_TOXIC_VENT ? EMIT_TOXIC_SHIFT : EMIT_FIRE_SHIFT);
                 atomicAdd(sharedSound[4], 1u);
             }
@@ -357,14 +356,14 @@ void main() {
         emitGas(p, max(1u, steam / STEAM_PER_WATER_DIV), EMIT_STEAM_SHIFT);
     }
     if (newMat != m) {
-        imageStore(materialImg, p, uvec4(newMat));
+        imageStore(materialImg, pV(p), uvec4(newMat));
         sharedMatChanged = 1u;
         moved = true;
     }
     if (pass == 0u) {
-        imageStore(waterB, p, uvec4(after));
+        imageStore(waterB, pV(p), uvec4(after));
     } else {
-        imageStore(waterA, p, uvec4(after));
+        imageStore(waterA, pV(p), uvec4(after));
     }
 
     if (moved || after != before) {
@@ -393,6 +392,9 @@ void main() {
         uint curOffset = (1u - pc.misc.y) * bricksTotal;
         if (sharedActivity != 0u) {
             atomicOr(changed[curOffset + brick], CHANGED_BIT | sharedFaces);
+            // The world here no longer matches the generator: keep it when
+            // the window moves away.
+            dirty[coarseIndex(origin >> 5)] = 1u;
         }
         if (sharedEmitted != 0u) {
             // The gas list for this tick reads the "previous" half.
@@ -409,13 +411,13 @@ void main() {
                               (changed[curOffset + brick] & MATERIAL_BIT) != 0u)) ? 1u : 0u;
         if (pass == 1u) {
             ivec3 b = brickCoord(brick);
-            uint flags = imageLoad(brickOcc, b).r & OCC_SPRING;
+            uint flags = imageLoad(brickOcc, pB(b)).r & OCC_SPRING;
             if (sharedAnyLiquid != 0u) flags |= OCC_WATER;
             if (sharedAnySolid != 0u) flags |= OCC_SOLID;
             if ((flags & (OCC_WATER | OCC_SOLID)) != 0u) {
-                imageAtomicOr(coarseOcc, b >> 2, flags & (OCC_WATER | OCC_SOLID));
+                imageAtomicOr(coarseOcc, pC(b >> 2), flags & (OCC_WATER | OCC_SOLID));
             }
-            imageStore(brickOcc, b, uvec4(flags));
+            imageStore(brickOcc, pB(b), uvec4(flags));
         }
     }
     barrier();
@@ -434,6 +436,6 @@ void main() {
         float hot = float(sharedHot[i]);
         float air = float(sharedAir[i]);
         float exposed = (hot > 0.0 && air > 0.0) ? 1.0 : 0.0;
-        imageStore(lightInit, c, vec4(LAVA_LIGHT * hot / 64.0 * exposed, air / 64.0));
+        imageStore(lightInit, pL(c), vec4(LAVA_LIGHT * hot / 64.0 * exposed, air / 64.0));
     }
 }

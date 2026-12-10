@@ -1,0 +1,94 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Moves whole chunks (32^3-voxel coarse cells) of materials and liquid
+// between the window and the chunk transfer buffer (binding 23, host
+// visible), so the world keeps what the player and the flows changed after
+// the window moves away from it. One workgroup per chunk.
+//
+//   pc.misc.x == 0 (pack): for each chunk of the box (window voxels
+//       pc.camPos.xyz, size pc.camFwd.xyz) changed since it was generated or
+//       loaded (dirty flag, binding 24), take a slot and copy the chunk out.
+//   pc.misc.x == 1 (unpack): write back the chunks listed in the area; the
+//       CPU filled it from its store. Runs right after generation of a box.
+//
+// An area of the buffer starts at word pc.misc.y and has room for pc.misc.z
+// chunks: a count, a table of chunk positions (window coarse cells, 4 words
+// each), then per chunk 8192 words of materials and 8192 of liquid amounts,
+// four voxels to a word, x fastest.
+
+layout(local_size_x = 512) in;
+
+layout(binding = 0, r8ui) uniform uimage3D materialImg;
+layout(binding = 1, r8ui) uniform uimage3D waterA;
+layout(binding = 2, r8ui) uniform uimage3D waterB;
+layout(binding = 23, std430) buffer ChunkIO { uint io[]; };
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+
+const uint CHUNK_WORDS = 8192u;  // 32^3 bytes, as words
+
+shared uint sharedSlot;
+
+void main() {
+    const uint base = pc.misc.y;
+    const uint capacity = pc.misc.z;
+    const uint table = base + 4u;
+    const uint data = table + capacity * 4u;
+    const uint lid = gl_LocalInvocationIndex;
+    ivec3 cell;
+    uint slot;
+    if (pc.misc.x == 0u) {
+        ivec3 cells = ivec3(pc.camFwd.xyz) / 32;
+        uint g = gl_WorkGroupID.x;
+        cell = ivec3(pc.camPos.xyz) / 32 + ivec3(int(g) % cells.x, (int(g) / cells.x) % cells.y, int(g) / (cells.x * cells.y));
+        if (lid == 0u) {
+            sharedSlot = 0xffffffffu;
+            if (dirty[coarseIndex(cell)] != 0u) {
+                uint s = atomicAdd(io[base], 1u);
+                if (s < capacity) {
+                    sharedSlot = s;
+                    io[table + s * 4u] = uint(cell.x);
+                    io[table + s * 4u + 1u] = uint(cell.y);
+                    io[table + s * 4u + 2u] = uint(cell.z);
+                }
+            }
+        }
+        barrier();
+        slot = sharedSlot;
+        if (slot == 0xffffffffu) return;
+    } else {
+        slot = gl_WorkGroupID.x;
+        cell = ivec3(int(io[table + slot * 4u]), int(io[table + slot * 4u + 1u]), int(io[table + slot * 4u + 2u]));
+    }
+
+    const uint matWords = data + slot * 2u * CHUNK_WORDS;
+    const uint liqWords = matWords + CHUNK_WORDS;
+    const ivec3 corner = pV(cell * 32);  // a chunk never straddles the ring's seam
+    // Neighbouring invocations take neighbouring words, so the writes to (and
+    // reads from) the host-visible buffer go out in full bursts over PCIe.
+    for (uint k = 0u; k < 16u; ++k) {
+        uint w = k * 512u + lid;
+        uint i = w * 4u;  // first voxel of the word
+        ivec3 p = corner + ivec3(int(i & 31u), int((i >> 5) & 31u), int(i >> 10));
+        if (pc.misc.x == 0u) {
+            uint m = 0u, a = 0u;
+            for (int j = 0; j < 4; ++j) {
+                m |= imageLoad(materialImg, p + ivec3(j, 0, 0)).r << (8 * j);
+                a |= imageLoad(waterA, p + ivec3(j, 0, 0)).r << (8 * j);
+            }
+            io[matWords + w] = m;
+            io[liqWords + w] = a;
+        } else {
+            uint m = io[matWords + w];
+            uint a = io[liqWords + w];
+            for (int j = 0; j < 4; ++j) {
+                uint mj = (m >> (8 * j)) & 255u;
+                uint aj = (a >> (8 * j)) & 255u;
+                imageStore(materialImg, p + ivec3(j, 0, 0), uvec4(mj));
+                imageStore(waterA, p + ivec3(j, 0, 0), uvec4(aj));
+                imageStore(waterB, p + ivec3(j, 0, 0), uvec4(aj));
+            }
+        }
+    }
+}

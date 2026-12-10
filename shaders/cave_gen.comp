@@ -4,9 +4,15 @@
 #include "noise.glsl"
 #include "gas_zones.glsl"
 
-// Fills the voxel volume with a cave system: large chambers, worm tunnels,
-// a spawn chamber in the centre, lava pools at the bottom, glowing magma veins
-// in the walls, and sources.
+// Fills a box of the window with the cave system: large chambers, worm
+// tunnels, a spawn chamber, lava pools at the bottom, glowing magma veins in
+// the walls, and sources. Everything is a function of the world position, so
+// the world goes on without end in x and z and a box generated twice comes
+// out the same. The box (window voxels) is pc.camPos.xyz, size pc.camFwd.xyz.
+// pc.misc.x == 1 only fills the box with plain rock: the window has just
+// moved over it and the real thing is generated over the next few frames.
+// The rock fill also writes what occupancy_brick and light_init would work
+// out for solid rock (solid, asleep, dark, closed), so it is one pass.
 //
 // Water comes from above, not from springs scattered through the caves:
 //   - surface inlets: shafts that drop from under the surface cap (the top
@@ -25,6 +31,14 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 layout(binding = 0, r8ui) uniform writeonly uimage3D materialImg;
 layout(binding = 1, r8ui) uniform writeonly uimage3D waterA;
 layout(binding = 2, r8ui) uniform writeonly uimage3D waterB;
+layout(binding = 13, rgba8) uniform writeonly image3D gasA;
+layout(binding = 14, rgba8) uniform writeonly image3D gasB;
+layout(binding = 15, r32ui) uniform writeonly uimage3D gasEmit;
+layout(binding = 3, r8ui) uniform writeonly uimage3D brickOcc;     // rock fill only
+layout(binding = 5, rgba16f) uniform writeonly image3D lightA;     // rock fill only
+layout(binding = 6, rgba16f) uniform writeonly image3D lightB;     // rock fill only
+layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;  // rock fill only
+layout(binding = 9, std430) buffer Changed { uint changed[]; };     // rock fill only
 
 // --- Surface inlets -------------------------------------------------------------
 // One candidate inlet per INLET_CELL_M square of the map, jittered inside it,
@@ -42,15 +56,14 @@ const float CAP_M = 2.0;            // solid rock above the shafts (the volume's
 // whether the cell has one (w = 1).
 vec4 inletOf(vec2 wxz, vec3 ext) {
     ivec2 cell = ivec2(floor(wxz / INLET_CELL_M));
-    uvec3 key = uvec3(uint(cell.x + 4096), uint(cell.y + 4096), 77u);
+    uvec3 key = uvec3(uint(cell.x + 65536), uint(cell.y + 65536), 77u);
     float keep = float(hash3(key) & 0xffffu) / 65536.0;
     float jx = float(hash3(key + uvec3(1u, 0u, 0u)) & 0xffffu) / 65536.0;
     float jz = float(hash3(key + uvec3(0u, 1u, 0u)) & 0xffffu) / 65536.0;
     float jd = float(hash3(key + uvec3(0u, 0u, 1u)) & 0xffffu) / 65536.0;
     vec2 c = (vec2(cell) + 0.5 + (vec2(jx, jz) - 0.5) * 0.55) * INLET_CELL_M;
-    bool inside = all(greaterThan(c, vec2(6.0))) && all(lessThan(c, ext.xz - 6.0));
     float floorY = ext.y * mix(0.30, 0.55, jd);
-    return vec4(c, floorY, (keep < INLET_KEEP && inside) ? 1.0 : 0.0);
+    return vec4(c, floorY, keep < INLET_KEEP ? 1.0 : 0.0);
 }
 
 // Horizontal distance from w to the shaft's axis. Shafts drop straight: a
@@ -82,13 +95,14 @@ bool seepAt(ivec3 p, vec3 w, vec3 ext) {
     return wet > 0.35 && hash3(uvec3(p) + uvec3(19u, 23u, 29u)) % SEEP_ODDS == 0u;
 }
 
+// p is a world voxel. The world has solid rock 2 m thick at the bottom and
+// top (the surface cap); sideways it goes on.
 bool isAir(ivec3 p) {
     float vs = pc.params.y;
     vec3 w = vec3(p) * vs;
     vec3 ext = vec3(pc.dims.xyz) * vs;
 
-    float border = min(min(w.x, ext.x - w.x), min(min(w.y, ext.y - w.y), min(w.z, ext.z - w.z)));
-    if (border < 2.0) {
+    if (min(w.y, ext.y - w.y) < 2.0) {
         return false;
     }
 
@@ -101,22 +115,57 @@ bool isAir(ivec3 p) {
     float t2 = snoise(w / 24.0 + vec3(-7.1, 3.3, 5.5));
     bool tunnel = abs(t1) < 0.075 && abs(t2) < 0.075;
 
+    // The spawn chamber sits at the middle of the first window (world origin
+    // at 0), whatever window the world is seen through now.
     vec3 centre = ext * 0.5;
     bool spawn = length((w - centre) * vec3(1.0, 1.5, 1.0)) < 10.0;
 
     return chambers > 0.14 || giants > 0.45 || tunnel || spawn || inShaft(w, ext);
 }
 
+int imod(int a, int m) { return ((a % m) + m) % m; }
+
 // True on a 3x3-voxel outlet centred at (cx, cz) of every period-voxel square.
 bool outletColumn(ivec3 p, int period, int cx, int cz) {
-    return abs((p.x % period) - cx) <= 1 && abs((p.z % period) - cz) <= 1;
+    return abs(imod(p.x, period) - cx) <= 1 && abs(imod(p.z, period) - cz) <= 1;
 }
 
 void main() {
-    ivec3 p = ivec3(gl_GlobalInvocationID);
-    if (!inVolume(p)) {
+    ivec3 local = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(local, ivec3(pc.camFwd.xyz)))) {
         return;
     }
+    ivec3 q = ivec3(pc.camPos.xyz) + local;  // window voxel
+    if (!inVolume(q)) {
+        return;
+    }
+    // A fresh box holds no gas yet.
+    if (all(equal(q & 3, ivec3(0)))) {
+        ivec3 g = pL(q >> 2);
+        imageStore(gasA, g, vec4(0.0));
+        imageStore(gasB, g, vec4(0.0));
+        imageStore(gasEmit, g, uvec4(0u));
+    }
+    if (pc.misc.x == 1u) {
+        imageStore(materialImg, pV(q), uvec4(MAT_ROCK));
+        imageStore(waterA, pV(q), uvec4(0u));
+        imageStore(waterB, pV(q), uvec4(0u));
+        if (all(equal(q & 3, ivec3(0)))) {
+            ivec3 c = pL(q >> 2);
+            imageStore(lightInit, c, vec4(0.0));
+            imageStore(lightA, c, vec4(0.0));
+            imageStore(lightB, c, vec4(0.0));
+        }
+        if (all(equal(q & 7, ivec3(0)))) {
+            ivec3 b = q >> 3;
+            imageStore(brickOcc, pB(b), uvec4(OCC_SOLID));
+            uint total = uint(brickDims().x * brickDims().y * brickDims().z);
+            changed[brickIndex(b)] = 0u;
+            changed[total + brickIndex(b)] = 0u;
+        }
+        return;
+    }
+    ivec3 p = worldVoxel(q);
     float vs = pc.params.y;
     vec3 w = vec3(p) * vs;
     vec3 ext = vec3(pc.dims.xyz) * vs;
@@ -167,7 +216,7 @@ void main() {
         }
     }
 
-    imageStore(materialImg, p, uvec4(mat));
-    imageStore(waterA, p, uvec4(fluid));
-    imageStore(waterB, p, uvec4(fluid));
+    imageStore(materialImg, pV(q), uvec4(mat));
+    imageStore(waterA, pV(q), uvec4(fluid));
+    imageStore(waterB, pV(q), uvec4(fluid));
 }

@@ -4,8 +4,9 @@
 #include "noise.glsl"
 #include "gas_zones.glsl"
 
-// Runs once when the world is made, after light_init (it needs each gas
-// cell's openness and heat). Fills the pockets of the gas zones, so gas areas
+// Runs for each freshly generated box (window voxels pc.camPos.xyz, size
+// pc.camFwd.xyz, multiples of 32), after light_init (it needs each gas cell's
+// openness and heat). Fills the pockets of the gas zones, so gas areas
 // are there from the start instead of waiting for vents to fill them:
 //   toxic zones:     open cells sitting on a level patch of floor get toxic gas;
 //   firedamp zones:  open cells under a level patch of ceiling get explosive
@@ -14,7 +15,9 @@
 // "Level" means every open sideways neighbour has rock on the same side too,
 // so the gas has nowhere to run once something wakes it.
 
-// One workgroup per gas tile (8x8x8 gas cells).
+// One workgroup per gas tile (8x8x8 gas cells) of the box. Neighbours in a box
+// not generated yet read as rock, so pockets at a box's edge are seeded as if
+// walled there; they rest until something wakes them either way.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
@@ -32,12 +35,12 @@ shared uint sharedSeeded;
 
 bool cellOpen(ivec3 g) {
     if (any(lessThan(g, ivec3(0))) || any(greaterThanEqual(g, gasDims()))) return false;
-    return imageLoad(lightInit, g).a > 0.1;
+    return imageLoad(lightInit, pL(g)).a > 0.1;
 }
 
 bool cellHot(ivec3 g) {
     if (any(lessThan(g, ivec3(0))) || any(greaterThanEqual(g, gasDims()))) return false;
-    return imageLoad(lightInit, g).r > 0.2;
+    return imageLoad(lightInit, pL(g)).r > 0.2;
 }
 
 // True if every open sideways neighbour of g also has rock directly below it
@@ -53,14 +56,14 @@ bool levelWith(ivec3 g, int side) {
 }
 
 void main() {
-    ivec3 g = ivec3(gl_GlobalInvocationID);
+    ivec3 g = ivec3(pc.camPos.xyz) / 4 + ivec3(gl_GlobalInvocationID);  // window gas cell
     if (gl_LocalInvocationIndex == 0u) sharedSeeded = 0u;
     barrier();
 
     uvec4 seed = uvec4(0u);
     if (all(lessThan(g, gasDims())) && cellOpen(g)) {
         float vs = pc.params.y;
-        vec3 w = (vec3(g) * 4.0 + 2.0) * vs;
+        vec3 w = worldPos(vec3(g) * 4.0 + 2.0) * vs;
         vec3 ext = vec3(pc.dims.xyz) * vs;
         if (inToxicZone(w, ext)) {
             if (!cellOpen(g - UP) && levelWith(g, -1)) seed.g = SEED_TOXIC;
@@ -80,8 +83,8 @@ void main() {
     }
     if (all(lessThan(g, gasDims()))) {
         vec4 v = vec4(seed) / 255.0;
-        imageStore(gasA, g, v);
-        imageStore(gasB, g, v);
+        imageStore(gasA, pL(g), v);
+        imageStore(gasB, pL(g), v);
         if (seed.g + seed.b != 0u) sharedSeeded = 1u;
     }
     barrier();
@@ -91,6 +94,6 @@ void main() {
     // opening) and wakes the tile. Waking every seeded tile at once kept most
     // of a 256 m world's gas tiles busy for minutes while it settled.
     if (gl_LocalInvocationIndex == 0u && sharedSeeded != 0u) {
-        imageAtomicOr(coarseOcc, ivec3(gl_WorkGroupID), OCC_GAS);
+        imageAtomicOr(coarseOcc, pC(ivec3(pc.camPos.xyz) / 32 + ivec3(gl_WorkGroupID)), OCC_GAS);
     }
 }

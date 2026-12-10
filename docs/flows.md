@@ -97,9 +97,8 @@ cross, seal off, vent or blow up rather than one vent's puff.
 - Explosive gas is drawn very faintly on purpose (firedamp you hear, smell or sense
   rather than see); toxic gas shows as the green haze.
 
-Gas vents pause above a quarter of `--spring-budget` in awake gas tiles (3000 at the
-default) instead of an eighth, since the zone vents and the pockets they wake add
-awake tiles.
+Gas vents still pause above an eighth of `--spring-budget` in awake gas tiles (1500 at
+the default); with gas settling and vents breathing the 128 x 64 m window stays near 900.
 
 ### Light
 
@@ -122,7 +121,7 @@ are awake. The default is now 12000 (it was 24000): the first RTX 3070 run showe
 128 m world settling at the old budget, about 24,000 awake bricks and 1.6 ms a tick, and
 main's water alone reaches the same count after about 16 s. The active set overshoots the
 budget by up to a third while flows already under way finish. Gas vents also pause above
-a quarter of the budget in awake gas tiles (3000; it was an eighth before the gas zones).
+an eighth of the budget in awake gas tiles (1500).
 
 Light sources (emission and openness) are only refreshed for bricks where a material
 changed that tick. Toxic and explosive gas do not decay, so pockets fill up to the

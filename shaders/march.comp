@@ -66,7 +66,7 @@ uint exposedFaces(ivec3 v) {
     uint faces = 0u;
     for (int i = 0; i < 6; ++i) {
         ivec3 p = v + FACE_DIRS[i];
-        if (inVolume(p) && imageLoad(materialImg, p).r == MAT_AIR) {
+        if (inVolume(p) && imageLoad(materialImg, pV(p)).r == MAT_AIR) {
             faces |= 1u << uint(i);
         }
     }
@@ -92,7 +92,7 @@ float erosionCut(int exposure) { return exposure == 1 ? 0.40 : (exposure == 2 ? 
 
 bool cellSolid(ivec3 v, ivec3 s, uint faces) {
     int e = cellExposure(s, faces);
-    return e == 0 || erosionNoise(v * 3 + s) >= erosionCut(e);
+    return e == 0 || erosionNoise(worldVoxel(v) * 3 + s) >= erosionCut(e);
 }
 
 // Second-level DDA through the 3x3x3 sub-voxels of solid voxel v, from where
@@ -170,18 +170,20 @@ void trace(vec3 ro, vec3 rd, float tStart, inout Hit hit) {
         ivec3 v = clamp(ivec3(floor(pos)), ivec3(0), pc.dims.xyz - 1);
 
         ivec3 c = v >> 5;
-        if ((imageLoad(coarseOcc, c).r & (OCC_SOLID | OCC_WATER)) == 0u) {
+        if ((imageLoad(coarseOcc, pC(c)).r & (OCC_SOLID | OCC_WATER)) == 0u) {
             t = max(boxExit(ro, invDir, vec3(c * 32), vec3(c * 32 + 32)), t + 0.01) + 1e-3;
             continue;
         }
         ivec3 b = v >> 3;
-        if ((imageLoad(brickOcc, b).r & (OCC_SOLID | OCC_WATER)) == 0u) {
+        if ((imageLoad(brickOcc, pB(b)).r & (OCC_SOLID | OCC_WATER)) == 0u) {
             t = max(boxExit(ro, invDir, vec3(b * 8), vec3(b * 8 + 8)), t + 0.01) + 1e-3;
             continue;
         }
 
-        // Voxel DDA inside this brick.
+        // Voxel DDA inside this brick. A brick never straddles the ring's
+        // seam, so its stored position is one offset away from v.
         ivec3 bMin = b * 8;
+        ivec3 stored = pB(b) * 8 - bMin;
         ivec3 bMax = bMin + 7;
         vec3 tMax = (vec3(v) + max(vec3(stepDir), 0.0) - ro) * invDir;
         vec3 tDelta = abs(invDir);
@@ -189,7 +191,7 @@ void trace(vec3 ro, vec3 rd, float tStart, inout Hit hit) {
         int axis = tNear.x > tNear.y ? (tNear.x > tNear.z ? 0 : 2) : (tNear.y > tNear.z ? 1 : 2);
         float tEnter = t;
         for (int s = 0; s < 24; ++s) {
-            uint m = imageLoad(materialImg, v).r;
+            uint m = imageLoad(materialImg, v + stored).r;
             vec3 n = vec3(0.0);
             n[axis] = -float(stepDir[axis]);
             if (m != MAT_AIR) {
@@ -199,7 +201,7 @@ void trace(vec3 ro, vec3 rd, float tStart, inout Hit hit) {
                 hit.material = m;
                 hit.voxel = v;
                 return;
-            } else if (imageLoad(waterA, v).r >= WATER_VISIBLE) {
+            } else if (imageLoad(waterA, v + stored).r >= WATER_VISIBLE) {
                 if (!hit.water) {
                     hit.water = true;
                     hit.waterT = tEnter;
@@ -240,7 +242,7 @@ Hit traceScene(vec3 ro, vec3 rd) {
     for (int k = 0; k < 4; ++k) {
         trace(ro, rd, tStart, hit);
         // Per-voxel jitter of the radius keeps the LOD edge from showing as a clean sphere.
-        if (!hit.solid || k == 3 || hit.t >= microRadius * (0.9 + 0.2 * hash01(hit.voxel))) {
+        if (!hit.solid || k == 3 || hit.t >= microRadius * (0.9 + 0.2 * hash01(worldVoxel(hit.voxel)))) {
             break;
         }
         if (microTrace(ro, rd, invDir, stepDir, hit.voxel, hit.t, hit.normal, hit)) {
@@ -283,8 +285,7 @@ vec3 lavaEmission(ivec3 v, float time) {
 
 vec3 sampleLight(vec3 pos, vec3 n) {
     // pos is in voxel units; the light volume covers the same space at 1/4 resolution.
-    vec3 uvw = (pos + n * 2.5) / vec3(pc.dims.xyz);
-    return texture(lightTex, uvw).rgb;
+    return texture(lightTex, lightUvw(pos + n * 2.5)).rgb;
 }
 
 vec3 headLamp(vec3 pos, vec3 n, vec3 rd, float t) {
@@ -296,7 +297,7 @@ vec3 headLamp(vec3 pos, vec3 n, vec3 rd, float t) {
 }
 
 uint waterAt(ivec3 v) {
-    return (inVolume(v) && imageLoad(materialImg, v).r == MAT_AIR) ? imageLoad(waterA, v).r : 0u;
+    return (inVolume(v) && imageLoad(materialImg, pV(v)).r == MAT_AIR) ? imageLoad(waterA, pV(v)).r : 0u;
 }
 
 // Volumetric gas between the camera and tEnd (voxel units). Skips coarse
@@ -311,19 +312,18 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
     float t = max(span.x, 0.0) + 1e-3;
     vec3 transmit = vec3(1.0);
     vec3 scatter = vec3(0.0);
-    vec3 dimsF = vec3(pc.dims.xyz);
     float lampCone = pc.params.w > 0.5 ? smoothstep(0.82, 0.97, dot(rd, pc.camFwd.xyz)) : 0.0;
     for (int i = 0; i < 128 && t < tStop; ++i) {
         vec3 pos = ro + rd * t;
         ivec3 c = clamp(ivec3(floor(pos)), ivec3(0), pc.dims.xyz - 1) >> 5;
-        if ((imageLoad(coarseOcc, c).r & OCC_GAS) == 0u) {
+        if ((imageLoad(coarseOcc, pC(c)).r & OCC_GAS) == 0u) {
             t = max(boxExit(ro, invDir, vec3(c * 32), vec3(c * 32 + 32)), t + 0.01) + 1e-3;
             continue;
         }
         float dt = max(4.0, t * 0.02);
-        vec4 g = texture(gasTex, (pos + rd * dt * jitter) / dimsF);
+        vec4 g = texture(gasTex, lightUvw(pos + rd * dt * jitter));
         if (g.r + g.g + g.b + g.a > 0.004) {
-            vec3 m = pos * pc.params.y;
+            vec3 m = worldPos(pos) * pc.params.y;
             // Wisps: steam drifts upward, the heavier gases churn slowly.
             float wisp = clamp(0.6 + 0.7 * snoise(m * 0.7 + vec3(0.0, -time * 0.5, time * 0.1)), 0.15, 1.4);
             float sSteam = g.r * 0.22 * wisp;
@@ -333,7 +333,7 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
             vec3 albedo = (sSteam * vec3(0.85, 0.85, 0.88) + sToxic * vec3(0.30, 0.65, 0.12) +
                            sFire * vec3(0.55, 0.50, 0.25)) / max(sigma, 1e-5);
             float metres = t * pc.params.y;
-            vec3 light = texture(lightTex, pos / dimsF).rgb + vec3(0.002) +
+            vec3 light = texture(lightTex, lightUvw(pos)).rgb + vec3(0.002) +
                          vec3(1.0, 0.95, 0.85) * 1.1 * lampCone / (1.0 + 0.2 * metres * metres);
             float a = 1.0 - exp(-sigma * dt);
             vec3 flame = vec3(3.0, 1.0, 0.2) * g.a * g.a * 0.35 * dt;
@@ -350,9 +350,9 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
 // Falling water and side faces get streaks sliding downward; pools get
 // ripples drifting along the flow, estimated from the water-level slope.
 vec2 waterPattern(ivec3 v, vec3 pos, vec3 n, float time) {
-    vec3 m = pos * pc.params.y;  // metres
+    vec3 m = worldPos(pos) * pc.params.y;  // metres
     ivec3 below = v - ivec3(0, 1, 0);
-    bool falling = inVolume(below) && imageLoad(materialImg, below).r == MAT_AIR && waterAt(below) < WATER_CAP - 4u;
+    bool falling = inVolume(below) && imageLoad(materialImg, pV(below)).r == MAT_AIR && waterAt(below) < WATER_CAP - 4u;
     if (falling || abs(n.y) < 0.5) {
         float streak = snoise(vec3(m.x * 2.5, m.y * 0.6 + time * 2.2, m.z * 2.5)) * 0.65 +
                        snoise(vec3(m.x * 6.0, m.y * 1.5 + time * 3.5, m.z * 6.0)) * 0.35;
@@ -470,6 +470,9 @@ void main() {
         // step half a sub-cell inward to land in the surface layer.
         ivec3 cell = hit.micro ? hit.cell : clamp(ivec3(floor(pos * 3.0 - hit.normal * 0.5)), hit.voxel * 3,
                                                   hit.voxel * 3 + 2);
+        // Looks follow the world, not the window: hash world positions.
+        cell += win.origin.xyz * 3;
+        ivec3 lookVoxel = worldVoxel(hit.voxel);
         // Sub-cell detail fades out as one sub-cell shrinks towards a pixel.
         float footprint = hit.t * pixelAngle * 3.0 / max(abs(dot(rd, hit.normal)), 0.25);
         float detail = 1.0 - smoothstep(0.2, 0.6, footprint);
@@ -485,12 +488,12 @@ void main() {
         vec3 lavaLight = sampleLight(pos, hit.normal);
         temperature = 1.0 - exp(-dot(lavaLight, vec3(0.3, 0.6, 0.1)) * 2.0);
         if (isHot(hit.material)) {
-            vec3 e = detail > 0.0 ? mix(lavaEmission(hit.voxel, time), lavaEmission(cell, time), detail)
-                                  : lavaEmission(hit.voxel, time);
+            vec3 e = detail > 0.0 ? mix(lavaEmission(lookVoxel, time), lavaEmission(cell, time), detail)
+                                  : lavaEmission(lookVoxel, time);
             colour = e * mix(1.0, groove, 0.6);
             temperature = 0.85 + 0.15 * clamp(e.g / 1.4, 0.0, 1.0);
         } else {
-            vec3 albedo = materialColour(hit.material, hit.voxel) * cellTint;
+            vec3 albedo = materialColour(hit.material, lookVoxel) * cellTint;
             vec3 light = lavaLight + headLamp(pos, hit.normal, rd, hit.t) + vec3(0.004);
             colour = albedo * light * groove * cavity;
         }

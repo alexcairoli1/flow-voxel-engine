@@ -43,7 +43,7 @@ void main() {
     if (any(greaterThanEqual(b, brickDims()))) {
         return;
     }
-    uint occ = imageLoad(brickOcc, b).r;
+    uint occ = imageLoad(brickOcc, pB(b)).r;
     bool haveWater = (occ & OCC_WATER) != 0u;
     bool isActive = (occ & OCC_SPRING) != 0u || (lastTick(b) & CHANGED_BIT) != 0u ||
                     wokenBy(b + ivec3(1, 0, 0), FACE_NEG_X, haveWater) ||
