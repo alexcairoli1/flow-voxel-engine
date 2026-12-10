@@ -41,8 +41,14 @@ struct Options {
     int frames = 120;
     std::string screenshot;
     float voxelCm = 20.0f;
-    float extentM = 256.0f;
-    float heightM = 128.0f;
+    float extentM = 128.0f;
+    float heightM = 64.0f;
+    int streamChunks = 40;
+    std::string saveFile = "world.fvesave";  // F5 saves here, F9 loads
+    std::string loadPath;                    // load this world at start
+    std::string savePath;                    // headless: save the world at the end
+    // Headless: camera path, frame -> position in metres (linear in between).
+    std::vector<std::array<float, 4>> waypoints;
     uint32_t width = 0;   // 0: 1600x900 window, 2560x1440 headless
     uint32_t height = 0;
     float renderScale = 1.0f;
@@ -71,8 +77,15 @@ void printUsage() {
     std::printf(
         "Usage: fve [options]\n"
         "  --voxel-cm N        voxel size in centimetres (default 20)\n"
-        "  --extent-m N        world size across in metres (default 256)\n"
-        "  --height-m N        world height in metres (default 128)\n"
+        "  --extent-m N        size across of the window of the world kept on the GPU, in metres (default 128);\n"
+        "                      the world itself goes on in every direction and the window follows the camera\n"
+        "  --height-m N        world height in metres (default 64)\n"
+        "  --stream-chunks N   32^3-voxel chunks generated per frame as the window moves (default 40)\n"
+        "  --save-file PATH    where F5 saves the world and F9 loads it from (default world.fvesave)\n"
+        "  --load PATH         start from a saved world\n"
+        "  --save PATH         headless: save the world at the end\n"
+        "  --waypoint F:x,y,z  headless: be at x,y,z metres at frame F, moving in a straight line between\n"
+        "                      waypoints (repeatable); the camera keeps its --camera angles\n"
         "  --width N --height N   window size (default 1600x900) or headless size (default 2560x1440)\n"
         "  --render-scale F    internal resolution scale, e.g. 0.5 (default 1.0)\n"
         "  --light-iters N     light propagation steps per frame while converging (default 8)\n"
@@ -102,7 +115,7 @@ void printUsage() {
         "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill or charge,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
-        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse,\n"
+        "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
         "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
         "Tools:    1 pickaxe, 2 drill, 3 charges; left mouse uses the tool (hold to keep swinging or drilling,\n"
         "          click to place a charge); right mouse or X sets off every charge\n");
@@ -166,6 +179,18 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--voxel-cm") o.voxelCm = float(std::atof(next()));
         else if (a == "--extent-m") o.extentM = float(std::atof(next()));
         else if (a == "--height-m") o.heightM = float(std::atof(next()));
+        else if (a == "--stream-chunks") o.streamChunks = std::atoi(next());
+        else if (a == "--save-file") o.saveFile = next();
+        else if (a == "--load") o.loadPath = next();
+        else if (a == "--save") o.savePath = next();
+        else if (a == "--waypoint") {
+            ScriptEvent ev;
+            if (!parseScript(next(), ScriptEvent::Dig, ev)) {
+                std::fprintf(stderr, "Bad value for --waypoint (want F:x,y,z)\n");
+                std::exit(2);
+            }
+            o.waypoints.push_back({float(ev.frame), ev.position[0], ev.position[1], ev.position[2]});
+        }
         else if (a == "--width") o.width = uint32_t(std::atoi(next()));
         else if (a == "--height") o.height = uint32_t(std::atoi(next()));
         else if (a == "--render-scale") o.renderScale = float(std::atof(next()));
@@ -272,10 +297,32 @@ std::string shaderDirectory() {
 
 void printWorld(const Gpu& gpu, const Engine& engine, const Options& o) {
     std::printf("GPU: %s\n", gpu.deviceName());
-    std::printf("World: %d x %d x %d voxels (%.0f cm, %.0f x %.0f x %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
+    std::printf("Window: %d x %d x %d voxels (%.0f cm, %.0f x %.0f x %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
                 engine.dimX(), engine.dimY(), engine.dimZ(), o.voxelCm, o.extentM, o.heightM, o.extentM,
                 double(engine.voxelCount()) / 1e6, double(engine.gpuBytes()) / (1024.0 * 1024.0));
 }
+
+// The player in a saved world: camera position and angles.
+std::vector<uint8_t> playerBytes(const FlyCamera& cam) {
+    const float v[5] = {cam.x, cam.y, cam.z, cam.yaw, cam.pitch};
+    std::vector<uint8_t> out(sizeof(v));
+    std::memcpy(out.data(), v, sizeof(v));
+    return out;
+}
+void readPlayer(const std::vector<uint8_t>& bytes, FlyCamera& cam) {
+    float v[5];
+    if (bytes.size() < sizeof(v)) return;
+    std::memcpy(v, bytes.data(), sizeof(v));
+    cam.x = v[0];
+    cam.y = v[1];
+    cam.z = v[2];
+    cam.yaw = v[3];
+    cam.pitch = v[4];
+}
+
+// Puts the camera at its start (or the saved player's place) and builds the
+// world around it.
+void startWorld(FlyCamera& cam, Engine& engine, const Options& o);
 
 void placeDefaultCamera(FlyCamera& cam, const Engine& engine, const Options& o) {
     const float vs = engine.voxelSize();
@@ -293,6 +340,44 @@ void placeDefaultCamera(FlyCamera& cam, const Engine& engine, const Options& o) 
     }
 }
 
+void startWorld(FlyCamera& cam, Engine& engine, const Options& o) {
+    placeDefaultCamera(cam, engine, o);
+    if (!o.loadPath.empty()) {
+        std::vector<uint8_t> player;
+        std::string error;
+        if (engine.loadWorld(o.loadPath, player, error)) {
+            readPlayer(player, cam);
+            std::printf("Loaded %s (%zu changed chunks)\n", o.loadPath.c_str(), engine.stats().storedChunks);
+            return;
+        }
+        std::fprintf(stderr, "Could not load: %s\n", error.c_str());
+    }
+    const float vs = engine.voxelSize();
+    const float at[3] = {cam.x / vs, cam.y / vs, cam.z / vs};
+    engine.placeWindow(at);
+    engine.generateWorld();
+}
+
+// Headless camera path: position at this frame from the waypoints.
+bool waypointAt(const Options& o, int frame, float out[3]) {
+    if (o.waypoints.empty()) return false;
+    const auto& w = o.waypoints;
+    if (frame <= int(w.front()[0])) {
+        for (int i = 0; i < 3; ++i) out[i] = w.front()[1 + i];
+        return true;
+    }
+    for (size_t k = 1; k < w.size(); ++k) {
+        if (frame <= int(w[k][0])) {
+            const float span = std::max(1.0f, w[k][0] - w[k - 1][0]);
+            const float t = (float(frame) - w[k - 1][0]) / span;
+            for (int i = 0; i < 3; ++i) out[i] = w[k - 1][1 + i] + (w[k][1 + i] - w[k - 1][1 + i]) * t;
+            return true;
+        }
+    }
+    for (int i = 0; i < 3; ++i) out[i] = w.back()[1 + i];
+    return true;
+}
+
 int runHeadless(const Options& o) {
     Gpu gpu(nullptr, o.validation);
     EngineConfig config;
@@ -306,9 +391,11 @@ int runHeadless(const Options& o) {
     config.lightConvergeSteps = o.lightConverge;
     config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
     config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
+    config.streamChunksPerFrame = o.streamChunks;
     Engine engine(gpu, config);
     printWorld(gpu, engine, o);
-    engine.generateWorld();
+    FlyCamera cam;
+    startWorld(cam, engine, o);
     if (o.listSources) {
         const char* names[] = {"", "", "", "", "inlet", "", "lava vent", "toxic vent", "explosive vent", "seep"};
         const float vs = engine.voxelSize();
@@ -318,8 +405,6 @@ int runHeadless(const Options& o) {
         }
     }
 
-    FlyCamera cam;
-    placeDefaultCamera(cam, engine, o);
     ViewEffects fx;
     fx.microM = o.microM;
     fx.sonarRange = o.sonarRangeM;
@@ -358,6 +443,9 @@ int runHeadless(const Options& o) {
 
     double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
+    double worstGpuFrame = 0.0, worstStream = 0.0, worstWall = 0.0, sumMoveFrames = 0.0;
+    int worstGpuFrameAt = 0, worstWallAt = 0, gpuFramesOver10 = 0, moveFrames = 0;
+    uint32_t lastMoves = 0;
     double settledSim = 0, settledGas = 0, settledLight = 0, settledMarch = 0;
     int settled = 0;
     for (int frame = 0; frame < o.frames; ++frame) {
@@ -369,6 +457,13 @@ int runHeadless(const Options& o) {
             engine.setOverlayText({"HEADLESS TEST", l1});
         }
         const float time = float(frame) / 30.0f;
+        float along[3];
+        if (waypointAt(o, frame, along)) {
+            cam.x = along[0];
+            cam.y = along[1];
+            cam.z = along[2];
+        }
+        const uint64_t frameStart = SDL_GetPerformanceCounter();
         bool held = false, pressed = false;
         for (const ScriptEvent& ev : o.script) {
             if (ev.kind == ScriptEvent::Use && frame >= ev.frame && frame < ev.frame + ev.holdFrames) {
@@ -404,6 +499,26 @@ int runHeadless(const Options& o) {
         engine.collectStats(0);
         const FrameStats& s = engine.stats();
         gasBlasts += s.gasBlasts;
+        // The large-world gate: every frame's GPU time, and the CPU's.
+        const double wallMs = double(SDL_GetPerformanceCounter() - frameStart) * 1000.0 /
+                              double(SDL_GetPerformanceFrequency());
+        if (frame >= 2) {
+            if (s.gpuTotalMs > worstGpuFrame) {
+                worstGpuFrame = s.gpuTotalMs;
+                worstGpuFrameAt = frame;
+            }
+            if (s.gpuTotalMs > 10.0) ++gpuFramesOver10;
+            if (s.streamMs > worstStream) worstStream = s.streamMs;
+            if (s.windowMoves != lastMoves) {
+                sumMoveFrames += s.gpuTotalMs;
+                ++moveFrames;
+                lastMoves = s.windowMoves;
+            }
+            if (wallMs > worstWall) {
+                worstWall = wallMs;
+                worstWallAt = frame;
+            }
+        }
         if (!o.audioWav.empty()) {
             Soundscape::Listener l = listenerOf(cam);
             soundscape.update(engine, tools, l, 1.0f / 30.0f, false);
@@ -458,9 +573,16 @@ int runHeadless(const Options& o) {
         }
         if (frame % 30 == 0 || frame == o.frames - 1) {
             std::printf("frame %4d | liquid %.2f ms (%u bricks, %u lava changes) | gas %.2f ms (%u tiles, %u burning) | "
-                        "light %.2f ms (%s) | march %.2f ms\n",
+                        "light %.2f ms (%s) | march %.2f ms | stream %.2f ms | total %.2f ms\n",
                         frame, s.simMs, s.activeBricks, s.materialChanges, s.gasMs, s.activeGasTiles, s.fireTiles,
-                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.marchMs);
+                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.marchMs,
+                        s.streamMs, s.gpuTotalMs);
+            if (!o.waypoints.empty()) {
+                std::printf("           at %.1f, %.1f, %.1f m | window moved %u times, %u chunks to generate, "
+                            "%zu changed chunks kept (%.1f KB)\n",
+                            cam.x, cam.y, cam.z, s.windowMoves, s.pendingChunks, s.storedChunks,
+                            double(s.storedBytes) / 1024.0);
+            }
         }
     }
     {
@@ -507,6 +629,26 @@ int runHeadless(const Options& o) {
         if (audio::writeWav(o.audioWav.c_str(), wav, 48000)) std::printf("Saved %s\n", o.audioWav.c_str());
     }
     std::printf("Slowest flow tick (liquid + gas, edits included): %.2f ms at frame %d\n", worstTick, worstTickFrame);
+    {
+        const FrameStats& s = engine.stats();
+        std::printf("Slowest frame on the GPU: %.2f ms at frame %d (%d frames over 10 ms); slowest window move %.2f ms; "
+                    "frames that moved the window average %.2f ms\n",
+                    worstGpuFrame, worstGpuFrameAt, gpuFramesOver10, worstStream,
+                    moveFrames > 0 ? sumMoveFrames / moveFrames : 0.0);
+        std::printf("Slowest frame end to end (CPU and GPU, waiting each frame): %.2f ms at frame %d\n", worstWall,
+                    worstWallAt);
+        std::printf("World: window moved %u times, now at %d, %d m; %zu changed chunks kept (%.1f KB)\n",
+                    s.windowMoves, int(engine.windowOrigin()[0] * engine.voxelSize()),
+                    int(engine.windowOrigin()[2] * engine.voxelSize()), s.storedChunks, double(s.storedBytes) / 1024.0);
+    }
+    if (!o.savePath.empty()) {
+        std::string error;
+        if (engine.saveWorld(o.savePath, playerBytes(cam), error)) {
+            std::printf("Saved the world to %s (%zu changed chunks)\n", o.savePath.c_str(), engine.stats().storedChunks);
+        } else {
+            std::fprintf(stderr, "Could not save: %s\n", error.c_str());
+        }
+    }
     if (lastSnapFrame >= 0 && worstCleanFrame > 0) {
         std::printf("Slowest flow tick away from snapshots (30 frames after each skipped): %.2f ms at frame %d\n",
                     worstCleanTick, worstCleanFrame);
@@ -588,12 +730,12 @@ int runWindowed(const Options& o) {
     config.lightConvergeSteps = o.lightConverge;
     config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
     config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
+    config.streamChunksPerFrame = o.streamChunks;
     auto engine = std::make_unique<Engine>(*gpu, config);
     printWorld(*gpu, *engine, o);
-    engine->generateWorld();
 
     FlyCamera cam;
-    placeDefaultCamera(cam, *engine, o);
+    startWorld(cam, *engine, o);
 
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = gpu->commandPool();
@@ -632,6 +774,9 @@ int runWindowed(const Options& o) {
     speaker.open(mixer);
     speaker.setMuted(o.mute);
     bool sonarPinged = false;
+    bool saveRequested = false, loadRequested = false;
+    std::string worldMessage;  // shown on the overlay for a few seconds
+    uint64_t worldMessageUntil = 0;
     bool usePressed = false;
     bool detonatePressed = false;
 
@@ -680,6 +825,8 @@ int runWindowed(const Options& o) {
                     sonarPinged = true;
                 }
                 if (e.key.key == SDLK_F2) speaker.setMuted(!speaker.muted());
+                if (e.key.key == SDLK_F5) saveRequested = true;
+                if (e.key.key == SDLK_F9) loadRequested = true;
                 if (e.key.key == SDLK_F1) {
                     showStats = !showStats;
                     if (!showStats) engine->setOverlayText({});
@@ -724,6 +871,28 @@ int runWindowed(const Options& o) {
         VkSemaphore imageAvailable = imageAvailables[slot];
         VK_CHECK(vkWaitForFences(gpu->device(), 1, &fence, VK_TRUE, UINT64_MAX));
         engine->collectStats(slot);
+
+        if (saveRequested || loadRequested) {
+            // Both wait for the GPU; loading rebuilds the window around the saved player.
+            std::string error;
+            if (saveRequested) {
+                worldMessage = engine->saveWorld(o.saveFile, playerBytes(cam), error)
+                                   ? "SAVED " + std::to_string(engine->stats().storedChunks) + " CHANGED CHUNKS TO " + o.saveFile
+                                   : "SAVE FAILED: " + error;
+            } else {
+                std::vector<uint8_t> player;
+                if (engine->loadWorld(o.saveFile, player, error)) {
+                    readPlayer(player, cam);
+                    tools.clearCharges();
+                    worldMessage = "LOADED " + o.saveFile;
+                } else {
+                    worldMessage = "LOAD FAILED: " + error;
+                }
+            }
+            std::printf("%s\n", worldMessage.c_str());
+            worldMessageUntil = now + freq * 4;
+            saveRequested = loadRequested = false;
+        }
 
         {
             const double nowSeconds = double(now - start) / double(freq);
@@ -849,7 +1018,15 @@ int runWindowed(const Options& o) {
                 }
                 std::snprintf(l5, sizeof(l5), "TOOL %s   AIM %s   CHARGES %zu   1 PICK  2 DRILL  3 CHARGE  LMB USE  RMB/X DETONATE",
                               tools.toolName(), aim, tools.chargeCount());
-                engine->setOverlayText({l1, l2, l3, l4, l5});
+                char l6[128];
+                if (now < worldMessageUntil) {
+                    std::snprintf(l6, sizeof(l6), "%s", worldMessage.c_str());
+                } else {
+                    std::snprintf(l6, sizeof(l6), "AT %.0f %.0f %.0f M   WINDOW MOVES %u (%.2f MS)   CHANGED CHUNKS %zu (%.0f KB)   F5 SAVE  F9 LOAD",
+                                  cam.x, cam.y, cam.z, s.windowMoves, s.streamMs, s.storedChunks,
+                                  double(s.storedBytes) / 1024.0);
+                }
+                engine->setOverlayText({l1, l2, l3, l4, l5, l6});
             }
             timer.resetWindow();
             lastTitle = now;

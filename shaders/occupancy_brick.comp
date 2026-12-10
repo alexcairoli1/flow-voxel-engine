@@ -2,18 +2,23 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// One invocation per 8x8x8 brick: records whether it holds any solid voxel,
-// any liquid (water or lava), or a source. Run once after generation (and later after edits).
+// One invocation per 8x8x8 brick of a freshly generated box (window voxels
+// pc.camPos.xyz, size pc.camFwd.xyz): records whether it holds any solid
+// voxel, any liquid (water or lava), or a source. Bricks holding liquid are
+// woken for the next flow tick (it settles, then they sleep); the rest start
+// asleep.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
 layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
 layout(binding = 3, r8ui) uniform writeonly uimage3D brickOcc;
+layout(binding = 9, std430) buffer Changed { uint changed[]; };
 
 void main() {
-    ivec3 b = ivec3(gl_GlobalInvocationID);
-    if (any(greaterThanEqual(b, brickDims()))) {
+    ivec3 b = ivec3(pc.camPos.xyz) / 8 + ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(ivec3(gl_GlobalInvocationID), ivec3(pc.camFwd.xyz) / 8)) ||
+        any(greaterThanEqual(b, brickDims()))) {
         return;
     }
     uint flags = 0u;
@@ -22,12 +27,16 @@ void main() {
         for (int y = 0; y < 8; ++y) {
             for (int x = 0; x < 8; ++x) {
                 ivec3 p = base + ivec3(x, y, z);
-                uint m = imageLoad(materialImg, p).r;
+                uint m = imageLoad(materialImg, pV(p)).r;
                 if (m != MAT_AIR) flags |= OCC_SOLID;
                 if (isSource(m)) flags |= OCC_SPRING;
-                if (imageLoad(waterA, p).r != 0u) flags |= OCC_WATER;
+                if (imageLoad(waterA, pV(p)).r != 0u) flags |= OCC_WATER;
             }
         }
     }
-    imageStore(brickOcc, b, uvec4(flags));
+    imageStore(brickOcc, pB(b), uvec4(flags));
+    uint total = uint(brickDims().x * brickDims().y * brickDims().z);
+    uint wake = (flags & OCC_WATER) != 0u ? (CHANGED_BIT | 63u) : 0u;
+    changed[brickIndex(b)] = wake;
+    changed[total + brickIndex(b)] = wake;
 }

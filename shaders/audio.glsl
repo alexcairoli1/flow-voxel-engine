@@ -24,10 +24,7 @@ const int AUDIO_WINDOW = 13;     // coarse cells across around the listener (83 
 
 layout(binding = 20, std430) buffer AudioGrid { uint audioGrid[]; };
 
-uint audioCell(ivec3 c) {
-    ivec3 d = pc.dims.xyz / 32;
-    return uint(c.x + d.x * (c.y + d.y * c.z)) * AUD_STRIDE;
-}
+uint audioCell(ivec3 c) { return coarseIndex(c) * AUD_STRIDE; }
 
 // Adds one workgroup's activity: values per channel 0..5 and where in the
 // cell it happened (voxel position).

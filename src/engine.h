@@ -3,13 +3,21 @@
 #include "gpu.h"
 
 #include <array>
+#include <cstdint>
+#include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct EngineConfig {
     float voxelSize = 0.2f;   // metres per voxel
-    float extent = 256.0f;    // world size in metres across (x and z)
-    float height = 128.0f;    // world size in metres vertically (y)
+    // The GPU volume is a window onto an endless world (in x and z) that
+    // follows the camera: extent is its size across, height the world's.
+    float extent = 128.0f;    // window size in metres across (x and z)
+    float height = 64.0f;     // world height in metres (y)
+    // Chunks (32^3 voxels) generated per frame as the window moves; the
+    // rest of a newly uncovered slab follows on the next frames.
+    int streamChunksPerFrame = 40;
     uint32_t renderWidth = 1920;
     uint32_t renderHeight = 1080;
     std::string shaderDir;
@@ -30,6 +38,8 @@ struct EngineConfig {
     float exposure = 1.2f;
 };
 
+// Every position the engine takes or gives is in world voxels (metres divided
+// by the voxel size); the engine turns them into window positions itself.
 struct CameraState {
     float position[3];  // voxel units
     float forward[3];
@@ -56,6 +66,7 @@ struct FrameStats {
     double lightMs = 0.0;
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
+    double streamMs = 0.0;  // moving the window and generating new ground, this frame
     uint32_t activeBricks = 0;     // liquid bricks awake last tick
     uint32_t activeGasTiles = 0;   // gas tiles awake last tick
     uint32_t materialChanges = 0;  // bricks where lava moved, cooled or crusted last tick
@@ -65,6 +76,13 @@ struct FrameStats {
     bool lightWindow = false;      // light updating around the camera
     int simTicks = 0;
     int lightStepsLeft = 0;  // 0 once the light volume has converged
+    // Streaming: how often the window moved, chunks still to generate, and
+    // what the world keeps of the places the player changed.
+    uint32_t windowMoves = 0;
+    uint32_t pendingChunks = 0;
+    size_t storedChunks = 0;
+    size_t storedBytes = 0;
+    uint32_t chunksSavedLastMove = 0;
 };
 
 // A change to the terrain, carried out on the GPU at the start of the next
@@ -137,7 +155,20 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
+    // Centres the window on a world position (voxels). Call before
+    // generateWorld; afterwards the window follows the camera by itself.
+    void placeWindow(const float worldVoxel[3]);
+    // Fills the whole window: generated, with the chunks the world keeps
+    // (changed by the player or the flows) put back.
     void generateWorld();
+    // World voxel at the window's corner.
+    const int* windowOrigin() const { return origin_; }
+
+    // Saves the world (every changed chunk, the window's place, and extra
+    // bytes for the game, such as the player) and loads it back; loading
+    // regenerates the window. False with a message on failure.
+    bool saveWorld(const std::string& path, const std::vector<uint8_t>& extra, std::string& error);
+    bool loadWorld(const std::string& path, std::vector<uint8_t>& extra, std::string& error);
     void resizeOutput(uint32_t width, uint32_t height);
 
     // Records one frame. Leaves the output image in TRANSFER_SRC layout.
@@ -220,10 +251,11 @@ private:
         March,
         Overlay,
         AudioProbe,
+        ChunkIO,
         PassCount
     };
 
-    static constexpr uint32_t kOverlayLines = 5;
+    static constexpr uint32_t kOverlayLines = 6;
     static constexpr uint32_t kOverlayLineLength = 96;
 
     struct PushConstants {
@@ -253,6 +285,36 @@ private:
     void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
+    // --- Streaming -----------------------------------------------------------
+    // A box of chunks in world coarse cells (32 voxels).
+    struct ChunkBox {
+        int cell[3];
+        int size[3];
+    };
+    struct LightJob {
+        int voxel[3];  // world voxel of the first light cell
+        int size[3];   // light cells
+        int stepsLeft;
+    };
+    void writeWindowUbo(VkCommandBuffer cmd);
+    // Moves the window one chunk toward the camera if it has drifted from
+    // the middle: packs the changed chunks leaving it, then fills the strip
+    // coming in with rock and queues its generation.
+    void streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]);
+    // Generates queued boxes, up to the per-frame budget (all of them when
+    // all is set). Stored chunks go through the slot's upload area.
+    void generatePending(VkCommandBuffer cmd, uint32_t slot, bool all);
+    void fillRock(VkCommandBuffer cmd, const int voxel[3], const int size[3]);
+    // Packs the changed chunks of a window box into the slot's pack area.
+    void recordPack(VkCommandBuffer cmd, uint32_t slot, const int voxel[3], const int size[3]);
+    // Stores what the slot's last pack found.
+    void collectPack(uint32_t slot);
+    VkDeviceSize packAreaWords() const;
+    VkDeviceSize uploadAreaWords() const;
+    VkDeviceSize slotAreaBase(uint32_t slot) const;
+    static uint64_t chunkKey(int x, int y, int z);
+    int physical(int logical, int axis, int scale) const;  // window cell -> stored cell
+    void updateStreamStats();
     Gpu& gpu_;
     EngineConfig config_;
     int dims_[3]{};
@@ -270,6 +332,21 @@ private:
     GpuImage lightA_, lightB_, lightInit_, output_;
     GpuImage gasA_, gasB_, gasEmit_;
     GpuBuffer audioGrid_, audioProbe_;
+    GpuBuffer windowUbo_, chunkIo_, dirty_;
+    int origin_[3] = {0, 0, 0};  // world voxel of window (0, 0, 0); multiples of 32, y 0
+    int ring_[3] = {0, 0, 0};    // where window (0, 0, 0) is stored in the images
+    int slotOrigin_[kFramesInFlight][3] = {};  // origin_ of the frame recorded in each slot
+    bool packPending_[kFramesInFlight]{};
+    int packOrigin_[kFramesInFlight][3] = {};
+    uint32_t packCapacity_ = 0;    // chunks per pack area (one slab of the window)
+    uint32_t uploadCapacity_ = 0;  // chunks per upload area
+    std::deque<ChunkBox> pending_;
+    std::vector<LightJob> lightJobs_;
+    // Chunks that differ from the generator, compressed: world chunk -> bytes.
+    std::unordered_map<uint64_t, std::vector<uint8_t>> store_;
+    size_t storeBytes_ = 0;
+    uint32_t windowMoves_ = 0;
+    uint32_t lastPackCount_ = 0;
     std::vector<AudioQuery> audioQueries_;
     std::vector<int> probedAudio_[kFramesInFlight];
     bool probeRecorded_[kFramesInFlight]{};

@@ -38,7 +38,7 @@ const uint RAY_FREE = 255u;
 
 bool solidAt(ivec3 v) {
     if (!inVolume(v)) return true;
-    uint m = imageLoad(materialImg, v).r;
+    uint m = imageLoad(materialImg, pV(v)).r;
     return m != MAT_AIR;
 }
 
@@ -62,7 +62,7 @@ float walk(vec3 a, vec3 dir, float maxT, int mode, out uint hitMat, out bool hit
         // Skip empty bricks quickly.
         if (inVolume(v)) {
             ivec3 b = v >> 3;
-            uint occ = imageLoad(brickOcc, b).r;
+            uint occ = imageLoad(brickOcc, pB(b)).r;
             if ((occ & (OCC_SOLID | OCC_WATER)) == 0u) {
                 vec3 lo = vec3(b * 8), hi = lo + 8.0;
                 vec3 t0 = (lo - a) * inv, t1 = (hi - a) * inv;
@@ -82,13 +82,13 @@ float walk(vec3 a, vec3 dir, float maxT, int mode, out uint hitMat, out bool hit
             }
             break;
         }
-        uint m = imageLoad(materialImg, v).r;
+        uint m = imageLoad(materialImg, pV(v)).r;
         if (mode == 1) {
             if (m != MAT_AIR) {
                 hitMat = m;
                 return t;
             }
-            if (imageLoad(waterA, v).r >= 128u) {
+            if (imageLoad(waterA, pV(v)).r >= 128u) {
                 hitMat = MAT_AIR;
                 hitWater = true;
                 return t;

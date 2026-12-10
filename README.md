@@ -4,7 +4,7 @@ A voxel engine for an underground mining game where flow simulation is the core 
 
 Plan: [Flow-Physics Voxel Engine: Initial Plan](https://claude.ai/artifact/Gk5b7v5RAaEu7iyTNoMhKM)
 
-## Status: sound
+## Status: large world
 
 Phase 0 passed: a generated cave lit only by lava, with water flowing, renders far above 120 fps at 1440p on an RTX 3070 laptop. See [docs/phase0.md](docs/phase0.md) for how it is built, how to measure it, and the controls, and [docs/micro-voxel-sonar.md](docs/micro-voxel-sonar.md) for the look and the sonar.
 
@@ -12,7 +12,9 @@ Flows: lava flows and cools to basalt, water boils to steam on lava, toxic gas s
 
 Digging and explosives: a pickaxe, a drill and charges change the cave, and the flows follow the new space; burning gas blows out rock and sets off charges. See [docs/digging.md](docs/digging.md).
 
-Now: sound. Every sound is synthesised from the simulation: you hear water, lava, steam, vents and fire where they are, muffled by the rock in between, with reverb worked out from the shape of the space around you; tools, blasts, lit charges, drips and the rock settling as one-shots. F2 mutes. See [docs/sound.md](docs/sound.md).
+Sound: Every sound is synthesised from the simulation: you hear water, lava, steam, vents and fire where they are, muffled by the rock in between, with reverb worked out from the shape of the space around you; tools, blasts, lit charges, drips and the rock settling as one-shots. F2 mutes. See [docs/sound.md](docs/sound.md).
+
+Now: a large world. The world goes on in every direction; the GPU keeps a 128 m window of it that follows the camera, new ground is generated as you go, and what you (and the flows) changed is kept when you leave and comes back when you return. F5 saves the world, F9 loads it. See [docs/streaming.md](docs/streaming.md).
 
 ## Stack
 
