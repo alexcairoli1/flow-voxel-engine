@@ -514,8 +514,7 @@ void Engine::fillRock(VkCommandBuffer cmd, const int voxel[3], const int size[3]
              groups(uint32_t(size[2]), 8));
     computeBarrier(cmd);
     pc.misc[0] = 0;
-    dispatch(cmd, OccBrick, pc, groups(uint32_t(size[0] / 8), 4), groups(uint32_t(size[1] / 8), 4),
-             groups(uint32_t(size[2] / 8), 4));
+    dispatch(cmd, OccBrick, pc, uint32_t(size[0] / 8), uint32_t(size[1] / 8), uint32_t(size[2] / 8));
     computeBarrier(cmd);
     dispatch(cmd, OccCoarse, pc, groups(uint32_t(size[0] / 32), 4), groups(uint32_t(size[1] / 32), 4),
              groups(uint32_t(size[2] / 32), 4));
@@ -565,12 +564,12 @@ void Engine::collectPack(uint32_t slot) {
     lastPackCount_ = n;
 }
 
-void Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]) {
+bool Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]) {
     // Keep the camera within a chunk of the middle; move one chunk a frame.
     float off[3] = {};
     for (int a : {0, 2}) off[a] = cameraWorld[a] - (float(origin_[a]) + float(dims_[a]) * 0.5f);
     const int axis = std::abs(off[0]) >= std::abs(off[2]) ? 0 : 2;
-    if (std::abs(off[axis]) <= float(kChunk)) return;
+    if (std::abs(off[axis]) <= float(kChunk)) return false;
     const int dir = off[axis] > 0.0f ? 1 : -1;
     collectPack(slot);  // the caller waited for this slot, so its last pack is in
 
@@ -602,6 +601,7 @@ void Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float camera
         pending_.push_back(b);
     }
     ++windowMoves_;
+    return true;
 }
 
 void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
@@ -686,8 +686,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
             pc.camPos[i] = float(b.voxel[i]);
             pc.camFwd[i] = float(b.size[i]);
         }
-        dispatch(cmd, OccBrick, pc, groups(uint32_t(b.size[0] / 8), 4), groups(uint32_t(b.size[1] / 8), 4),
-                 groups(uint32_t(b.size[2] / 8), 4));
+        dispatch(cmd, OccBrick, pc, uint32_t(b.size[0] / 8), uint32_t(b.size[1] / 8), uint32_t(b.size[2] / 8));
     }
     computeBarrier(cmd);
     for (const Box& b : boxes) {
@@ -999,8 +998,9 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     // box a frame. From here on positions go to the GPU in window voxels.
     const auto cpuStart = std::chrono::steady_clock::now();
     collectPack(slot);
-    streamWindow(cmd, slot, worldCamera.position);
-    generatePending(cmd, slot, false);
+    // A frame that moves the window packs, fills and queues; generation
+    // waits for the next frame so the two costs don't stack.
+    if (!streamWindow(cmd, slot, worldCamera.position)) generatePending(cmd, slot, false);
     stats_.streamCpuMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart).count();
     for (int i = 0; i < 3; ++i) slotOrigin_[slot][i] = origin_[i];

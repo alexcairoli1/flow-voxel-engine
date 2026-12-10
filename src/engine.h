@@ -300,8 +300,8 @@ private:
     void writeWindowUbo(VkCommandBuffer cmd);
     // Moves the window one chunk toward the camera if it has drifted from
     // the middle: packs the changed chunks leaving it, then fills the strip
-    // coming in with rock and queues its generation.
-    void streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]);
+    // coming in with rock and queues its generation. Returns true if it moved.
+    bool streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]);  // true if it moved
     // Generates queued boxes, up to the per-frame budget (all of them when
     // all is set). Stored chunks go through the slot's upload area.
     void generatePending(VkCommandBuffer cmd, uint32_t slot, bool all);
