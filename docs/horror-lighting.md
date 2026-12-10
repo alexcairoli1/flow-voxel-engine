@@ -48,11 +48,16 @@ haze, are darker. The sonar's thermal view still reads the unsteepened light.
   together near the camera, jittered per pixel and frame. Each 2x2 block of
   pixels shares one ray: each of its four invocations takes two samples, and
   each pixel adds up the quarters in front of its own surface.
-- **Motes** (`applyMotes`): a 0.6 m grid out to 6 m; a cell holds a speck
-  (45%) that sways and sinks slowly. Specks light up only where a beam or lava
-  glow reaches them, at least about a pixel wide, dimmer when smaller.
+- **Motes** (`applyMotes`): a 0.75 m grid out to 5 m; a cell holds a speck
+  (70%) that sways and sinks slowly. Specks light up only where a beam or lava
+  glow reaches them, at least about a pixel wide, dimmer when smaller. Rays
+  with no lamp cone or lava glow 2 to 4 m out skip the grid walk.
 
 ## Costs
 
-See the PR for RTX 3070 numbers. On the cloud's software Vulkan the march
-roughly doubles with horror lighting on; the dust is most of it.
+RTX 3070 at 1440p (PR 16 and its follow-up): the shadowed lamps and the
+darkness cost nothing measurable; with dust and motes off the march matches
+the old lighting. In the first version motes cost about 1 ms of march in a
+hall or driving, dust about 0.6 ms; the follow-up halves the dust samples and
+gates and shrinks the mote walk. `--no-dust` and `--no-motes` leave them out
+for measuring.

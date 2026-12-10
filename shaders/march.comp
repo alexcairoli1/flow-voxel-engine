@@ -549,10 +549,31 @@ void applyDust(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout 
 // the camera (out to MOTE_RANGE_M), each a tiny bright point lit by the spots
 // and the lava glow. Walks a 0.6 m grid along the ray; each cell holds one
 // mote or none, swaying inside the cell and sinking slowly.
-const float MOTE_RANGE_M = 6.0;
-const float MOTE_CELL_M = 0.6;
+const float MOTE_RANGE_M = 5.0;
+const float MOTE_CELL_M = 0.75;
+
+// Whether anything could light a mote on this ray: a point a few metres out
+// inside a spot's cone, or lava glow there. Most of the screen is dark, and
+// there the grid walk is skipped.
+bool motesLit(vec3 ro, vec3 rd, float distT) {
+    float vs = pc.params.y;
+    uint count = min(spotInfo.x, MAX_SPOTS);
+    for (int k = 1; k <= 2; ++k) {
+        vec3 p = ro + rd * min(distT, float(k) * 2.0 / vs);
+        for (uint i = 0u; i < count; ++i) {
+            Spot s = spotCache[i];
+            vec3 l = p - s.pos;
+            float dist = length(l);
+            if (dist < s.range && dot(l, s.dir) > s.cosOuter * dist) return true;
+        }
+        vec3 lava = caveLight(texture(lightTex, lightUvw(p)).rgb);
+        if (lava.r + lava.g + lava.b > 0.03) return true;
+    }
+    return false;
+}
 
 void applyMotes(vec3 ro, vec3 rd, float distT, float time, float pixelAngle, inout vec3 colour) {
+    if (!motesLit(ro, rd, distT)) return;
     float vs = pc.params.y;
     float cellV = MOTE_CELL_M / vs;  // cell size, voxels
     float tEnd = min(distT, MOTE_RANGE_M / vs);
@@ -566,11 +587,11 @@ void applyMotes(vec3 ro, vec3 rd, float distT, float time, float pixelAngle, ino
     float tCellEnd = tEnd / cellV;
     float t = 0.0;
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < 22 && t < tCellEnd; ++i) {
+    for (int i = 0; i < 16 && t < tCellEnd; ++i) {
         // One hash per cell: presence, then three bytes for the position.
         uint hh = hash3(uvec3(c + ivec3(0, 0, 7919)));
         float h = float(hh & 255u) / 256.0;
-        if (h < 0.45) {
+        if (h < 0.7) {
             vec3 r = vec3(uvec3(hh >> 8u, hh >> 16u, hh >> 24u) & 255u) / 256.0;
             float ph = h * 40.0;
             vec3 sway = vec3(sin(time * 0.37 + ph), sin(time * 0.23 + ph * 1.7), sin(time * 0.31 + ph * 2.3)) * 0.18;
