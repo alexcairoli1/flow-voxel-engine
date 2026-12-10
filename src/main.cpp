@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "camera.h"
+#include "crash_report.h"
 #include "engine.h"
 #include "frame_timer.h"
 #include "gpu.h"
@@ -1059,6 +1060,7 @@ int runWindowed(const Options& o) {
 } // namespace
 
 int main(int argc, char** argv) {
+    installCrashReporter();
     const Options options = parseOptions(argc, argv);
     if (!SDL_Init(options.headless ? 0 : SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());

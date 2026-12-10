@@ -22,6 +22,7 @@ add_executable(fve
     src/tools.cpp
     src/audio.cpp
     src/soundscape.cpp
+    src/crash_report.cpp
 )
 
 target_include_directories(fve PRIVATE src)
@@ -33,7 +34,10 @@ if(FVE_PROFILE AND Tracy_FOUND)
 endif()
 
 if(MSVC)
-    target_compile_options(fve PRIVATE /W4 /permissive-)
+    target_compile_options(fve PRIVATE /W4 /permissive- /Zi)
+    # Symbols in Release too, so a crash report can name functions and lines.
+    target_link_options(fve PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+    target_link_libraries(fve PRIVATE dbghelp)
 else()
     target_compile_options(fve PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 endif()
