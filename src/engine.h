@@ -57,6 +57,9 @@ struct CameraState {
     float sonarRadius;
     float sonarRange;
     bool gasFog;  // draw gas as volumetric fog
+    // The sonar wave shows caves, water, lava and gas behind the rock it
+    // passes through (see march.comp, applySonarXray).
+    bool sonarXray;
 };
 
 // GPU-side times for the last completed frame, in milliseconds.
@@ -67,6 +70,11 @@ struct FrameStats {
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
     double streamCpuMs = 0.0;
+    // GPU ms of the steps of the last timed flow tick: edits (with the list
+    // resets), liquid list, reset of the changed flags, liquid sim, gas list,
+    // gas pass 0, gas pass 1.
+    static constexpr int kFlowParts = 7;
+    double flowParts[kFlowParts] = {};
     std::string streamParts;  // GPU ms of each streaming step this frame, e.g. "pack 0.20 fill 1.10"
   // CPU time recording the streaming (packing, compressing, queueing)
     double streamMs = 0.0;  // moving the window and generating new ground, this frame
@@ -392,6 +400,10 @@ private:
     // Finer timestamps inside the streaming work, to split a slow move.
     static constexpr uint32_t kDetailStamps = 16;
     VkQueryPool detailPool_ = VK_NULL_HANDLE;
+    // Timestamps between the steps of the frame's last flow tick.
+    static constexpr uint32_t kFlowStamps = FrameStats::kFlowParts + 1;
+    VkQueryPool flowPool_ = VK_NULL_HANDLE;
+    bool flowStamped_[kFramesInFlight]{};
     uint32_t detailSlot_ = 0;
     bool detailOn_ = false;  // only inside recordFrame's streaming step
     uint32_t detailCount_[kFramesInFlight]{};
@@ -449,7 +461,14 @@ private:
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
-    VkDescriptorSet descriptorSet_ = VK_NULL_HANDLE;
+    // Two descriptor sets that differ only in the water images: in set i,
+    // binding 1 (the current water, read by every pass) is waterA_ for i = 0
+    // and waterB_ for i = 1, and binding 2 is the other. Each flow tick reads
+    // the current image and writes the other in one pass, then flips
+    // waterCur_, so the images trade roles instead of being copied.
+    VkDescriptorSet descriptorSets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint32_t waterCur_ = 0;
+    VkDescriptorSet currentSet() const { return descriptorSets_[waterCur_]; }
     std::array<VkPipeline, PassCount> pipelines_{};
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
     double timestampPeriodNs_ = 1.0;

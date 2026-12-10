@@ -4,16 +4,26 @@
 #include "reactions.glsl"
 #include "audio.glsl"
 
-// Cellular liquids (water and lava), one workgroup per active 8x8x8 brick.
+// Cellular liquids (water and lava), one workgroup per active 8x8x8 brick,
+// one dispatch per tick.
 //
 // Water and lava share the fluid images: a cell's amount is water when its
 // material is AIR and lava when it is LAVA, so a cell never holds both.
 //
 // Every move is computed as a flow between a PAIR of cells from the old state
-// only, and both cells of the pair compute the same number. That makes each
-// pass conservative and race-free without atomics:
-//   pass 0 (vertical):   waterA -> waterB, liquid falls into the cell below.
-//   pass 1 (horizontal): waterB -> waterA, liquid levels out sideways.
+// only, and both cells of the pair compute the same number. That keeps each
+// step conservative and race-free without atomics. A tick has two steps:
+//   vertical:   liquid falls into the cell below;
+//   horizontal: liquid levels out sideways, from the vertical step's result.
+// Both run in this one dispatch. The workgroup loads a 12^3 tile (the brick
+// and two cells around it) of the current state (binding 1), runs the
+// vertical step for the brick and one cell around it into a 10^3 tile, then
+// the horizontal step for the brick from that, and writes the result to the
+// other water image (binding 2). The engine then swaps the two images' roles
+// (two descriptor sets), so no pass copies water. The ring of cells around
+// the brick is computed by both bricks that read it, the same way, so
+// neighbours agree. A brick that sleeps has had a tick with nothing moving,
+// so both images hold the same values there.
 //
 // Reactions (rates in reactions.glsl):
 //   - water touching lava, magma or a lava vent boils off and makes steam;
@@ -25,21 +35,21 @@
 //     pc.dims.w are awake (water sources ease off before that).
 // Steam and vent gas go to the gas grid through gasEmit and wake its tile.
 //
-// Material changes (air <-> lava, lava -> basalt) are written in place. A
-// neighbouring brick may read the old or the new material in the same pass,
-// which can lose or duplicate a little liquid at a lava front. Accepted: the
-// front is where liquid is being destroyed anyway.
+// Material changes (air <-> lava, lava -> basalt) are written in place at
+// the end. A neighbouring brick may load the old or the new material, which
+// can lose or duplicate a little liquid at a lava front. Accepted: the front
+// is where liquid is being destroyed anyway.
 //
-// Pass 1 also refreshes the brick's occupancy flags and, when a material
-// changed this tick, the two light-volume sources (emission and openness) of
-// the 2x2x2 light cells it covers, so lava that moves lights its new
-// surroundings and gas sees new walls.
+// The brick's occupancy flags are refreshed and, when a material changed this
+// tick, the two light-volume sources (emission and openness) of the 2x2x2
+// light cells it covers, so lava that moves lights its new surroundings and
+// gas sees new walls.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
 layout(binding = 0, r8ui) uniform uimage3D materialImg;
-layout(binding = 1, r8ui) uniform uimage3D waterA;
-layout(binding = 2, r8ui) uniform uimage3D waterB;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterCur;    // this tick's state
+layout(binding = 2, r8ui) uniform writeonly uimage3D waterNext;  // next tick's
 layout(binding = 3, r8ui) uniform uimage3D brickOcc;
 layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
 layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
@@ -75,8 +85,15 @@ uint waterSourceScale() {
 }
 bool ventsOn() { return sourcesOn() && gasAwake < uint(pc.dims.w) / 8u; }
 
+// Source tile: the current state of the brick and two cells around it
+// (coordinates 0..11, the brick is 2..9). Step tile: the vertical step's
+// result for the brick and one cell around it (0..9, the brick is 1..8).
+// Both hold (material << 8) | amount.
+const int SRC = 12;
 const int TILE = 10;
-shared uint tile[TILE * TILE * TILE];  // (material << 8) | amount
+shared uint src[SRC * SRC * SRC];
+shared uint tile[TILE * TILE * TILE];
+shared uint sharedWet;  // the source tile holds liquid or a source
 shared uint sharedActivity;
 shared uint sharedAnyLiquid;
 shared uint sharedAnySolid;
@@ -90,6 +107,17 @@ shared uint sharedAir[8];
 shared uint sharedBeacon[8];
 
 int tileIndex(ivec3 t) { return t.x + TILE * (t.y + TILE * t.z); }
+int srcIndex(ivec3 s) { return s.x + SRC * (s.y + SRC * s.z); }
+
+// The vertical step reads the source tile (s: 0..11).
+uint matS(ivec3 s) { return src[srcIndex(s)] >> 8; }
+uint amtS(ivec3 s) { return src[srcIndex(s)] & 0xffu; }
+bool openS(ivec3 s) { return matS(s) == MAT_AIR; }
+uint waterS(ivec3 s) { return openS(s) ? amtS(s) : 0u; }
+bool lavaOpenS(ivec3 s) { return matS(s) == MAT_LAVA || (matS(s) == MAT_AIR && amtS(s) == 0u); }
+uint lavaS(ivec3 s) { return matS(s) == MAT_LAVA ? amtS(s) : 0u; }
+
+// The horizontal step reads the step tile (t: 0..9).
 
 // t is a tile coordinate: 0..9 on each axis, the brick itself is 1..8.
 uint mat(ivec3 t) { return tile[tileIndex(t)] >> 8; }
@@ -111,14 +139,14 @@ bool chance(ivec3 p, uint salt, uint n) {
 
 bool touchesHot(ivec3 t) {
     for (int i = 0; i < 6; ++i) {
-        if (isHot(mat(t + FACES6[i]))) return true;
+        if (isHot(matS(t + FACES6[i]))) return true;
     }
     return false;
 }
 
 bool touchesWater(ivec3 t) {
     for (int i = 0; i < 6; ++i) {
-        if (water(t + FACES6[i]) >= QUENCH_MIN_WATER) return true;
+        if (waterS(t + FACES6[i]) >= QUENCH_MIN_WATER) return true;
     }
     return false;
 }
@@ -127,17 +155,17 @@ bool touchesWater(ivec3 t) {
 // spread into it. Such films can never move again, so they dry out instead of
 // sitting in a brick forever. Lake edges next to deeper water are kept.
 bool isolatedFilm(ivec3 t) {
-    uint w = water(t);
+    uint w = waterS(t);
     if (w == 0u || w >= WATER_MIN_SPREAD) return false;
     for (int i = 0; i < 4; ++i) {
-        if (water(t + SIDES[i]) >= WATER_MIN_SPREAD) return false;
+        if (waterS(t + SIDES[i]) >= WATER_MIN_SPREAD) return false;
     }
     return true;
 }
 
 bool isolatedLava(ivec3 t) {
     for (int i = 0; i < 4; ++i) {
-        if (lava(t + SIDES[i]) >= LAVA_MIN_SPREAD) return false;
+        if (lavaS(t + SIDES[i]) >= LAVA_MIN_SPREAD) return false;
     }
     return true;
 }
@@ -145,15 +173,15 @@ bool isolatedLava(ivec3 t) {
 // Water from an upper cell into the cell below it.
 uint waterFall(ivec3 upper) {
     ivec3 lower = upper - UP;
-    if (!open(upper) || !open(lower)) return 0u;
-    return min(water(upper), WATER_CAP - water(lower));
+    if (!openS(upper) || !openS(lower)) return 0u;
+    return min(waterS(upper), WATER_CAP - waterS(lower));
 }
 
 // Lava from an upper cell into the cell below (lava or empty air).
 uint lavaFall(ivec3 upper) {
     ivec3 lower = upper - UP;
-    if (mat(upper) != MAT_LAVA || !lavaOpen(lower)) return 0u;
-    return min(min(amt(upper), WATER_CAP - lava(lower)), LAVA_FALL_RATE);
+    if (matS(upper) != MAT_LAVA || !lavaOpenS(lower)) return 0u;
+    return min(min(amtS(upper), WATER_CAP - lavaS(lower)), LAVA_FALL_RATE);
 }
 
 // A cell can spread sideways if it rests on something. Needs t.y >= 1.
@@ -207,13 +235,97 @@ uint gasAmount(ivec3 voxel, int channel) {
     return uint(imageLoad(gasA, pL(voxel >> 2))[channel] * 255.0 + 0.5);
 }
 
+struct Step {
+    uint mat;    // material after the step
+    uint amount; // liquid after the step
+    uint steam;  // water boiled off or lost to basalt
+    bool moved;
+};
+
+// The vertical step for one cell: s in the source tile, p its window voxel.
+Step vertical(ivec3 s, ivec3 p) {
+    const uint m = matS(s);
+    const uint before = amtS(s);
+    uint newMat = m;
+    int result = int(before);
+    bool moved = false;
+    uint steam = 0u;
+    uint above = matS(s + UP);
+    if (m == MAT_AIR) {
+        uint lavaIn = lavaFall(s + UP);
+        if (above == MAT_LAVA_VENT && before == 0u) {
+            lavaIn = sourcesOn() ? LAVA_VENT_RATE : 0u;
+        }
+        if (lavaIn > 0u) {
+            // Lava pours into this empty cell (water can't also arrive:
+            // the cell above is lava or a vent).
+            newMat = MAT_LAVA;
+            result = int(lavaIn);
+        } else {
+            uint down = waterFall(s);
+            uint in_ = waterFall(s + UP);
+            if (above == MAT_SPRING || above == MAT_SEEP) {
+                uint rate = (above == MAT_SPRING ? INLET_RATE : SEEP_RATE) * waterSourceScale() / 256u;
+                in_ = min(rate, WATER_CAP - before);
+            }
+            result = int(before) - int(down) + int(in_);
+            if (down == 0u && in_ == 0u && isolatedFilm(s)) {
+                result -= 1;  // still, isolated film: dries out
+                moved = true;
+            }
+            if (result > 0 && touchesHot(s)) {
+                uint boil = min(uint(result), BOIL_RATE);
+                result -= int(boil);
+                steam += boil;
+                moved = true;
+            }
+            moved = moved || down != 0u || in_ != 0u;
+        }
+    } else if (m == MAT_LAVA) {
+        uint down = lavaFall(s);
+        uint in_ = lavaFall(s + UP);
+        if (above == MAT_LAVA_VENT) {
+            in_ = sourcesOn() ? min(LAVA_VENT_RATE, WATER_CAP - before) : 0u;
+        }
+        result = int(before) - int(down) + int(in_);
+        moved = down != 0u || in_ != 0u;
+        bool quench = touchesWater(s) && chance(p, 1u, QUENCH_CHANCE);
+        bool crust = !quench && !moved && result < int(LAVA_MIN_SPREAD) && isolatedLava(s) &&
+                     chance(p, 2u, LAVA_CRUST_CHANCE);
+        if (quench || crust) {
+            newMat = MAT_BASALT;
+            result = 0;
+        } else if (result <= 0) {
+            newMat = MAT_AIR;
+            result = 0;
+        }
+    }
+    Step r;
+    r.mat = newMat;
+    r.amount = newMat == MAT_BASALT ? 0u : uint(clamp(result, 0, int(WATER_CAP)));
+    r.steam = steam;
+    r.moved = moved || newMat != m;
+    return r;
+}
+
+// Sound for one step of one cell: what kind of movement it was.
+void addSound(uint m, Step r, uint before, uint channelIfWater) {
+    if (!(r.moved || r.amount != before)) return;
+    bool lavaCell = m == MAT_LAVA || r.mat == MAT_LAVA;
+    if (r.steam > 0u) {
+        atomicAdd(sharedSound[3], r.steam);
+    } else if (lavaCell || r.amount != before) {
+        atomicAdd(sharedSound[lavaCell ? 2u : channelIfWater], 1u);
+    }
+}
+
 void main() {
     uint brick = bricks[gl_WorkGroupID.x];
     ivec3 origin = brickCoord(brick) * 8;
-    uint pass = pc.misc.x;
 
     if (gl_LocalInvocationIndex == 0u) {
         sharedActivity = 0u;
+        sharedWet = 0u;
         sharedAnyLiquid = 0u;
         sharedAnySolid = 0u;
         sharedFaces = 0u;
@@ -226,167 +338,139 @@ void main() {
         sharedAir[gl_LocalInvocationIndex] = 0u;
         sharedBeacon[gl_LocalInvocationIndex] = 0u;
     }
-    for (uint i = gl_LocalInvocationIndex; i < uint(TILE * TILE * TILE); i += 512u) {
-        ivec3 t = ivec3(int(i) % TILE, (int(i) / TILE) % TILE, int(i) / (TILE * TILE));
-        ivec3 g = origin + t - 1;
+    bool wet = false;
+    for (uint i = gl_LocalInvocationIndex; i < uint(SRC * SRC * SRC); i += 512u) {
+        ivec3 s = ivec3(int(i) % SRC, (int(i) / SRC) % SRC, int(i) / (SRC * SRC));
+        ivec3 g = origin + s - 2;
         uint m = MAT_ROCK;
         uint w = 0u;
         if (inVolume(g)) {
             m = imageLoad(materialImg, pV(g)).r;
-            w = pass == 0u ? imageLoad(waterA, pV(g)).r : imageLoad(waterB, pV(g)).r;
+            w = imageLoad(waterCur, pV(g)).r;
         }
-        tile[i] = (m << 8) | w;
+        src[i] = (m << 8) | w;
+        wet = wet || w != 0u || isSource(m);
     }
+    if (wet) sharedWet = 1u;
     barrier();
 
     ivec3 local = ivec3(gl_LocalInvocationID);
-    ivec3 t = local + 1;
+    ivec3 t = local + 1;  // step tile
     ivec3 p = origin + local;
 
+    if (sharedWet == 0u) {
+        // Dry: no liquid and no source within two cells, so nothing can
+        // move. Only the brick's next image and occupancy need writing.
+        imageStore(waterNext, pV(p), uvec4(0u));
+        if (matS(t + 1) != MAT_AIR) atomicOr(sharedAnySolid, 1u);
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            ivec3 b = brickCoord(brick);
+            uint flags = (imageLoad(brickOcc, pB(b)).r & OCC_SPRING) | (sharedAnySolid != 0u ? OCC_SOLID : 0u);
+            if (flags != 0u) imageAtomicOr(coarseOcc, pC(b >> 2), flags & OCC_SOLID);
+            imageStore(brickOcc, pB(b), uvec4(flags));
+        }
+        return;
+    }
+
+    // Vertical step: this invocation's own cell, kept for its side effects,
+    // then its share of the ring around the brick.
+    const uint m0 = matS(t + 1);
+    const uint before0 = amtS(t + 1);
+    Step v = vertical(t + 1, p);
+    tile[tileIndex(t)] = (v.mat << 8) | v.amount;
+    for (uint i = gl_LocalInvocationIndex; i < uint(TILE * TILE * TILE); i += 512u) {
+        ivec3 r = ivec3(int(i) % TILE, (int(i) / TILE) % TILE, int(i) / (TILE * TILE));
+        if (all(greaterThanEqual(r, ivec3(1))) && all(lessThanEqual(r, ivec3(8)))) continue;  // a brick cell
+        Step h = vertical(r + 1, origin + r - 1);
+        tile[i] = (h.mat << 8) | h.amount;
+    }
+    barrier();
+
+    // Horizontal step for this invocation's cell, from the vertical result.
     const uint m = mat(t);
     const uint before = amt(t);
     uint newMat = m;
     int result = int(before);
     bool moved = false;
     uint steam = 0u;
-
-    if (pass == 0u) {
-        uint above = mat(t + UP);
-        if (m == MAT_AIR) {
-            uint lavaIn = lavaFall(t + UP);
-            if (above == MAT_LAVA_VENT && before == 0u) {
-                lavaIn = sourcesOn() ? LAVA_VENT_RATE : 0u;
+    if (m == MAT_AIR) {
+        // Neighbours on the tile border have no cell below them in the
+        // tile; those are only reached through supported() of the edge
+        // cells, which read t.y - 1 >= 0, so all reads stay in the tile.
+        bool sp = supported(t);
+        int out_ = 0;
+        int lavaIn = 0;
+        for (int i = 0; i < 4; ++i) {
+            ivec3 n = t + SIDES[i];
+            int f = waterSide(before, sp, n);
+            out_ += f;
+            moved = moved || f != 0;
+            if (before == 0u && mat(n) == MAT_LAVA) {
+                lavaIn += lavaSide(amt(n), lavaSupported(n), t);
             }
-            if (lavaIn > 0u) {
-                // Lava pours into this empty cell (water can't also arrive:
-                // the cell above is lava or a vent).
-                newMat = MAT_LAVA;
-                result = int(lavaIn);
-            } else {
-                uint down = waterFall(t);
-                uint in_ = waterFall(t + UP);
-                if (above == MAT_SPRING || above == MAT_SEEP) {
-                    uint rate = (above == MAT_SPRING ? INLET_RATE : SEEP_RATE) * waterSourceScale() / 256u;
-                    in_ = min(rate, WATER_CAP - before);
-                }
-                result = int(before) - int(down) + int(in_);
-                if (down == 0u && in_ == 0u && isolatedFilm(t)) {
-                    result -= 1;  // still, isolated film: dries out
-                    moved = true;
-                }
-                if (result > 0 && touchesHot(t)) {
-                    uint boil = min(uint(result), BOIL_RATE);
-                    result -= int(boil);
-                    steam += boil;
-                    moved = true;
-                }
-                moved = moved || down != 0u || in_ != 0u;
-            }
-        } else if (m == MAT_LAVA) {
-            uint down = lavaFall(t);
-            uint in_ = lavaFall(t + UP);
-            if (above == MAT_LAVA_VENT) {
-                in_ = sourcesOn() ? min(LAVA_VENT_RATE, WATER_CAP - before) : 0u;
-            }
-            result = int(before) - int(down) + int(in_);
-            moved = down != 0u || in_ != 0u;
-            bool quench = touchesWater(t) && chance(p, 1u, QUENCH_CHANCE);
-            bool crust = !quench && !moved && result < int(LAVA_MIN_SPREAD) && isolatedLava(t) &&
-                         chance(p, 2u, LAVA_CRUST_CHANCE);
-            if (quench || crust) {
+        }
+        result = int(before) - out_;
+        if (lavaIn > 0) {
+            if (result > 0) {
+                // Water and lava flowed into the same empty cell.
                 newMat = MAT_BASALT;
-                result = 0;
-            } else if (result <= 0) {
-                newMat = MAT_AIR;
-                result = 0;
+                steam += uint(result);
+            } else {
+                newMat = MAT_LAVA;
+                result = lavaIn;
             }
         }
-    } else {
-        if (m == MAT_AIR) {
-            // Neighbours on the tile border have no cell below them in the
-            // tile; those are only reached through supported() of the edge
-            // cells, which read t.y - 1 >= 0, so all reads stay in the tile.
-            bool sp = supported(t);
-            int out_ = 0;
-            int lavaIn = 0;
-            for (int i = 0; i < 4; ++i) {
-                ivec3 n = t + SIDES[i];
-                int f = waterSide(before, sp, n);
-                out_ += f;
-                moved = moved || f != 0;
-                if (before == 0u && mat(n) == MAT_LAVA) {
-                    lavaIn += lavaSide(amt(n), lavaSupported(n), t);
-                }
-            }
-            result = int(before) - out_;
-            if (lavaIn > 0) {
-                if (result > 0) {
-                    // Water and lava flowed into the same empty cell.
-                    newMat = MAT_BASALT;
-                    steam += uint(result);
-                } else {
-                    newMat = MAT_LAVA;
-                    result = lavaIn;
-                }
-            }
-        } else if (m == MAT_LAVA) {
-            bool sp = lavaSupported(t);
-            int out_ = 0;
-            for (int i = 0; i < 4; ++i) {
-                int f = lavaSide(before, sp, t + SIDES[i]);
-                out_ += f;
-                moved = moved || f != 0;
-            }
-            result = int(before) - out_;
-            if (result <= 0) {
-                newMat = MAT_AIR;
-                result = 0;
-            }
-        } else if ((m == MAT_TOXIC_VENT || m == MAT_FIRE_VENT) && ventsOn()) {
-            ivec3 outlet = m == MAT_TOXIC_VENT ? t + UP : t - UP;
-            int channel = m == MAT_TOXIC_VENT ? 1 : 2;
-            ivec3 voxel = origin + outlet - 1;
-            if (open(outlet) && ventBreathing(worldVoxel(origin + t - 1)) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
-                emitGas(voxel, VENT_GAS_RATE, m == MAT_TOXIC_VENT ? EMIT_TOXIC_SHIFT : EMIT_FIRE_SHIFT);
-                atomicAdd(sharedSound[4], 1u);
-            }
+    } else if (m == MAT_LAVA) {
+        bool sp = lavaSupported(t);
+        int out_ = 0;
+        for (int i = 0; i < 4; ++i) {
+            int f = lavaSide(before, sp, t + SIDES[i]);
+            out_ += f;
+            moved = moved || f != 0;
+        }
+        result = int(before) - out_;
+        if (result <= 0) {
+            newMat = MAT_AIR;
+            result = 0;
+        }
+    } else if ((m == MAT_TOXIC_VENT || m == MAT_FIRE_VENT) && ventsOn()) {
+        ivec3 outlet = m == MAT_TOXIC_VENT ? t + UP : t - UP;
+        int channel = m == MAT_TOXIC_VENT ? 1 : 2;
+        ivec3 voxel = origin + outlet - 1;
+        if (open(outlet) && ventBreathing(worldVoxel(origin + t - 1)) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
+            emitGas(voxel, VENT_GAS_RATE, m == MAT_TOXIC_VENT ? EMIT_TOXIC_SHIFT : EMIT_FIRE_SHIFT);
+            atomicAdd(sharedSound[4], 1u);
         }
     }
+    Step hz;
+    hz.mat = newMat;
+    hz.amount = newMat == MAT_BASALT ? 0u : uint(clamp(result, 0, int(WATER_CAP)));
+    hz.steam = steam;
+    hz.moved = moved || newMat != m;
 
-    uint after = newMat == MAT_BASALT ? 0u : uint(clamp(result, 0, int(WATER_CAP)));
-    if (steam > 0u) {
-        emitGas(p, max(1u, steam / STEAM_PER_WATER_DIV), EMIT_STEAM_SHIFT);
+    // Side effects of both steps for this cell.
+    if (v.steam > 0u) emitGas(p, max(1u, v.steam / STEAM_PER_WATER_DIV), EMIT_STEAM_SHIFT);
+    if (hz.steam > 0u) emitGas(p, max(1u, hz.steam / STEAM_PER_WATER_DIV), EMIT_STEAM_SHIFT);
+    if (hz.mat != m0) {
+        imageStore(materialImg, pV(p), uvec4(hz.mat));
     }
-    if (newMat != m) {
-        imageStore(materialImg, pV(p), uvec4(newMat));
-        sharedMatChanged = 1u;
-        moved = true;
-    }
-    if (pass == 0u) {
-        imageStore(waterB, pV(p), uvec4(after));
-    } else {
-        imageStore(waterA, pV(p), uvec4(after));
-    }
+    if (v.mat != m0 || hz.mat != m) sharedMatChanged = 1u;
+    imageStore(waterNext, pV(p), uvec4(hz.amount));
 
-    if (moved || after != before) {
+    if (v.moved || v.amount != before0 || hz.moved || hz.amount != before) {
         atomicOr(sharedActivity, 1u);
-        // Sound: what kind of movement this was.
-        bool lavaCell = m == MAT_LAVA || newMat == MAT_LAVA;
-        uint channel = lavaCell ? 2u : (pass == 0u ? 1u : 0u);
-        if (steam > 0u) {
-            atomicAdd(sharedSound[3], steam);
-        } else if (lavaCell || after != before) {
-            atomicAdd(sharedSound[channel], 1u);
-        }
+        addSound(m0, v, before0, 1u);
+        addSound(m, hz, before, 0u);
     }
-    if (after != 0u) {
-        atomicOr(sharedAnyLiquid, 1u);
+    if (hz.amount != 0u || v.amount != 0u) {
+        if (hz.amount != 0u) atomicOr(sharedAnyLiquid, 1u);
         uint faces = (local.x == 7 ? FACE_POS_X : 0u) | (local.x == 0 ? FACE_NEG_X : 0u) |
                      (local.y == 7 ? FACE_POS_Y : 0u) | (local.y == 0 ? FACE_NEG_Y : 0u) |
                      (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
         if (faces != 0u) atomicOr(sharedFaces, faces);
     }
-    if (pass == 1u && newMat != MAT_AIR) atomicOr(sharedAnySolid, 1u);
+    if (hz.mat != MAT_AIR) atomicOr(sharedAnySolid, 1u);
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
@@ -408,28 +492,23 @@ void main() {
             atomicAdd(materialChanges, 1u);
             atomicOr(changed[curOffset + brick], MATERIAL_BIT);
         }
-        // Light sources only change where a material did, in either pass.
-        sharedRefreshLight = (pass == 1u && (sharedMatChanged != 0u ||
-                              (changed[curOffset + brick] & MATERIAL_BIT) != 0u)) ? 1u : 0u;
-        if (pass == 1u) {
-            ivec3 b = brickCoord(brick);
-            uint flags = imageLoad(brickOcc, pB(b)).r & OCC_SPRING;
-            if (sharedAnyLiquid != 0u) flags |= OCC_WATER;
-            if (sharedAnySolid != 0u) flags |= OCC_SOLID;
-            if ((flags & (OCC_WATER | OCC_SOLID)) != 0u) {
-                imageAtomicOr(coarseOcc, pC(b >> 2), flags & (OCC_WATER | OCC_SOLID));
-            }
-            imageStore(brickOcc, pB(b), uvec4(flags));
+        ivec3 b = brickCoord(brick);
+        uint flags = imageLoad(brickOcc, pB(b)).r & OCC_SPRING;
+        if (sharedAnyLiquid != 0u) flags |= OCC_WATER;
+        if (sharedAnySolid != 0u) flags |= OCC_SOLID;
+        if ((flags & (OCC_WATER | OCC_SOLID)) != 0u) {
+            imageAtomicOr(coarseOcc, pC(b >> 2), flags & (OCC_WATER | OCC_SOLID));
         }
+        imageStore(brickOcc, pB(b), uvec4(flags));
     }
-    barrier();
-    if (sharedRefreshLight == 0u) {
+    // Light sources only change where a material did.
+    if (sharedMatChanged == 0u) {
         return;
     }
     uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
-    if (isHot(newMat)) atomicAdd(sharedHot[cell], 1u);
-    if (newMat == MAT_BEACON) atomicAdd(sharedBeacon[cell], 1u);
-    if (newMat == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
+    if (isHot(hz.mat)) atomicAdd(sharedHot[cell], 1u);
+    if (hz.mat == MAT_BEACON) atomicAdd(sharedBeacon[cell], 1u);
+    if (hz.mat == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
     barrier();
     // Same rule as light_init.comp: a cell emits if it holds something hot
     // and some air (an exposed surface).

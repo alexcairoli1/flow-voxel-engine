@@ -29,8 +29,15 @@ flowing into an empty cell turns its material to LAVA; lava draining away turns 
 AIR; quenching or crusting turns it to BASALT.
 
 `liquid_sim.comp` (was `water_sim.comp`) keeps Phase 0's scheme: one workgroup per awake
-8x8x8 brick, two passes (fall, then spread), every flow computed from the old state for a
-pair of cells so the passes are conservative without atomics. Reactions are decided per
+8x8x8 brick, two steps (fall, then spread), every flow computed from the old state for a
+pair of cells so the steps are conservative without atomics. Both steps run in one
+dispatch: the workgroup loads a 12^3 tile once, runs the fall step for the brick and the
+ring of cells around it into shared memory (neighbouring bricks compute that ring the same
+way), then the spread step, and writes the brick once into the other water image. The
+engine keeps two descriptor sets with the water bindings swapped and flips them each
+tick, so binding 1 is always the current water for every other pass. A brick falls asleep
+only after a tick where nothing moved, so both images agree wherever bricks sleep. Bricks
+with no liquid and no source within two cells skip the steps. Reactions are decided per
 cell from the same old state, so both cells of a pair agree: water beside something hot
 boils, lava beside water quenches (1 in 3 per tick, so the crust grows as a front), and a
 cell that receives both water and lava in the same pass becomes basalt.
@@ -39,7 +46,7 @@ Material changes are written in place. A neighbouring brick can read the old or 
 material during the same pass, which can lose or duplicate a little liquid at a lava
 front. Accepted for now: the front is where liquid is being destroyed anyway.
 
-The second pass also refreshes, for the 2x2x2 light cells the brick covers, the light
+The tick also refreshes, for the 2x2x2 light cells the brick covers, the light
 source (how much hot material, if it has an exposed surface) and how open the cell is.
 That keeps the light and the gas walls up to date as lava moves, at no cost to sleeping
 bricks.

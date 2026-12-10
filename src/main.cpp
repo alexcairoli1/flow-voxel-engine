@@ -68,6 +68,7 @@ struct Options {
     bool listSources = false;
     bool waterStats = false;
     bool noFog = false;
+    bool noXray = false;
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -124,6 +125,7 @@ void printUsage() {
         "  --sonar-range-m N   sonar reach in metres (default 40)\n"
         "  --sonar-m N         headless: show a sonar pulse frozen at radius N metres from the camera\n"
         "  --no-fog            do not draw gas (G toggles it in the window)\n"
+        "  --no-xray           the sonar wave does not show what is behind the rock\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
@@ -193,6 +195,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--list-sources") o.listSources = true;
         else if (a == "--water-stats") o.waterStats = true;
         else if (a == "--no-fog") o.noFog = true;
+        else if (a == "--no-xray") o.noXray = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -310,6 +313,7 @@ struct ViewEffects {
     float sonarRadius = 0.0f;  // <= 0: no pulse
     float sonarRange = 40.0f;
     bool gasFog = true;
+    bool sonarXray = true;
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -436,6 +440,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.sonarRadius = fx.sonarRadius / voxelSize;
     s.sonarRange = fx.sonarRange / voxelSize;
     s.gasFog = fx.gasFog;
+    s.sonarXray = fx.sonarXray;
     return s;
 }
 
@@ -561,6 +566,7 @@ int runHeadless(const Options& o) {
     fx.sonarRange = o.sonarRangeM;
     fx.sonarRadius = o.sonarM;
     fx.gasFog = !o.noFog;
+    fx.sonarXray = !o.noXray;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -607,6 +613,11 @@ int runHeadless(const Options& o) {
     int worstCleanFrame = 0;
     int lastSnapFrame = -1000;
     double typicalTick = 0.0;  // running average, for spotting spikes
+    // The flow tick's steps: sum and worst of each, and the steps of the worst tick.
+    double flowSum[FrameStats::kFlowParts] = {}, flowMax[FrameStats::kFlowParts] = {},
+           flowAtWorst[FrameStats::kFlowParts] = {};
+    double brickSum = 0.0;
+    uint32_t bricksAtWorst = 0, gasTilesAtWorst = 0;
 
     double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
@@ -783,6 +794,9 @@ int runHeadless(const Options& o) {
         if (frame >= 2 && tick > worstTick) {
             worstTick = tick;
             worstTickFrame = frame;
+            std::copy(std::begin(s.flowParts), std::end(s.flowParts), flowAtWorst);
+            bricksAtWorst = s.activeBricks;
+            gasTilesAtWorst = s.activeGasTiles;
         }
         if (frame >= 2 && !afterSnap && tick > worstCleanTick) {
             worstCleanTick = tick;
@@ -802,6 +816,11 @@ int runHeadless(const Options& o) {
             sumGas += s.gasMs;
             sumLight += s.lightMs;
             sumMarch += s.marchMs;
+            for (int k = 0; k < FrameStats::kFlowParts; ++k) {
+                flowSum[k] += s.flowParts[k];
+                flowMax[k] = std::max(flowMax[k], s.flowParts[k]);
+            }
+            brickSum += s.activeBricks;
             ++counted;
             if (s.lightStepsLeft == 0) {
                 settledSim += s.simMs;
@@ -894,6 +913,13 @@ int runHeadless(const Options& o) {
                     worstCleanTick, worstCleanFrame);
     }
     if (counted > 0) {
+        static const char* kFlowNames[FrameStats::kFlowParts] = {"edits", "liquid list", "changed reset", "liquid sim",
+                                                                 "gas list", "gas pass 0", "gas pass 1"};
+        std::printf("Flow tick steps, average / worst / in the worst tick (%u bricks, %u gas tiles), ms; average %.0f bricks:\n",
+                    bricksAtWorst, gasTilesAtWorst, brickSum / counted);
+        for (int k = 0; k < FrameStats::kFlowParts; ++k) {
+            std::printf("  %-16s %.3f / %.3f / %.3f\n", kFlowNames[k], flowSum[k] / counted, flowMax[k], flowAtWorst[k]);
+        }
         std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
                     counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
                     (sumSim + sumGas + sumLight + sumMarch) / counted);
@@ -1002,6 +1028,8 @@ int runWindowed(const Options& o) {
     ViewEffects fx;
     fx.microM = o.microM;
     fx.sonarRange = o.sonarRangeM;
+    fx.gasFog = !o.noFog;
+    fx.sonarXray = !o.noXray;
     const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
