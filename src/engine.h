@@ -220,6 +220,7 @@ private:
         March,
         Overlay,
         AudioProbe,
+        GasSeed,
         PassCount
     };
 

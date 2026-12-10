@@ -59,8 +59,10 @@ layout(binding = 17, std430) buffer GasActiveList { uint gasAwake; };  // last t
 // Sources pause while more bricks than pc.dims.w are awake (groupsX holds
 // this tick's awake count). Flowing liquid settles, bricks fall asleep, and
 // the sources resume, so the cost stays near the budget.
-// Gas vents also pause while more than an eighth that many gas tiles are
-// awake (3000 at the default budget), so gas cost stays bounded too.
+// Gas vents also pause while more than a quarter that many gas tiles are
+// awake (3000 at the default budget), so gas cost stays bounded too. (It was
+// an eighth until the gas zones, whose pockets keep about 1800 tiles awake at
+// 128 m while they settle.)
 bool sourcesOn() { return groupsX < uint(pc.dims.w); }
 // Water sources don't switch off at the budget all at once: they run at full
 // rate up to three quarters of it, then ease off to nothing at the budget, so
@@ -72,7 +74,7 @@ uint waterSourceScale() {
     if (groupsX >= budget) return 0u;
     return (budget - groupsX) * 256u / max(budget / 4u, 1u);
 }
-bool ventsOn() { return sourcesOn() && gasAwake < uint(pc.dims.w) / 8u; }
+bool ventsOn() { return sourcesOn() && gasAwake < uint(pc.dims.w) / 4u; }
 
 const int TILE = 10;
 shared uint tile[TILE * TILE * TILE];  // (material << 8) | amount

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "noise.glsl"
+#include "gas_zones.glsl"
 
 // Fills the voxel volume with a cave system: large chambers, worm tunnels,
 // a spawn chamber in the centre, lava pools at the bottom, glowing magma veins
@@ -15,7 +16,9 @@
 //   - aquifer seeps: in the upper band of rock, wet zones drip from cave
 //     ceilings, a little at a time.
 // Lava vents (mid-level ceilings), toxic gas vents (floors) and explosive gas
-// vents (ceilings) stay on sparse grids.
+// vents (ceilings) stay on sparse grids. Gas zones (gas_zones.glsl) add more
+// gas vents, closer together: toxic ones in their floors, explosive ones in
+// their ceilings.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
@@ -153,6 +156,13 @@ void main() {
             mat = MAT_TOXIC_VENT;
         }
         if (outletColumn(p, 128, 16, 96) && ceiling && w.y > ext.y * 0.3) {
+            mat = MAT_FIRE_VENT;
+        }
+        // Gas zones: denser vents.
+        if (floor_ && zoneVentColumn(p, 311u) && inToxicZone(w, ext)) {
+            mat = MAT_TOXIC_VENT;
+        }
+        if (ceiling && zoneVentColumn(p, 523u) && inFireZone(w, ext)) {
             mat = MAT_FIRE_VENT;
         }
     }

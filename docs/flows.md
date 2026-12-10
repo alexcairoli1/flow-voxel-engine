@@ -13,8 +13,8 @@ Gate from the plan: **water meets lava and makes steam; the simulation stays und
 | Lava | Pools at the bottom (one flat level, so they start at rest); lava vents in mid-level ceilings | Same rules as water but viscous: falls at most 32/255 a tick, needs a thick layer to spread, spreads slowly | Thin, still lava crusts to basalt; touching water it quenches to basalt; lights its surroundings as it moves |
 | Magma veins | In the rock (were static "lava" in Phase 0) | Never moves | Glows, heats: boils water and ignites gas |
 | Steam | Made by boiling water | Rises about 4 m/s, spreads under ceilings | Condenses away from heat; dims light; drawn as white fog lit by the lava |
-| Toxic gas | Vents in floors | Sinks, pools in low pockets, spreads slowly | Dims light; drawn as a green haze |
-| Explosive gas | Vents in ceilings | Rises, collects in ceiling pockets | Ignites from heat or flame next door; burns as a fast front that lights the cave and leaves some vapour |
+| Toxic gas | Vents in floors; pockets in toxic zones from the start | Sinks, pools in low pockets, spreads slowly | Dims light; drawn as a green haze |
+| Explosive gas | Vents in ceilings; pockets in firedamp zones from the start | Rises, collects in ceiling pockets | Ignites from heat or flame next door; burns as a fast front that lights the cave and leaves some vapour |
 
 All rates are in `shaders/reactions.glsl`, the first form of the plan's reaction table
 (compile-time constants for now; live tuning through a debug UI comes later).
@@ -61,6 +61,30 @@ Liquids hand gas over through `gasEmit`, an r32ui image on the gas grid that the
 pass adds to with atomics (12 bits of steam, 10 each of toxic and explosive) and the gas
 pass reads and clears. Whoever emits also marks the gas tile changed, so it wakes.
 
+### Gas zones
+
+`shaders/gas_zones.glsl` marks blobs of rock, from low-frequency noise, where gas
+gathers. Each spans several chambers and the tunnels between them, so it is an area to
+cross, seal off, vent or blow up rather than one vent's puff.
+
+- **Toxic zones** sit in the low and middle levels (24% to 58% of the height, above the
+  lava pools). **Firedamp zones** sit in the upper levels (above 53%, clear of the magma
+  veins and lava vents below). The spawn chamber is kept clear.
+- Inside a zone, `cave_gen.comp` adds vents on a denser, jittered grid (one 3x3 column
+  candidate per 48 voxels square, against 128 for the world-wide grid): toxic vents in
+  floors, explosive vents in ceilings. At 128 x 64 m that is 44 toxic and 136 explosive
+  vents, against 27 and 78 before.
+- `gas_seed.comp` runs once after `light_init` and fills the zones' pockets so gas is
+  there from the start: toxic gas (170) in the open cells up to 80 cm above a floor,
+  explosive gas (150) in the open cells up to 80 cm under a ceiling, except within
+  1.6 m of anything hot so nothing burns at load. Seeded tiles start awake and settle.
+- Explosive gas is drawn very faintly on purpose (firedamp you hear, smell or sense
+  rather than see); toxic gas shows as the green haze.
+
+Because the pockets keep about 1800 gas tiles awake at 128 m while they settle, gas
+vents now pause above a quarter of `--spring-budget` in awake gas tiles (3000 at the
+default) instead of an eighth.
+
 ### Light
 
 Light propagation used to stop once settled, because lava never moved. Now, while lava
@@ -82,7 +106,7 @@ are awake. The default is now 12000 (it was 24000): the first RTX 3070 run showe
 128 m world settling at the old budget, about 24,000 awake bricks and 1.6 ms a tick, and
 main's water alone reaches the same count after about 16 s. The active set overshoots the
 budget by up to a third while flows already under way finish. Gas vents also pause above
-an eighth of the budget in awake gas tiles (1500).
+a quarter of the budget in awake gas tiles (3000; it was an eighth before the gas zones).
 
 Light sources (emission and openness) are only refreshed for bricks where a material
 changed that tick. Toxic and explosive gas do not decay, so pockets fill up to the

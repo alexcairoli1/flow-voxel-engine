@@ -1,0 +1,96 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "noise.glsl"
+#include "gas_zones.glsl"
+
+// Runs once when the world is made, after light_init (it needs each gas
+// cell's openness and heat). Fills the pockets of the gas zones, so gas areas
+// are there from the start instead of waiting for vents to fill them:
+//   toxic zones:     the open cells up to 1.6 m above a floor get toxic gas;
+//                    it then sinks and pools in the low spots.
+//   firedamp zones:  the open cells up to 1.6 m under a ceiling get explosive
+//                    gas; it then rises into the domes. Cells within 1.6 m of
+//                    anything hot are left clear, so nothing burns at load.
+// Seeded tiles are marked changed so the first ticks let the gas settle; once
+// it stops moving they sleep like any other.
+//
+// One workgroup per gas tile (8x8x8 gas cells).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
+layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
+layout(binding = 13, rgba8) uniform writeonly image3D gasA;
+layout(binding = 14, rgba8) uniform writeonly image3D gasB;
+layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
+
+const uint SEED_TOXIC = 170u;
+const uint SEED_FIRE = 150u;
+const int SEED_DEPTH = 1;   // gas cells (80 cm each) above a floor / below a ceiling
+const int HOT_CLEAR = 2;    // gas cells kept clear around hot cells
+
+shared uint sharedSeeded;
+
+bool cellOpen(ivec3 g) {
+    if (any(lessThan(g, ivec3(0))) || any(greaterThanEqual(g, gasDims()))) return false;
+    return imageLoad(lightInit, g).a > 0.1;
+}
+
+bool cellHot(ivec3 g) {
+    if (any(lessThan(g, ivec3(0))) || any(greaterThanEqual(g, gasDims()))) return false;
+    return imageLoad(lightInit, g).r > 0.2;
+}
+
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (gl_LocalInvocationIndex == 0u) sharedSeeded = 0u;
+    barrier();
+
+    uvec4 seed = uvec4(0u);
+    if (all(lessThan(g, gasDims())) && cellOpen(g)) {
+        float vs = pc.params.y;
+        vec3 w = (vec3(g) * 4.0 + 2.0) * vs;
+        vec3 ext = vec3(pc.dims.xyz) * vs;
+        if (inToxicZone(w, ext)) {
+            for (int d = 1; d <= SEED_DEPTH; ++d) {
+                if (!cellOpen(g - ivec3(0, d, 0))) {
+                    seed.g = SEED_TOXIC;
+                    break;
+                }
+            }
+        }
+        if (inFireZone(w, ext)) {
+            bool nearCeiling = false;
+            for (int d = 1; d <= SEED_DEPTH; ++d) {
+                if (!cellOpen(g + ivec3(0, d, 0))) {
+                    nearCeiling = true;
+                    break;
+                }
+            }
+            bool nearHeat = false;
+            for (int z = -HOT_CLEAR; z <= HOT_CLEAR && nearCeiling && !nearHeat; ++z) {
+                for (int y = -HOT_CLEAR; y <= HOT_CLEAR && !nearHeat; ++y) {
+                    for (int x = -HOT_CLEAR; x <= HOT_CLEAR && !nearHeat; ++x) {
+                        nearHeat = cellHot(g + ivec3(x, y, z));
+                    }
+                }
+            }
+            if (nearCeiling && !nearHeat) seed.b = SEED_FIRE;
+        }
+    }
+    if (all(lessThan(g, gasDims()))) {
+        vec4 v = vec4(seed) / 255.0;
+        imageStore(gasA, g, v);
+        imageStore(gasB, g, v);
+        if (seed.g + seed.b != 0u) sharedSeeded = 1u;
+    }
+    barrier();
+
+    // The first tick's gas list reads the parity-0 half (see gas_list.comp).
+    if (gl_LocalInvocationIndex == 0u && sharedSeeded != 0u) {
+        ivec3 t = ivec3(gl_WorkGroupID);
+        gasChanged[gasTileIndex(t)] = CHANGED_BIT | 63u;
+        imageAtomicOr(coarseOcc, t, OCC_GAS);
+    }
+}

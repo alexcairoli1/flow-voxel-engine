@@ -48,7 +48,7 @@ const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
     "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
-    "audio_probe.comp.spv",
+    "audio_probe.comp.spv",    "gas_seed.comp.spv",
 };
 
 // The edit buffer (binding 19), laid out as in shaders/edits.glsl: the gas
@@ -405,7 +405,8 @@ void Engine::generateWorld() {
         // tick visits them all (CHANGED_BIT | all six face bits).
         vkCmdFillBuffer(cmd, changed_.buffer, 0, VK_WHOLE_SIZE, 127u);
         vkCmdFillBuffer(cmd, activeList_.buffer, 0, VK_WHOLE_SIZE, 0u);
-        // No gas anywhere yet: vents and steam wake their tiles when they emit.
+        // Gas starts only in the gas zones' pockets (gas_seed, below); vents
+        // and steam wake the tiles they emit into.
         vkCmdFillBuffer(cmd, gasChanged_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, gasActiveList_.buffer, 0, VK_WHOLE_SIZE, 0u);
         vkCmdFillBuffer(cmd, edits_.buffer, 0, VK_WHOLE_SIZE, 0u);
@@ -416,6 +417,8 @@ void Engine::generateWorld() {
         for (GpuImage* img : {&gasA_, &gasB_, &gasEmit_}) {
             vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
         }
+        computeBarrier(cmd);
+        dispatch(cmd, GasSeed, pc, bx / 4, by / 4, bz / 4);
         computeBarrier(cmd);
         const uint32_t yz[2] = {1u, 1u};
         vkCmdUpdateBuffer(cmd, activeList_.buffer, 4, sizeof(yz), yz);
