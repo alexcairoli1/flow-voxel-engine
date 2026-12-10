@@ -903,7 +903,7 @@ int runHeadless(const Options& o) {
                     worstCleanTick, worstCleanFrame);
     }
     if (counted > 0) {
-        static const char* kFlowNames[FrameStats::kFlowParts] = {"edits", "liquid list", "liquid down", "liquid sideways",
+        static const char* kFlowNames[FrameStats::kFlowParts] = {"edits", "liquid list", "changed reset", "liquid sim",
                                                                  "gas list", "gas pass 0", "gas pass 1"};
         std::printf("Flow tick steps, average / worst / in the worst tick (%u bricks, %u gas tiles), ms; average %.0f bricks:\n",
                     bricksAtWorst, gasTilesAtWorst, brickSum / counted);

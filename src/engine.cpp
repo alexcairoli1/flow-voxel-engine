@@ -337,7 +337,7 @@ void Engine::resizeOutput(uint32_t width, uint32_t height) {
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_ACCESS_TRANSFER_READ_BIT);
     });
-    if (descriptorSet_ != VK_NULL_HANDLE) {
+    if (descriptorSets_[0] != VK_NULL_HANDLE) {
         writeDescriptors();
     }
 }
@@ -374,22 +374,23 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 13},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 13 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 2},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 1;
+    poolInfo.maxSets = 2;
     poolInfo.poolSizeCount = 4;
     poolInfo.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(dev, &poolInfo, nullptr, &descriptorPool_));
 
     VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocInfo.descriptorPool = descriptorPool_;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts = &setLayout_;
-    VK_CHECK(vkAllocateDescriptorSets(dev, &allocInfo, &descriptorSet_));
+    const VkDescriptorSetLayout layouts[2] = {setLayout_, setLayout_};
+    allocInfo.descriptorSetCount = 2;
+    allocInfo.pSetLayouts = layouts;
+    VK_CHECK(vkAllocateDescriptorSets(dev, &allocInfo, descriptorSets_));
 
     for (int pass = 0; pass < PassCount; ++pass) {
         VkShaderModule module = gpu_.loadShader(config_.shaderDir + "/" + kShaderFiles[pass]);
@@ -454,10 +455,15 @@ void Engine::writeDescriptors() {
     storageBuffer(BindNearby, nearbyBuffer_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[b].dstSet = descriptorSet_;
+        writes[b].dstSet = descriptorSets_[0];
         writes[b].dstBinding = b;
         writes[b].descriptorCount = 1;
     }
+    vkUpdateDescriptorSets(gpu_.device(), BindingCount, writes.data(), 0, nullptr);
+    // Set 1: the same with the water images swapped.
+    storageImage(BindWaterA, waterB_);
+    storageImage(BindWaterB, waterA_);
+    for (uint32_t b = 0; b < BindingCount; ++b) writes[b].dstSet = descriptorSets_[1];
     vkUpdateDescriptorSets(gpu_.device(), BindingCount, writes.data(), 0, nullptr);
 }
 
@@ -783,7 +789,7 @@ void Engine::generateWorld() {
     pending_.clear();
     lightJobs_.clear();
     gpu_.immediate([&](VkCommandBuffer cmd) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0,
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0,
                                 nullptr);
         writeWindowUbo(cmd);
         // Generation wakes the bricks that hold liquid and puts gas to sleep
@@ -816,7 +822,7 @@ void Engine::generateWorld() {
     }
     while (!pending_.empty()) {
         gpu_.immediate([&](VkCommandBuffer cmd) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0,
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0,
                                     nullptr);
             generatePending(cmd, 0, true);
         });
@@ -882,14 +888,18 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     const VkDeviceSize half = VkDeviceSize(brickCount_) * sizeof(uint32_t);
     vkCmdFillBuffer(cmd, changed_.buffer, (1u - parity_) * half, half, 0u);
     computeBarrier(cmd);
+    // One dispatch does the whole liquid tick, reading the current water
+    // image and writing the other; then the two trade places.
+    stampFlow(3);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[LiquidSim]);
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        pc.misc[0] = pass;
-        vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
-        vkCmdDispatchIndirect(cmd, activeList_.buffer, 0);
-        computeBarrier(cmd);
-        stampFlow(3 + pass);
-    }
+    pc.misc[0] = 0;
+    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+    vkCmdDispatchIndirect(cmd, activeList_.buffer, 0);
+    computeBarrier(cmd);
+    stampFlow(4);
+    waterCur_ ^= 1u;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0,
+                            nullptr);
 
     if (stampQuery != UINT32_MAX) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, stampQuery + QuerySim);
@@ -1056,7 +1066,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     ++frameIndex_;
     lastTicks_[slot] = simTicks;
     const uint32_t q = slot * QueryCount;
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0, nullptr);
 
     if (queryPool_ != VK_NULL_HANDLE) {
         vkCmdResetQueryPool(cmd, queryPool_, q, QueryCount);
@@ -1490,7 +1500,7 @@ Engine::WaterStats Engine::waterStats() {
             region.imageOffset = {0, 0, int32_t(z0)};
             region.imageExtent = {w, h, slab};
             vkCmdCopyImageToBuffer(cmd, material_.image, VK_IMAGE_LAYOUT_GENERAL, mats.buffer, 1, &region);
-            vkCmdCopyImageToBuffer(cmd, waterA_.image, VK_IMAGE_LAYOUT_GENERAL, amts.buffer, 1, &region);
+            vkCmdCopyImageToBuffer(cmd, (waterCur_ ? waterB_ : waterA_).image, VK_IMAGE_LAYOUT_GENERAL, amts.buffer, 1, &region);
         });
         const auto* m = static_cast<const uint8_t*>(mats.mapped);
         const auto* a = static_cast<const uint8_t*>(amts.mapped);
@@ -1582,7 +1592,7 @@ bool Engine::saveWorld(const std::string& path, const std::vector<uint8_t>& extr
         const int voxel[3] = {x * kChunk, 0, 0};
         const int size[3] = {kChunk, dims_[1], dims_[2]};
         gpu_.immediate([&](VkCommandBuffer cmd) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0,
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0,
                                     nullptr);
             recordPack(cmd, 0, voxel, size);
         });
