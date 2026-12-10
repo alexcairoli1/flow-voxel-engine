@@ -53,7 +53,7 @@ float occluderDistance(vec3 ro, vec3 rd, float range) {
         vec3 tDelta = abs(invDir);
         float tEnter = t;
         for (int k = 0; k < 24; ++k) {
-            if (imageLoad(materialImg, v + stored).r != MAT_AIR) return tEnter;
+            if (occFor(imageLoad(materialImg, v + stored).r) == OCC_SOLID) return tEnter;
             int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
             tEnter = tMax[axis];
             v[axis] += stepDir[axis];

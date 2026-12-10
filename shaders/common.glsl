@@ -43,6 +43,9 @@ const uint OCC_SOLID = 1u;
 const uint OCC_WATER = 2u;
 const uint OCC_SPRING = 4u;  // brick holds a source (spring or vent): always simulated
 const uint OCC_GAS = 8u;     // coarse cells only: gas present (the ray marcher draws fog there)
+const uint OCC_PLANT = 16u;  // holds fungi or vines (thin plants in the air); OCC_SOLID is for everything else
+// A brick's or cell's flag for a non-air material.
+uint occFor(uint m) { return m == MAT_AIR ? 0u : isThinPlant(m) ? OCC_PLANT : OCC_SOLID; }
 
 const uint WATER_CAP = 255u;
 

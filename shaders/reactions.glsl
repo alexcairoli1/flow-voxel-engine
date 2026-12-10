@@ -118,7 +118,7 @@ const int VINE_MAX_LEN = 22;
 // Dead vines the generator hangs from cave ceilings (plants.comp, seed mode):
 // share of 3.2 m ceiling patches that have them, share of a patch's ceiling
 // voxels that start a strand, and strand length in voxels.
-const float DEAD_VINE_PATCHES = 0.25;
+const float DEAD_VINE_PATCHES = 0.15;
 const float DEAD_VINE_DENSITY = 0.06;
 const int DEAD_VINE_MIN_LEN = 2;
-const int DEAD_VINE_MAX_LEN = 16;
+const int DEAD_VINE_MAX_LEN = 11;
