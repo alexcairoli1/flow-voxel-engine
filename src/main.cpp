@@ -72,6 +72,7 @@ struct Options {
     bool noFog = false;
     bool noXray = false;
     bool classic = false;  // old lighting: no horror darkness or dust
+    bool noDust = false, noMotes = false;
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -132,6 +133,7 @@ void printUsage() {
         "  --no-fog            do not draw gas (G toggles it in the window)\n"
         "  --no-xray           the sonar wave does not show what is behind the rock\n"
         "  --classic           the old lighting: lava glow carries far, no dust in the air (F3 toggles)\n"
+        "  --no-dust, --no-motes   horror lighting without the dust in the air or the motes (for measuring)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
@@ -205,6 +207,8 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--no-fog") o.noFog = true;
         else if (a == "--no-xray") o.noXray = true;
         else if (a == "--classic") o.classic = true;
+        else if (a == "--no-dust") o.noDust = true;
+        else if (a == "--no-motes") o.noMotes = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -324,6 +328,7 @@ struct ViewEffects {
     bool gasFog = true;
     bool sonarXray = true;
     bool horror = true;  // dark caves, dust in the beams (F3)
+    bool noDust = false, noMotes = false;
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -512,6 +517,8 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.gasFog = fx.gasFog;
     s.sonarXray = fx.sonarXray;
     s.horror = fx.horror;
+    s.noDust = fx.noDust;
+    s.noMotes = fx.noMotes;
     return s;
 }
 
@@ -640,6 +647,8 @@ int runHeadless(const Options& o) {
     fx.gasFog = !o.noFog;
     fx.sonarXray = !o.noXray;
     fx.horror = !o.classic;
+    fx.noDust = o.noDust;
+    fx.noMotes = o.noMotes;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -1115,6 +1124,8 @@ int runWindowed(const Options& o) {
     fx.gasFog = !o.noFog;
     fx.sonarXray = !o.noXray;
     fx.horror = !o.classic;
+    fx.noDust = o.noDust;
+    fx.noMotes = o.noMotes;
     const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
