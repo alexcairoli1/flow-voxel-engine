@@ -17,7 +17,7 @@ struct EngineConfig {
     float height = 64.0f;     // world height in metres (y)
     // Chunks (32^3 voxels) generated per frame as the window moves; the
     // rest of a newly uncovered slab follows on the next frames.
-    int streamChunksPerFrame = 40;
+    int streamChunksPerFrame = 20;
     uint32_t renderWidth = 1920;
     uint32_t renderHeight = 1080;
     std::string shaderDir;
@@ -66,6 +66,7 @@ struct FrameStats {
     double lightMs = 0.0;
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
+    double streamCpuMs = 0.0;  // CPU time recording the streaming (packing, compressing, queueing)
     double streamMs = 0.0;  // moving the window and generating new ground, this frame
     uint32_t activeBricks = 0;     // liquid bricks awake last tick
     uint32_t activeGasTiles = 0;   // gas tiles awake last tick

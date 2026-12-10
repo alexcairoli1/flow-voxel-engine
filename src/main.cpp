@@ -45,7 +45,7 @@ struct Options {
     float voxelCm = 20.0f;
     float extentM = 128.0f;
     float heightM = 64.0f;
-    int streamChunks = 40;
+    int streamChunks = 20;
     std::string saveFile = "world.fvesave";  // F5 saves here, F9 loads
     std::string loadPath;                    // load this world at start
     std::string savePath;                    // headless: save the world at the end
@@ -82,7 +82,7 @@ void printUsage() {
         "  --extent-m N        size across of the window of the world kept on the GPU, in metres (default 128);\n"
         "                      the world itself goes on in every direction and the window follows the camera\n"
         "  --height-m N        world height in metres (default 64)\n"
-        "  --stream-chunks N   32^3-voxel chunks generated per frame as the window moves (default 40)\n"
+        "  --stream-chunks N   32^3-voxel chunks generated per frame as the window moves (default 20)\n"
         "  --save-file PATH    where F5 saves the world and F9 loads it from (default world.fvesave)\n"
         "  --load PATH         start from a saved world\n"
         "  --save PATH         headless: save the world at the end\n"
@@ -518,7 +518,17 @@ int runHeadless(const Options& o) {
                 worstGpuFrame = s.gpuTotalMs;
                 worstGpuFrameAt = frame;
             }
-            if (s.gpuTotalMs > 10.0) ++gpuFramesOver10;
+            if (s.gpuTotalMs > 10.0) {
+                ++gpuFramesOver10;
+                std::printf("frame %4d | SLOW frame %.2f ms: stream %.2f liquid %.2f gas %.2f light %.2f march %.2f | "
+                            "moves %u pending %u\n",
+                            frame, s.gpuTotalMs, s.streamMs, s.simMs, s.gasMs, s.lightMs, s.marchMs, s.windowMoves,
+                            s.pendingChunks);
+            }
+            if (wallMs - s.gpuTotalMs > 30.0) {  // the CPU, not the GPU, held this frame up
+                std::printf("frame %4d | SLOW wall %.1f ms (streaming CPU %.1f ms, GPU %.2f ms, chunks packed %u)\n",
+                            frame, wallMs, s.streamCpuMs, s.gpuTotalMs, s.chunksSavedLastMove);
+            }
             if (s.streamMs > worstStream) worstStream = s.streamMs;
             if (s.windowMoves != lastMoves) {
                 sumMoveFrames += s.gpuTotalMs;

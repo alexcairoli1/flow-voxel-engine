@@ -4,6 +4,7 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -550,11 +551,13 @@ void Engine::collectPack(uint32_t slot) {
     const uint32_t n = std::min(words[0], packCapacity_);
     const uint32_t* table = words + 4;
     const uint32_t* data = table + VkDeviceSize(packCapacity_) * 4;
+    std::vector<uint8_t> raw(kChunkWords * 4);
     for (uint32_t i = 0; i < n; ++i) {
         const int cell[3] = {int(table[i * 4]) + packOrigin_[slot][0] / kChunk, int(table[i * 4 + 1]),
                              int(table[i * 4 + 2]) + packOrigin_[slot][2] / kChunk};
-        std::vector<uint8_t> packed =
-            compressChunk(reinterpret_cast<const uint8_t*>(data + VkDeviceSize(i) * kChunkWords), kChunkWords * 4);
+        // One bulk copy out of mapped memory, then compress from the copy.
+        std::memcpy(raw.data(), data + VkDeviceSize(i) * kChunkWords, raw.size());
+        std::vector<uint8_t> packed = compressChunk(raw.data(), raw.size());
         auto& entry = store_[chunkKey(cell[0], cell[1], cell[2])];
         storeBytes_ = storeBytes_ - entry.size() + packed.size();
         entry = std::move(packed);
@@ -627,7 +630,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
         const uint32_t n = uint32_t(w.size[0] / kChunk) * uint32_t(w.size[1] / kChunk) * uint32_t(w.size[2] / kChunk);
         if (cells + n > uploadCapacity_ && !boxes.empty()) break;
         // One box a frame, more while a backlog builds (flying fast).
-        if (!all && boxes.size() >= std::min<size_t>(4, 1 + pending_.size() / 12)) break;
+        if (!all && boxes.size() >= std::min<size_t>(2, 1 + pending_.size() / 12)) break;
         boxes.push_back(w);
         cells += n;
         pending_.pop_front();
@@ -959,7 +962,9 @@ void Engine::recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraSta
             hi[i] = std::min(full[i], floorDiv(job.voxel[i] - origin_[i], 4) + job.size[i]);
             empty = empty || hi[i] <= lo[i];
         }
-        const int n = std::min(config_.lightIterations, job.stepsLeft) & ~1;
+        // Four steps a frame per box (24 frames each), so a run of boxes
+        // spreads its light cost instead of stacking it.
+        const int n = std::min(4, job.stepsLeft) & ~1;
         job.stepsLeft = empty ? 0 : job.stepsLeft - n;
         if (empty) continue;
         for (int i = 0; i < 3; ++i) pc.sonar[i] = float(lo[i]);
@@ -992,9 +997,12 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
 
     // Streaming: the window follows the camera; new ground is generated a
     // box a frame. From here on positions go to the GPU in window voxels.
+    const auto cpuStart = std::chrono::steady_clock::now();
     collectPack(slot);
     streamWindow(cmd, slot, worldCamera.position);
     generatePending(cmd, slot, false);
+    stats_.streamCpuMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart).count();
     for (int i = 0; i < 3; ++i) slotOrigin_[slot][i] = origin_[i];
     CameraState camera = worldCamera;
     for (int i = 0; i < 3; ++i) {

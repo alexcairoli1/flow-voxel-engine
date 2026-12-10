@@ -21,7 +21,7 @@ Now: a large world. The world goes on in every direction; the GPU keeps a 128 m 
 - C++20, CMake 3.25+, vcpkg (manifest mode)
 - Vulkan 1.3, compute shaders only (install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/), which also provides `glslc`)
 - SDL3 for windowing and input
-- Tracy for profiling (optional)
+- Tracy for profiling (optional, off by default: configure with `-DFVE_PROFILE=ON` and run with the Tracy server connected; without one, the client froze the program after a few seconds)
 - Sound: SDL3 audio output, our own synthesis, spatialisation and reverb (no middleware)
 - Coming later: Jolt Physics, Dear ImGui
 

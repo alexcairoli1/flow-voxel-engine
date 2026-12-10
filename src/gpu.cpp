@@ -294,9 +294,23 @@ GpuBuffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool ho
     vkGetBufferMemoryRequirements(device_, result.buffer, &req);
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = findMemoryType(
-        req.memoryTypeBits, hostVisible ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                                        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (hostVisible) {
+        // Cached where the GPU offers it: the CPU reads readbacks (chunks
+        // leaving the window, collision boxes) byte by byte, which is very
+        // slow from uncached, write-combined memory.
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        alloc.memoryTypeIndex = UINT32_MAX;
+        for (uint32_t i = 0; i < memoryProperties_.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = memoryProperties_.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) && (f & want) == want && (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+                alloc.memoryTypeIndex = i;
+                break;
+            }
+        }
+        if (alloc.memoryTypeIndex == UINT32_MAX) alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, want);
+    } else {
+        alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
     VK_CHECK(vkAllocateMemory(device_, &alloc, nullptr, &result.memory));
     VK_CHECK(vkBindBufferMemory(device_, result.buffer, result.memory, 0));
     if (hostVisible) {

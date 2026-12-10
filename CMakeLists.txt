@@ -11,7 +11,10 @@ find_package(Tracy CONFIG QUIET)
 
 find_program(GLSLC glslc HINTS "$ENV{VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/Bin" REQUIRED)
 
-option(FVE_PROFILE "Enable Tracy profiling when Tracy is available" ON)
+# Off by default: with no profiler attached, the vcpkg Tracy client froze
+# fve.exe (every thread suspended) after 6-20 s on Windows. Turn on only
+# to profile with the Tracy server connected.
+option(FVE_PROFILE "Enable Tracy profiling when Tracy is available" OFF)
 
 add_executable(fve
     src/main.cpp
