@@ -27,7 +27,7 @@ bool solidMaterial(uint8_t cell);
 bool moveBody(Body& body, const Nearby& world, float voxelSize, float dt);
 
 // How far (metres, at most maxDistance) from a point toward a direction
-// before solid rock, for keeping a following camera out of walls.
+// before rock or lava, for keeping a following camera out of walls.
 float clearDistance(const Nearby& world, float voxelSize, const float from[3], const float dir[3], float maxDistance);
 
 struct PlayerInput {

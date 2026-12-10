@@ -42,7 +42,8 @@ float clearDistance(const Nearby& world, float vs, const float from[3], const fl
         const int x = int(std::floor((from[0] + dir[0] * d) / vs));
         const int y = int(std::floor((from[1] + dir[1] * d) / vs));
         const int z = int(std::floor((from[2] + dir[2] * d) / vs));
-        if (solidMaterial(world.at(x, y, z))) return std::max(0.0f, d - 0.3f);
+        // Lava stops it too: a camera or a vehicle placed in lava is no good.
+        if ((world.at(x, y, z) & 15u) != 0) return std::max(0.0f, d - 0.3f);
     }
     return maxDistance;
 }
