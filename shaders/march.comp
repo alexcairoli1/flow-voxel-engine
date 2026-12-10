@@ -1087,8 +1087,9 @@ void main() {
     float haze = 1.0 - exp(-metres * 0.012);
     colour = mix(colour, horror() ? vec3(0.0008, 0.0006, 0.0006) : vec3(0.004, 0.003, 0.003), haze);
     if (horror()) {
-        applyDust(pixel, size, ro, distT, time, colour);
-        applyMotes(ro, rd, distT, time, pixelAngle, colour);
+        // Bits 3 and 4 leave out the dust and the motes (for measuring).
+        if ((pc.misc.y & 8u) == 0u) applyDust(pixel, size, ro, distT, time, colour);
+        if ((pc.misc.y & 16u) == 0u) applyMotes(ro, rd, distT, time, pixelAngle, colour);
     }
 
     float sonarRadius = pc.sonar.w;

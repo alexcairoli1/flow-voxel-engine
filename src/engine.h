@@ -68,6 +68,7 @@ struct CameraState {
     // Horror lighting: lava glow kept local, darker shadows, dust in the
     // air that shows the lamp beams, drifting motes (see march.comp).
     bool horror;
+    bool noDust = false, noMotes = false;  // leave parts of it out, for measuring
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
