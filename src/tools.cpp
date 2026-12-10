@@ -8,6 +8,7 @@ const char* Tools::toolName() const {
     case Tool::Pickaxe: return "PICKAXE";
     case Tool::Drill: return "DRILL";
     case Tool::Charge: return "CHARGES";
+    case Tool::Beacon: return "BEACON";
     }
     return "";
 }
@@ -28,6 +29,17 @@ bool Tools::placeCharge(const float position[3]) {
     charges_.push_back({nextId_++, {position[0], position[1], position[2]}, -1.0});
     soundEvents_.push_back({SoundEvent::ChargePlaced, {position[0], position[1], position[2]}});
     return true;
+}
+
+void Tools::placeBeacon(Engine& engine, const float position[3], uint32_t direction) {
+    EditRequest e;
+    e.kind = EditRequest::Beacon;
+    for (int i = 0; i < 3; ++i) e.centre[i] = position[i] / voxelSize_;
+    e.radius = 3.0f;  // voxels: the post's reach, for the light and wake boxes
+    e.direction = direction;
+    engine.queueEdit(e);
+    soundEvents_.push_back({SoundEvent::ChargePlaced, {position[0], position[1], position[2]}});
+    ++beaconsPlaced_;
 }
 
 std::vector<std::array<float, 3>> Tools::litCharges() const {
@@ -88,6 +100,18 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             float centre[3];
             surface(-1.2f, centre);  // resting on the surface
             placeCharge(centre);
+        } else if (tool_ == Tool::Beacon && pressed && distance <= tuning_.beaconReach) {
+            // The post stands on the face the crosshair is on, growing out of
+            // it: up from a floor, down from a ceiling, sideways from a wall.
+            float n[3] = {pick.normal[0], pick.normal[1], pick.normal[2]};
+            int axis = 0;
+            for (int i = 1; i < 3; ++i) {
+                if (std::abs(n[i]) > std::abs(n[axis])) axis = i;
+            }
+            const uint32_t direction = uint32_t(axis * 2 + (n[axis] < 0.0f ? 1 : 0));
+            float centre[3];
+            surface(-0.5f, centre);  // the air voxel in front of the face
+            placeBeacon(engine, centre, direction);
         }
     }
 

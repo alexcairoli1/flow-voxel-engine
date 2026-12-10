@@ -104,6 +104,7 @@ shared uint sharedEmitted;
 shared uint sharedSound[5];  // audio: water flow, water fall, lava, boil, vent
 shared uint sharedHot[8];
 shared uint sharedAir[8];
+shared uint sharedBeacon[8];
 
 int tileIndex(ivec3 t) { return t.x + TILE * (t.y + TILE * t.z); }
 int srcIndex(ivec3 s) { return s.x + SRC * (s.y + SRC * s.z); }
@@ -335,6 +336,7 @@ void main() {
     if (gl_LocalInvocationIndex < 8u) {
         sharedHot[gl_LocalInvocationIndex] = 0u;
         sharedAir[gl_LocalInvocationIndex] = 0u;
+        sharedBeacon[gl_LocalInvocationIndex] = 0u;
     }
     bool wet = false;
     for (uint i = gl_LocalInvocationIndex; i < uint(SRC * SRC * SRC); i += 512u) {
@@ -505,6 +507,7 @@ void main() {
     }
     uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
     if (isHot(hz.mat)) atomicAdd(sharedHot[cell], 1u);
+    if (hz.mat == MAT_BEACON) atomicAdd(sharedBeacon[cell], 1u);
     if (hz.mat == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
     barrier();
     // Same rule as light_init.comp: a cell emits if it holds something hot
@@ -512,9 +515,6 @@ void main() {
     if (gl_LocalInvocationIndex < 8u) {
         uint i = gl_LocalInvocationIndex;
         ivec3 c = (origin >> 2) + ivec3(int(i & 1u), int((i >> 1) & 1u), int(i >> 2));
-        float hot = float(sharedHot[i]);
-        float air = float(sharedAir[i]);
-        float exposed = (hot > 0.0 && air > 0.0) ? 1.0 : 0.0;
-        imageStore(lightInit, pL(c), vec4(LAVA_LIGHT * hot / 64.0 * exposed, air / 64.0));
+        imageStore(lightInit, pL(c), cellLightSource(float(sharedHot[i]), float(sharedBeacon[i]), float(sharedAir[i])));
     }
 }

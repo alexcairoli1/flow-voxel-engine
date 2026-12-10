@@ -9,7 +9,8 @@
 //   pc.misc.x == 0: the player's edits for this frame (cpuEdits, direct dispatch)
 //   pc.misc.x == 1: blasts asked for by burning gas last tick (blasts, indirect)
 //
-// Every kind carves a ragged sphere: rock and basalt become air. The vehicle
+// Every kind but EDIT_BEACON carves a ragged sphere: rock, basalt and
+// beacons become air. EDIT_BEACON places a beacon post instead. The vehicle
 // drill (bore) also breaches magma as lava. Blasts also
 // free magma as full lava cells, boil water in the crater to steam, set the
 // air alight out to BLAST_FIRE_REACH times the radius (so explosive gas there
@@ -63,7 +64,25 @@ void main() {
     barrier();
 
     const ivec3 seedOffset = ivec3(int(seed & 1023u), int((seed >> 10) & 1023u), int((seed >> 20) & 1023u));
-    uint count = uint(size.x * size.y * size.z);
+    // A beacon: a short post from the centre voxel out along its direction,
+    // into open air only (it stops at rock, lava or another beacon). Water
+    // where it stands is pushed out of the way.
+    if (kind == EDIT_BEACON) {
+        if (lid == 0u) {
+            uint d = min(e.info.w, 5u);
+            ivec3 dir = ivec3(0);
+            dir[d >> 1] = (d & 1u) == 0u ? 1 : -1;
+            ivec3 base = ivec3(floor(c));
+            for (int k = 0; k < 3; ++k) {
+                ivec3 p = base + dir * k;
+                if (!inVolume(p) || imageLoad(materialImg, pV(p)).r != MAT_AIR) break;
+                imageStore(materialImg, pV(p), uvec4(MAT_BEACON));
+                imageStore(waterA, pV(p), uvec4(0u));
+                sharedChanged = 1u;
+            }
+        }
+    }
+    uint count = kind == EDIT_BEACON ? 0u : uint(size.x * size.y * size.z);
     for (uint i = lid; i < count; i += 256u) {
         ivec3 p = lo + boxCoord(i, size);
         vec3 d = vec3(p) + 0.5 - c;
@@ -73,7 +92,7 @@ void main() {
         if (chance < 255u && (hash3(uvec3(p + seedOffset)) & 255u) >= chance) continue;
         uint m = imageLoad(materialImg, pV(p)).r;
         uint newMat = m;
-        if (m == MAT_ROCK || m == MAT_BASALT) {
+        if (m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON) {
             newMat = MAT_AIR;
         } else if (freesMagma && m == MAT_MAGMA) {
             newMat = MAT_LAVA;
@@ -142,8 +161,15 @@ void main() {
                     }
                 }
             }
-            float exposed = (hot > 0 && air > 0) ? 1.0 : 0.0;
-            imageStore(lightInit, pL(lc), vec4(LAVA_LIGHT * float(hot) / 64.0 * exposed, float(air) / 64.0));
+            // Beacons in a second loop, only where the cell is not all air:
+            // counting them in the loop above made llvmpipe crash.
+            int beacon = 0;
+            if (air < 64) {
+                for (int j = 0; j < 64; ++j) {
+                    if (imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r == MAT_BEACON) beacon++;
+                }
+            }
+            imageStore(lightInit, pL(lc), cellLightSource(float(hot), float(beacon), float(air)));
         }
     }
 

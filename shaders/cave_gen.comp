@@ -97,6 +97,40 @@ bool seepAt(ivec3 p, vec3 w, vec3 ext) {
     return wet > 0.35 && hash3(uvec3(p) + uvec3(19u, 23u, 29u)) % SEEP_ODDS == 0u;
 }
 
+// --- Halls -------------------------------------------------------------------
+// Wide caverns with flat floors to walk, drive and build on, one storey of
+// them every HALL_STOREY_M from just above the lava level up. A storey's
+// halls are where a low-frequency 2D noise of the map is high: tens of metres
+// across, their floors rolling by under a metre, their ceilings low at the
+// edges and tall in the middle. Under a hall's floor a slab of rock is kept
+// whole (only the water shafts go through it), so the chambers and tunnels
+// below do not punch holes in it.
+const float HALL_STOREY_M = 12.0;
+const float HALL_ABOVE_LAVA_M = 3.0;  // first storey's floor above the lava level
+const float HALL_SLAB_M = 2.5;        // rock kept under a hall floor
+const float HALL_EDGE = 0.18;         // footprint noise above this is hall
+
+// 0: not a hall or its floor slab; 1: hall air; 2: floor slab (rock).
+int hallAt(vec3 w, vec3 ext) {
+    float first = ext.y * 0.2 + HALL_ABOVE_LAVA_M;
+    float rel = (w.y + HALL_SLAB_M - first) / HALL_STOREY_M;
+    if (rel < 0.0) return 0;
+    float storey = floor(rel);
+    float base = first + storey * HALL_STOREY_M;
+    if (base + 4.0 > ext.y - CAP_M - 3.0) return 0;  // no room under the cap
+    float dy = w.y - base;
+    if (dy > 9.0) return 0;  // above the tallest hall of this storey
+    vec2 m = w.xz + storey * vec2(173.0, -91.0);  // storeys do not stack
+    float detail = snoise(vec3(m / 17.0, storey * 3.1 + 50.0));
+    float f = snoise(vec3(m / 64.0, storey * 7.31)) + 0.25 * detail;
+    if (f < HALL_EDGE) return 0;
+    float floorY = 0.45 + 0.4 * detail;  // 0.05..0.85 m over the base: gentle
+    if (dy < floorY) return 2;
+    // Ceiling: low where the hall meets the rock, tall in its middle.
+    float height = mix(2.2, 8.0, smoothstep(HALL_EDGE, HALL_EDGE + 0.4, f)) + 0.8 * detail;
+    return dy < floorY + height ? 1 : 0;
+}
+
 // p is a world voxel. The world has solid rock 2 m thick at the bottom and
 // top (the surface cap); sideways it goes on.
 bool isAir(ivec3 p) {
@@ -108,6 +142,15 @@ bool isAir(ivec3 p) {
         return false;
     }
 
+    // The spawn chamber sits at the middle of the first window (world origin
+    // at 0), whatever window the world is seen through now.
+    vec3 centre = ext * 0.5;
+    bool spawn = length((w - centre) * vec3(1.0, 1.5, 1.0)) < 10.0;
+
+    int hall = hallAt(w, ext);
+    if (hall == 1 || spawn) return true;
+    if (hall == 2) return inShaft(w, ext);
+
     // Chambers: low-frequency density, squashed vertically so caverns are wide.
     // A second, even lower octave carves the occasional huge cavern.
     float chambers = fbm(w * vec3(1.0, 1.5, 1.0) / 46.0, 4);
@@ -117,12 +160,7 @@ bool isAir(ivec3 p) {
     float t2 = snoise(w / 24.0 + vec3(-7.1, 3.3, 5.5));
     bool tunnel = abs(t1) < 0.075 && abs(t2) < 0.075;
 
-    // The spawn chamber sits at the middle of the first window (world origin
-    // at 0), whatever window the world is seen through now.
-    vec3 centre = ext * 0.5;
-    bool spawn = length((w - centre) * vec3(1.0, 1.5, 1.0)) < 10.0;
-
-    return chambers > 0.14 || giants > 0.45 || tunnel || spawn || inShaft(w, ext);
+    return chambers > 0.14 || giants > 0.45 || tunnel || inShaft(w, ext);
 }
 
 int imod(int a, int m) { return ((a % m) + m) % m; }

@@ -236,8 +236,8 @@ void Engine::createResources() {
     const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
 
     material_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    waterA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage);
-    waterB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage);
+    waterA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    waterB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     brickOcc_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, bricks, storage);
     coarseOcc_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, coarse, storage);
     lightA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, light,
@@ -1122,7 +1122,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             editSeed_ = editSeed_ * 1664525u + 1013904223u;
             upload.push_back({{e.centre[0] - float(origin_[0]), e.centre[1] - float(origin_[1]),
                                e.centre[2] - float(origin_[2]), e.radius},
-                              {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), 0u}});
+                              {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), e.direction}});
         }
         pendingEdits_.erase(pendingEdits_.begin(), pendingEdits_.begin() + ptrdiff_t(n));
         vkCmdUpdateBuffer(cmd, edits_.buffer, kCpuEditsOffset, upload.size() * sizeof(GpuEdit), upload.data());

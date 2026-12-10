@@ -137,13 +137,16 @@ struct VehicleView {
 // A change to the terrain, carried out on the GPU at the start of the next
 // flow tick. Positions and sizes are in voxels.
 struct EditRequest {
-    enum Kind : uint32_t { Dig = 0, Blast = 1, Bore = 3 };  // matches EDIT_* in common.glsl
+    enum Kind : uint32_t { Dig = 0, Blast = 1, Bore = 3, Beacon = 4 };  // matches EDIT_* in common.glsl
     Kind kind = Dig;
     float centre[3] = {};
     float radius = 1.0f;
     // Share of the voxels inside the radius removed this time, 1..255 (255:
     // all). The drill takes small bites so it advances steadily.
     uint32_t chance = 255;
+    // Beacon only: the way the post grows from the centre voxel,
+    // 0..5 = +x -x +y -y +z -z.
+    uint32_t direction = 2;
 };
 
 // A placed charge, for drawing and for watching whether fire reaches it.

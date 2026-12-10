@@ -28,8 +28,8 @@ namespace {
 
 // A scripted tool action for headless tests, at a given frame.
 struct ScriptEvent {
-    enum Kind { Dig, Charge, Detonate, Use } kind;
-    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge
+    enum Kind { Dig, Charge, Detonate, Use, Beacon } kind;
+    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge, 3 beacon
     int holdFrames = 1;   // Use: frames to hold the button
     int frame = 0;
     float position[3] = {};  // metres
@@ -128,11 +128,12 @@ void printUsage() {
         "  --no-xray           the sonar wave does not show what is behind the rock\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
+        "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
         "  --snap F            headless: also save frame F, named after --screenshot plus _fF (repeatable)\n"
         "  --snap-every N      headless: also save every Nth frame (for making videos)\n"
         "  --audio-wav PATH    headless: render the sound (30 frames per second) into a .wav\n"
         "  --mute              start with the sound off (F2 toggles it in the window)\n"
-        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill or charge,\n"
+        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge or beacon,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
@@ -141,8 +142,9 @@ void printUsage() {
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
         "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
-        "Tools:    1 pickaxe, 2 drill, 3 charges; left mouse uses the tool (hold to keep swinging or drilling,\n"
-        "          click to place a charge); right mouse or X sets off every charge\n");
+        "Tools:    1 pickaxe, 2 drill, 3 charges, 4 light beacon; left mouse uses the tool (hold to keep swinging or drilling,\n"
+        "          click to place a charge or beacon); right mouse or X sets off every charge;\n"
+        "          beacons glow blue and show on the sonar map, the pickaxe knocks them down\n");
 }
 
 // Parses "x,y,z,yaw,pitch" without sscanf (MSVC flags it as unsafe).
@@ -259,9 +261,11 @@ Options parseOptions(int argc, char** argv) {
         } else if (a == "--also-camera") {
             std::array<float, 5> c{};
             if (parseCamera(next(), c.data())) o.extraCameras.push_back(c);
-        } else if (a == "--dig" || a == "--charge") {
+        } else if (a == "--dig" || a == "--charge" || a == "--beacon") {
             ScriptEvent ev;
-            if (!parseScript(next(), a == "--dig" ? ScriptEvent::Dig : ScriptEvent::Charge, ev)) {
+            const ScriptEvent::Kind kind =
+                a == "--dig" ? ScriptEvent::Dig : (a == "--charge" ? ScriptEvent::Charge : ScriptEvent::Beacon);
+            if (!parseScript(next(), kind, ev)) {
                 std::fprintf(stderr, "Bad value for %s (want F:x,y,z)\n", a.c_str());
                 std::exit(2);
             }
@@ -277,7 +281,7 @@ Options parseOptions(int argc, char** argv) {
             std::string rest = colon == std::string::npos ? "" : v.substr(colon + 1);
             const size_t comma = rest.find(',');
             const std::string name = rest.substr(0, comma);
-            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : 0);
+            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : (name == "beacon" ? 3 : 0));
             if (comma != std::string::npos) ev.holdFrames = std::max(1, std::atoi(rest.substr(comma + 1).c_str()));
             o.script.push_back(ev);
         } else if (a == "--detonate") {
@@ -650,16 +654,22 @@ int runHeadless(const Options& o) {
         bool held = false, pressed = false;
         for (const ScriptEvent& ev : o.script) {
             if (ev.kind == ScriptEvent::Use && frame >= ev.frame && frame < ev.frame + ev.holdFrames) {
-                tools.select(ev.tool == 1 ? Tools::Tool::Drill : (ev.tool == 2 ? Tools::Tool::Charge : Tools::Tool::Pickaxe));
+                const Tools::Tool kTools[] = {Tools::Tool::Pickaxe, Tools::Tool::Drill, Tools::Tool::Charge,
+                                              Tools::Tool::Beacon};
+                tools.select(kTools[std::clamp(ev.tool, 0, 3)]);
                 held = true;
                 pressed = pressed || frame == ev.frame;
             }
             if (ev.frame != frame || ev.kind == ScriptEvent::Use) continue;
             if (ev.kind == ScriptEvent::Dig) tools.digAt(engine, ev.position, ev.radius);
             if (ev.kind == ScriptEvent::Charge) tools.placeCharge(ev.position);
+            if (ev.kind == ScriptEvent::Beacon) tools.placeBeacon(engine, ev.position);
             if (ev.kind == ScriptEvent::Detonate) tools.detonateAll(time);
             std::printf("frame %4d | %s\n", frame,
-                        ev.kind == ScriptEvent::Dig ? "dig" : (ev.kind == ScriptEvent::Charge ? "charge placed" : "detonate"));
+                        ev.kind == ScriptEvent::Dig      ? "dig"
+                        : ev.kind == ScriptEvent::Charge ? "charge placed"
+                        : ev.kind == ScriptEvent::Beacon ? "beacon placed"
+                                                         : "detonate");
         }
         // Scripted controls for the player or the vehicle.
         {
@@ -1093,6 +1103,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_1) tools.select(Tools::Tool::Pickaxe);
                 if (e.key.key == SDLK_2) tools.select(Tools::Tool::Drill);
                 if (e.key.key == SDLK_3) tools.select(Tools::Tool::Charge);
+                if (e.key.key == SDLK_4) tools.select(Tools::Tool::Beacon);
                 if (e.key.key == SDLK_X) detonatePressed = true;
                 if (e.key.key == SDLK_G) fx.gasFog = !fx.gasFog;
                 if (e.key.key == SDLK_M) fx.microM = fx.microM > 0.0f ? 0.0f : (microOn > 0.0f ? microOn : 12.0f);
@@ -1371,7 +1382,7 @@ int runWindowed(const Options& o) {
                     std::snprintf(l5, sizeof(l5), "DRIVING %.1f M/S   W/S THROTTLE  A/D STEER  MOUSE LOOK/AIM  LMB DRILL  E GET OUT",
                                   std::abs(avatar.vehicle.speed));
                 } else {
-                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-3 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
+                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-4 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
                                   avatar.mode == Avatar::Mode::Fly ? "FLYING" : "ON FOOT", tools.toolName(), aim,
                                   tools.chargeCount(), avatar.mode == Avatar::Mode::Fly ? "WALK" : "FLY");
                 }
