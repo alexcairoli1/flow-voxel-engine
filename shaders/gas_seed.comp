@@ -3,12 +3,15 @@
 #include "common.glsl"
 #include "noise.glsl"
 #include "gas_zones.glsl"
+#include "cave_levels.glsl"
 
 // Runs for each freshly generated box (window voxels pc.camPos.xyz, size
 // pc.camFwd.xyz, multiples of 32), after light_init (it needs each gas cell's
 // openness and heat). Fills the pockets of the gas zones, so gas areas
 // are there from the start instead of waiting for vents to fill them:
 //   toxic zones:     open cells sitting on a level patch of floor get toxic gas;
+//   air bells:       the air pockets under the roof of the flooded stream
+//                    level get toxic gas;
 //   firedamp zones:  open cells under a level patch of ceiling get explosive
 //                    gas, except within 1.6 m of anything hot, so nothing
 //                    burns at load.
@@ -68,6 +71,8 @@ void main() {
         if (inToxicZone(w, ext)) {
             if (!cellOpen(g - UP) && levelWith(g, -1)) seed.g = SEED_TOXIC;
         }
+        // Air bells over the flooded stream level hold toxic gas (cave_levels.glsl).
+        if (airBellAt(w, ext)) seed.g = SEED_TOXIC;
         if (inFireZone(w, ext)) {
             bool nearCeiling = !cellOpen(g + UP) && levelWith(g, 1);
             bool nearHeat = false;
