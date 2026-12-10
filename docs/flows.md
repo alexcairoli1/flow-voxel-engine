@@ -75,15 +75,17 @@ cross, seal off, vent or blow up rather than one vent's puff.
   floors, explosive vents in ceilings. At 128 x 64 m that is 44 toxic and 136 explosive
   vents, against 27 and 78 before.
 - `gas_seed.comp` runs once after `light_init` and fills the zones' pockets so gas is
-  there from the start: toxic gas (170) in the open cells up to 80 cm above a floor,
-  explosive gas (150) in the open cells up to 80 cm under a ceiling, except within
-  1.6 m of anything hot so nothing burns at load. Seeded tiles start awake and settle.
+  there from the start: toxic gas (170) in open cells on a level patch of floor,
+  explosive gas (150) in open cells under a level patch of ceiling, except within 1.6 m
+  of anything hot so nothing burns at load. Seeded tiles start asleep, like the lava
+  pools: the gas rests until something nearby moves (a vent, steam, a blast, a dug
+  opening) and wakes it. Waking them all at load kept 15,000 gas tiles busy at 256 m.
 - Explosive gas is drawn very faintly on purpose (firedamp you hear, smell or sense
   rather than see); toxic gas shows as the green haze.
 
-Because the pockets keep about 1800 gas tiles awake at 128 m while they settle, gas
-vents now pause above a quarter of `--spring-budget` in awake gas tiles (3000 at the
-default) instead of an eighth.
+Gas vents pause above a quarter of `--spring-budget` in awake gas tiles (3000 at the
+default) instead of an eighth, since the zone vents and the pockets they wake add
+awake tiles.
 
 ### Light
 
