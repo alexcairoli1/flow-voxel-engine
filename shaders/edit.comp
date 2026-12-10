@@ -118,7 +118,7 @@ void main() {
         ivec3 csize = (hi >> 5) - clo + 1;
         uint ccount = uint(csize.x * csize.y * csize.z);
         for (uint i = lid; i < ccount; i += 256u) {
-            dirty[coarseIndex(clo + boxCoord(i, csize))] = 1u;
+            atomicOr(dirty[coarseIndex(clo + boxCoord(i, csize))], DIRTY_TERRAIN);
         }
     }
 

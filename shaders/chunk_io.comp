@@ -14,9 +14,10 @@
 //       CPU filled it from its store. Runs right after generation of a box.
 //
 // An area of the buffer starts at word pc.misc.y and has room for pc.misc.z
-// chunks: a count, a table of chunk positions (window coarse cells, 4 words
-// each), then per chunk 8192 words of materials and 8192 of liquid amounts,
-// four voxels to a word, x fastest.
+// chunks: a count, a table (window coarse cell and the chunk's DIRTY_* flags,
+// 4 words each), then per chunk 8192 words of materials, 8192 of liquid
+// amounts (four voxels to a word, x fastest) and 128 words of sonar map
+// (8^3 cells). Unpacking writes the terrain and the map only as flagged.
 
 layout(local_size_x = 512) in;
 
@@ -25,8 +26,11 @@ layout(binding = 1, r8ui) uniform uimage3D waterA;
 layout(binding = 2, r8ui) uniform uimage3D waterB;
 layout(binding = 23, std430) buffer ChunkIO { uint io[]; };
 layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+layout(binding = 25, r8ui) uniform uimage3D sonarMap;
 
 const uint CHUNK_WORDS = 8192u;  // 32^3 bytes, as words
+const uint MAP_WORDS = 128u;     // 8^3 map cells
+const uint SLOT_WORDS = 2u * CHUNK_WORDS + MAP_WORDS;
 
 shared uint sharedSlot;
 
@@ -38,32 +42,52 @@ void main() {
     const uint lid = gl_LocalInvocationIndex;
     ivec3 cell;
     uint slot;
+    uint flags;
     if (pc.misc.x == 0u) {
         ivec3 cells = ivec3(pc.camFwd.xyz) / 32;
         uint g = gl_WorkGroupID.x;
         cell = ivec3(pc.camPos.xyz) / 32 + ivec3(int(g) % cells.x, (int(g) / cells.x) % cells.y, int(g) / (cells.x * cells.y));
         if (lid == 0u) {
             sharedSlot = 0xffffffffu;
-            if (dirty[coarseIndex(cell)] != 0u) {
+            uint d = dirty[coarseIndex(cell)];
+            if (d != 0u) {
                 uint s = atomicAdd(io[base], 1u);
                 if (s < capacity) {
                     sharedSlot = s;
                     io[table + s * 4u] = uint(cell.x);
                     io[table + s * 4u + 1u] = uint(cell.y);
                     io[table + s * 4u + 2u] = uint(cell.z);
+                    io[table + s * 4u + 3u] = d;
                 }
             }
         }
         barrier();
         slot = sharedSlot;
         if (slot == 0xffffffffu) return;
+        flags = DIRTY_TERRAIN | DIRTY_MAP;  // pack both; the CPU keeps what is flagged
     } else {
         slot = gl_WorkGroupID.x;
         cell = ivec3(int(io[table + slot * 4u]), int(io[table + slot * 4u + 1u]), int(io[table + slot * 4u + 2u]));
+        flags = io[table + slot * 4u + 3u];
+        if (lid == 0u && (flags & DIRTY_MAP) != 0u) atomicOr(dirty[coarseIndex(cell)], DIRTY_MAP);
     }
 
-    const uint matWords = data + slot * 2u * CHUNK_WORDS;
+    const uint matWords = data + slot * SLOT_WORDS;
     const uint liqWords = matWords + CHUNK_WORDS;
+    const uint mapWords = liqWords + CHUNK_WORDS;
+    if (lid < MAP_WORDS && (flags & DIRTY_MAP) != 0u) {
+        // Four map cells to a word, x fastest, 8 to a row.
+        ivec3 m0 = pL(cell * 8) + ivec3(int(lid * 4u) & 7, (int(lid * 4u) >> 3) & 7, int(lid * 4u) >> 6);
+        if (pc.misc.x == 0u) {
+            uint w = 0u;
+            for (int j = 0; j < 4; ++j) w |= imageLoad(sonarMap, m0 + ivec3(j, 0, 0)).r << (8 * j);
+            io[mapWords + lid] = w;
+        } else {
+            uint w = io[mapWords + lid];
+            for (int j = 0; j < 4; ++j) imageStore(sonarMap, m0 + ivec3(j, 0, 0), uvec4((w >> (8 * j)) & 255u));
+        }
+    }
+    if ((flags & DIRTY_TERRAIN) == 0u) return;
     const ivec3 corner = pV(cell * 32);  // a chunk never straddles the ring's seam
     // Neighbouring invocations take neighbouring words, so the writes to (and
     // reads from) the host-visible buffer go out in full bursts over PCIe.

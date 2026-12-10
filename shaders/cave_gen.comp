@@ -39,6 +39,8 @@ layout(binding = 5, rgba16f) uniform writeonly image3D lightA;     // rock fill 
 layout(binding = 6, rgba16f) uniform writeonly image3D lightB;     // rock fill only
 layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;  // rock fill only
 layout(binding = 9, std430) buffer Changed { uint changed[]; };     // rock fill only
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+layout(binding = 25, r8ui) uniform writeonly uimage3D sonarMap;
 
 // --- Surface inlets -------------------------------------------------------------
 // One candidate inlet per INLET_CELL_M square of the map, jittered inside it,
@@ -145,7 +147,9 @@ void main() {
         imageStore(gasA, g, vec4(0.0));
         imageStore(gasB, g, vec4(0.0));
         imageStore(gasEmit, g, uvec4(0u));
+        imageStore(sonarMap, g, uvec4(MAP_UNKNOWN));  // and is not mapped
     }
+    if (all(equal(q & 31, ivec3(0)))) dirty[coarseIndex(q >> 5)] = 0u;
     if (pc.misc.x == 1u) {
         imageStore(materialImg, pV(q), uvec4(MAT_ROCK));
         imageStore(waterA, pV(q), uvec4(0u));

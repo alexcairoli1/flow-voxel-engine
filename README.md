@@ -16,6 +16,8 @@ Sound: Every sound is synthesised from the simulation: you hear water, lava, ste
 
 Now: a large world. The world goes on in every direction; the GPU keeps a 128 m window of it that follows the camera, new ground is generated as you go, and what you (and the flows) changed is kept when you leave and comes back when you return. F5 saves the world, F9 loads it. See [docs/streaming.md](docs/streaming.md).
 
+Sonar map: every Q pulse maps the caves around you, through rock; N opens a rotatable 3D map of everything found so far, in the thermal and cyan sonar look. See [docs/sonar-map.md](docs/sonar-map.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)

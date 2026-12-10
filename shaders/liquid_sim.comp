@@ -394,7 +394,7 @@ void main() {
             atomicOr(changed[curOffset + brick], CHANGED_BIT | sharedFaces);
             // The world here no longer matches the generator: keep it when
             // the window moves away.
-            dirty[coarseIndex(origin >> 5)] = 1u;
+            atomicOr(dirty[coarseIndex(origin >> 5)], DIRTY_TERRAIN);
         }
         if (sharedEmitted != 0u) {
             // The gas list for this tick reads the "previous" half.

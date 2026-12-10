@@ -33,5 +33,7 @@ void main() {
     uint tiles = uint(gasTileDims().x * gasTileDims().y * gasTileDims().z);
     gasChanged[gasTileIndex(c)] = 0u;
     gasChanged[tiles + gasTileIndex(c)] = 0u;
-    dirty[coarseIndex(c)] = 0u;
+    // Fresh from the generator (cave_gen cleared the flags); a map put back
+    // with it (chunk_io) stays flagged.
+    dirty[coarseIndex(c)] &= DIRTY_MAP;
 }
