@@ -1,6 +1,6 @@
 # Flow Voxel Engine
 
-A voxel engine for an underground mining game where flow simulation is the core mechanic: lava, water, steam, toxic gas, explosive gas and light move through caverns that the player opens and closes with pickaxes, drills, explosives and, later, a drill vehicle.
+A voxel engine for an underground mining game where flow simulation is the core mechanic: lava, water, steam, toxic gas, explosive gas and light move through caverns that the player opens and closes with pickaxes, drills, explosives and, a drill vehicle.
 
 Plan: [Flow-Physics Voxel Engine: Initial Plan](https://claude.ai/artifact/Gk5b7v5RAaEu7iyTNoMhKM)
 
@@ -17,6 +17,8 @@ Sound: Every sound is synthesised from the simulation: you hear water, lava, ste
 Now: a large world. The world goes on in every direction; the GPU keeps a 128 m window of it that follows the camera, new ground is generated as you go, and what you (and the flows) changed is kept when you leave and comes back when you return. F5 saves the world, F9 loads it. See [docs/streaming.md](docs/streaming.md).
 
 Sonar map: every Q pulse maps the caves around you, through rock; N opens a rotatable 3D map of everything found so far, in the thermal and cyan sonar look. See [docs/sonar-map.md](docs/sonar-map.md).
+
+Miner and drill vehicle: you start on foot with physics (walking, jumping, swimming, steps); E gets into the drill vehicle parked nearby, which bores a tunnel as it drives and breaches magma veins as lava. F switches to the old free-fly camera. See [docs/miner-vehicle.md](docs/miner-vehicle.md).
 
 ## Stack
 

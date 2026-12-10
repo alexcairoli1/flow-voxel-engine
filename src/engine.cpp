@@ -40,13 +40,14 @@ enum Binding : uint32_t {
     BindChunkIO = 23,
     BindDirty = 24,
     BindSonarMap = 25,
-    BindingCount = 26,
+    BindNearby = 26,
+    BindingCount = 27,
 };
 
 bool isBufferBinding(uint32_t b) {
     return b == BindChanged || b == BindActiveList || b == BindOverlay || b == BindGasChanged ||
            b == BindGasActiveList || b == BindEdits || b == BindAudioGrid || b == BindAudioProbe ||
-           b == BindChunkIO || b == BindDirty;
+           b == BindChunkIO || b == BindDirty || b == BindNearby;
 }
 bool isUniformBinding(uint32_t b) { return b == BindWindow; }
 bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
@@ -57,7 +58,9 @@ const char* kShaderFiles[] = {
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
     "audio_probe.comp.spv",    "chunk_io.comp.spv",        "sonar_scan.comp.spv",       "map_view.comp.spv",
     "gas_seed.comp.spv",
+    "nearby.comp.spv",
 };
+constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
 
 // Streaming (shaders/chunk_io.comp): a chunk is one 32^3 coarse cell; its
 // materials and liquid amounts travel as 2 x 8192 words, then its sonar map
@@ -110,7 +113,8 @@ constexpr VkDeviceSize kCpuEditsOffset = 16 + kMaxGasBlasts * kEditEntryBytes;
 constexpr VkDeviceSize kPickOffset = kCpuEditsOffset + kMaxCpuEdits * kEditEntryBytes;
 constexpr VkDeviceSize kChargeInfoOffset = kPickOffset + 32;
 constexpr VkDeviceSize kChargesOffset = kChargeInfoOffset + 16;
-constexpr VkDeviceSize kEditBufferBytes = kChargesOffset + kMaxCharges * 16;
+constexpr VkDeviceSize kVehicleOffset = kChargesOffset + kMaxCharges * 16;  // two vec4
+constexpr VkDeviceSize kEditBufferBytes = kVehicleOffset + 32;
 
 // Per frame slot: the liquid active list header (count, 1, 1, material
 // changes), the gas active list header (count, 1, 1, fire tiles), the gas
@@ -209,6 +213,7 @@ Engine::~Engine() {
     gpu_.destroyBuffer(windowUbo_);
     gpu_.destroyBuffer(chunkIo_);
     gpu_.destroyBuffer(dirty_);
+    gpu_.destroyBuffer(nearbyBuffer_);
 }
 
 uint64_t Engine::gpuBytes() const {
@@ -271,6 +276,7 @@ void Engine::createResources() {
                                     false);
     readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     windowUbo_ = gpu_.createBuffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    nearbyBuffer_ = gpu_.createBuffer(kNearbyWords * kFramesInFlight * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     dirty_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     chunkIo_ = gpu_.createBuffer(slotAreaBase(kFramesInFlight) * sizeof(uint32_t),
@@ -366,7 +372,7 @@ void Engine::createPipelines() {
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 13},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
     };
@@ -442,6 +448,7 @@ void Engine::writeDescriptors() {
     storageBuffer(BindChunkIO, chunkIo_);
     storageBuffer(BindDirty, dirty_);
     storageImage(BindSonarMap, sonarMap_);
+    storageBuffer(BindNearby, nearbyBuffer_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSet_;
@@ -1102,6 +1109,11 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             centres[i * 4 + 3] = charges_[i].blink;
         }
         vkCmdUpdateBuffer(cmd, edits_.buffer, kChargeInfoOffset, sizeof(info), info);
+        const float vehicle[8] = {vehicle_.position[0] - float(origin_[0]), vehicle_.position[1] - float(origin_[1]),
+                                  vehicle_.position[2] - float(origin_[2]), vehicle_.yaw,
+                                  vehicle_.drillPitch, vehicle_.drillSpin, vehicle_.visible ? 1.0f : 0.0f,
+                                  vehicle_.lights ? 1.0f : 0.0f};
+        vkCmdUpdateBuffer(cmd, edits_.buffer, kVehicleOffset, sizeof(vehicle), vehicle);
         if (info[0] > 0) {
             vkCmdUpdateBuffer(cmd, edits_.buffer, kChargesOffset, info[0] * 16, centres);
         }
@@ -1144,6 +1156,22 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     }
 
     recordAudioProbe(cmd, pc, camera, slot);
+
+    // The voxels around the player for the CPU's collision.
+    {
+        PushConstants near = pc;
+        for (int i = 0; i < 3; ++i) {
+            const int lo = int(std::floor(nearbyCentre_[i])) - Nearby::kSize[i] / 2;
+            nearbyOrigin_[slot][i] = lo;
+            near.camPos[i] = float(lo - origin_[i]);
+            near.camFwd[i] = float(Nearby::kSize[i]);
+        }
+        near.misc[1] = uint32_t(kNearbyWords * slot);
+        dispatch(cmd, NearbyCopy, near, groups(uint32_t(Nearby::kSize[0] / 4), 4), groups(uint32_t(Nearby::kSize[1]), 4),
+                 groups(uint32_t(Nearby::kSize[2]), 4));
+        computeBarrier(cmd);
+        nearbyRecorded_[slot] = true;
+    }
 
     // Sonar map: the shell swept from where it was last frame to where it is.
     if (camera.sonarRadius > 0.0f) {
@@ -1245,6 +1273,13 @@ void Engine::collectStats(uint32_t slot) {
     const int ticks = lastTicks_[slot];
     collectPack(slot);
     updateStreamStats();
+    if (nearbyRecorded_[slot]) {
+        nearbyRecorded_[slot] = false;
+        const auto* bytes = static_cast<const uint8_t*>(nearbyBuffer_.mapped) + kNearbyWords * 4 * slot;
+        nearby_.cells.assign(bytes, bytes + kNearbyWords * 4);
+        for (int i = 0; i < 3; ++i) nearby_.origin[i] = nearbyOrigin_[slot][i];
+        nearby_.valid = true;
+    }
     if (probeRecorded_[slot]) readAudio(slot);
     stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;

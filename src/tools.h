@@ -57,7 +57,10 @@ public:
     std::vector<SoundEvent> takeSoundEvents() { return std::move(soundEvents_); }
     // Charges whose fuse is lit (they beep), in metres.
     std::vector<std::array<float, 3>> litCharges() const;
-    bool drilling() const { return tool_ == Tool::Drill && drillHeld_; }
+    bool drilling() const { return (tool_ == Tool::Drill && drillHeld_) || vehicleDrilling_; }
+    // The drill vehicle's drill, for the sound: running, and a bite at a point (metres).
+    void setVehicleDrilling(bool on) { vehicleDrilling_ = on; }
+    void vehicleBite(const float at[3]) { soundEvents_.push_back({SoundEvent::DrillBite, {at[0], at[1], at[2]}}); }
 
     size_t chargeCount() const { return charges_.size(); }
     void clearCharges() { charges_.clear(); }
@@ -83,4 +86,5 @@ private:
     std::vector<Charge> charges_;
     std::vector<SoundEvent> soundEvents_;
     bool drillHeld_ = false;
+    bool vehicleDrilling_ = false;
 };

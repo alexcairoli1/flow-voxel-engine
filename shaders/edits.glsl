@@ -10,4 +10,6 @@ layout(binding = 19, std430) buffer Edits {
     vec4 pickNormal;  // xyz: surface normal; w: distance in voxels
     uvec4 chargeInfo; // x: charge count; y: 1 to draw the crosshair
     vec4 charges[MAX_CHARGES];  // xyz: centre in voxels; w: blink 0..1
+    vec4 vehiclePose;  // xyz: underside middle in voxels; w: yaw
+    vec4 vehicleInfo;  // x: drill pitch; y: drill spin; z: visible (1); w: lights (1)
 };

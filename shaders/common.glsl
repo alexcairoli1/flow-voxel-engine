@@ -175,6 +175,7 @@ const uint EDIT_DIG = 0u;        // pickaxe or drill: removes rock and basalt
 const uint EDIT_BLAST = 1u;      // charge: removes rock and basalt, frees magma as lava,
                                  // boils water, sets the air alight
 const uint EDIT_GAS_BLAST = 2u;  // burning explosive gas: a weaker, ragged blast
+const uint EDIT_BORE = 3u;       // vehicle drill: removes rock and basalt, breaches magma as lava
 const uint MAX_GAS_BLASTS = 256u;
 const uint MAX_CPU_EDITS = 64u;
 const uint MAX_CHARGES = 16u;

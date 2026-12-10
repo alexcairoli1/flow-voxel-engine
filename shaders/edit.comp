@@ -9,7 +9,8 @@
 //   pc.misc.x == 0: the player's edits for this frame (cpuEdits, direct dispatch)
 //   pc.misc.x == 1: blasts asked for by burning gas last tick (blasts, indirect)
 //
-// Every kind carves a ragged sphere: rock and basalt become air. Blasts also
+// Every kind carves a ragged sphere: rock and basalt become air. The vehicle
+// drill (bore) also breaches magma as lava. Blasts also
 // free magma as full lava cells, boil water in the crater to steam, set the
 // air alight out to BLAST_FIRE_REACH times the radius (so explosive gas there
 // goes up and charges there go off) and raise dust. Sources (springs and
@@ -49,7 +50,8 @@ void main() {
     const uint kind = e.info.x;
     const uint seed = e.info.y;
     const uint chance = e.info.z;
-    const bool blast = kind != EDIT_DIG;
+    const bool blast = kind == EDIT_BLAST || kind == EDIT_GAS_BLAST;
+    const bool freesMagma = blast || kind == EDIT_BORE;
     if (lid == 0u) sharedChanged = 0u;
 
     // Voxels the edit can touch (the ragged edge reaches at most 1.14 r).
@@ -73,7 +75,7 @@ void main() {
         uint newMat = m;
         if (m == MAT_ROCK || m == MAT_BASALT) {
             newMat = MAT_AIR;
-        } else if (blast && m == MAT_MAGMA) {
+        } else if (freesMagma && m == MAT_MAGMA) {
             newMat = MAT_LAVA;
             imageStore(waterA, pV(p), uvec4(WATER_CAP));
         } else if (blast && m == MAT_AIR) {
