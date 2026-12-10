@@ -93,6 +93,7 @@ const int SRC = 12;
 const int TILE = 10;
 shared uint src[SRC * SRC * SRC];
 shared uint tile[TILE * TILE * TILE];
+shared uint sharedWet;  // the source tile holds liquid or a source
 shared uint sharedActivity;
 shared uint sharedAnyLiquid;
 shared uint sharedAnySolid;
@@ -323,6 +324,7 @@ void main() {
 
     if (gl_LocalInvocationIndex == 0u) {
         sharedActivity = 0u;
+        sharedWet = 0u;
         sharedAnyLiquid = 0u;
         sharedAnySolid = 0u;
         sharedFaces = 0u;
@@ -334,6 +336,7 @@ void main() {
         sharedHot[gl_LocalInvocationIndex] = 0u;
         sharedAir[gl_LocalInvocationIndex] = 0u;
     }
+    bool wet = false;
     for (uint i = gl_LocalInvocationIndex; i < uint(SRC * SRC * SRC); i += 512u) {
         ivec3 s = ivec3(int(i) % SRC, (int(i) / SRC) % SRC, int(i) / (SRC * SRC));
         ivec3 g = origin + s - 2;
@@ -344,12 +347,29 @@ void main() {
             w = imageLoad(waterCur, pV(g)).r;
         }
         src[i] = (m << 8) | w;
+        wet = wet || w != 0u || isSource(m);
     }
+    if (wet) sharedWet = 1u;
     barrier();
 
     ivec3 local = ivec3(gl_LocalInvocationID);
     ivec3 t = local + 1;  // step tile
     ivec3 p = origin + local;
+
+    if (sharedWet == 0u) {
+        // Dry: no liquid and no source within two cells, so nothing can
+        // move. Only the brick's next image and occupancy need writing.
+        imageStore(waterNext, pV(p), uvec4(0u));
+        if (matS(t + 1) != MAT_AIR) atomicOr(sharedAnySolid, 1u);
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            ivec3 b = brickCoord(brick);
+            uint flags = (imageLoad(brickOcc, pB(b)).r & OCC_SPRING) | (sharedAnySolid != 0u ? OCC_SOLID : 0u);
+            if (flags != 0u) imageAtomicOr(coarseOcc, pC(b >> 2), flags & OCC_SOLID);
+            imageStore(brickOcc, pB(b), uvec4(flags));
+        }
+        return;
+    }
 
     // Vertical step: this invocation's own cell, kept for its side effects,
     // then its share of the ring around the brick.
