@@ -33,7 +33,9 @@ bool overlapsSolid(const Nearby& w, float vs, const Box& box) {
 
 bool solidMaterial(uint8_t cell) {
     const uint8_t m = cell & 15u;
-    return m != 0 && m != 3;  // air (with or without water) and lava are not solid
+    // Air (with or without water), lava, and the plants that stand in air
+    // (fungi 12, vines 13, dead vines 14) are not solid.
+    return m != 0 && m != 3 && (m < 12 || m > 14);
 }
 
 float clearDistance(const Nearby& world, float vs, const float from[3], const float dir[3], float maxDistance) {

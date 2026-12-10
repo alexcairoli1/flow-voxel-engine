@@ -1,0 +1,217 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "reactions.glsl"
+
+// Plants: moss, fungi and vines that live only in a beacon's blue light.
+//
+// pc.misc.x == 0: one growth tick, run at the end of a flow tick. One
+//   invocation per light cell (80 cm) in a box around the camera (first cell
+//   pc.sonar.xyz, size pc.camFwd.xyz, in light cells). Each looks at
+//   PLANT_SAMPLES random voxels of its cell and applies the rules:
+//     bare rock (or basalt) with open air beside it turns to moss where blue
+//       light falls: quickly next to moss, rarely on its own (seeding, most
+//       often close to the beacon);
+//     lit moss grows fungus caps in the air above it (floors, in patches)
+//       and starts vines in the air below it (ceilings);
+//     a lit vine grows down a voxel at a time, to a length set per strand;
+//     in the dark moss withers back to rock, fungi rot away and vines die
+//       to dead vines; a dead vine revives in beacon light;
+//     red heat (lava light) kills living plants; toxic gas kills them; flame
+//       or lava touching them burns them away (dead vines too);
+//     a vine or fungus with nothing holding it up drops away.
+//   Changes mark the chunk as kept, and new plant voxels mark their brick and
+//   coarse cell as holding something solid for the ray marcher.
+// pc.misc.x == 1: after the generator fills a box (pc.camPos.xyz, size
+//   pc.camFwd.xyz, window voxels), hang dead vines from its cave ceilings,
+//   one invocation per voxel column. Runs before stored chunks are put back,
+//   so kept terrain (with burnt or living vines) wins.
+//
+// Plants are materials, so they stream, save and dig like the rest of the
+// terrain. Fungi and vines stand in air voxels: the miner walks through them
+// (physics.cpp), the sonar sees air there; liquids treat them as solid.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, r8ui) uniform uimage3D materialImg;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
+layout(binding = 3, r8ui) uniform uimage3D brickOcc;
+layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
+layout(binding = 9, std430) buffer Changed { uint changed[]; };
+layout(binding = 11) uniform sampler3D lightTex;
+layout(binding = 18) uniform sampler3D gasTex;
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+
+const ivec3 UP = ivec3(0, 1, 0);
+const ivec3 FACES[6] = ivec3[6](ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1),
+                                ivec3(0, 0, -1));
+
+uint matAt(ivec3 p) { return inVolume(p) ? imageLoad(materialImg, pV(p)).r : MAT_ROCK; }
+bool emptyAir(ivec3 p) { return inVolume(p) && imageLoad(materialImg, pV(p)).r == MAT_AIR && imageLoad(waterA, pV(p)).r == 0u; }
+bool bareRock(uint m) { return m == MAT_ROCK || m == MAT_BASALT; }
+
+uint nextRandom(inout uint s) {
+    s = hash3(uvec3(s, 0x9e3779b9u, 0x85ebca6bu));
+    return s;
+}
+
+// Changes p's material. A plant appearing in the air marks its brick and
+// coarse cell solid; one going away wakes the liquid brick (next tick's half)
+// so water or lava can move in.
+void setMat(ivec3 p, uint m, bool fromAir) {
+    imageStore(materialImg, pV(p), uvec4(m));
+    atomicOr(dirty[coarseIndex(p >> 5)], DIRTY_TERRAIN);
+    if (fromAir) {
+        ivec3 b = p >> 3;
+        imageStore(brickOcc, pB(b), uvec4(imageLoad(brickOcc, pB(b)).r | OCC_SOLID));
+        imageAtomicOr(coarseOcc, pC(p >> 5), OCC_SOLID);
+    }
+    if (m == MAT_AIR) {
+        ivec3 bd = brickDims();
+        uint total = uint(bd.x * bd.y * bd.z);
+        atomicOr(changed[(pc.misc.y ^ 1u) * total + brickIndex(p >> 3)], CHANGED_BIT | 63u);
+    }
+}
+
+// Length a vine strand may grow to, set by its column.
+int vineMaxLen(ivec3 p) {
+    ivec3 w = worldVoxel(p);
+    return VINE_MIN_LEN + int(hash01(ivec3(w.x, 7331, w.z)) * float(VINE_MAX_LEN - VINE_MIN_LEN + 1));
+}
+
+void growTick() {
+    ivec3 size = ivec3(pc.camFwd.xyz);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(size.x * size.y * size.z)) return;
+    ivec3 c = ivec3(pc.sonar.xyz) + ivec3(int(i) % size.x, (int(i) / size.x) % size.y, int(i) / (size.x * size.y));
+    if (any(greaterThanEqual(c, lightDims()))) return;
+    uint rng = hash3(uvec3(worldVoxel(c * 4)) ^ uvec3(pc.misc.w * 0x2c1b3c6du, pc.misc.w, 0x297a2d39u));
+
+    for (uint k = 0u; k < PLANT_SAMPLES; ++k) {
+        uint r = nextRandom(rng);
+        ivec3 p = c * 4 + ivec3(int(r & 3u), int((r >> 2) & 3u), int((r >> 4) & 3u));
+        uint roll = (r >> 8) & 0xffffu;
+        uint m = imageLoad(materialImg, pV(p)).r;
+        if (!bareRock(m) && !isPlant(m)) continue;
+
+        // Where the plant meets the air: its own cell for fungi and vines,
+        // the first open neighbour's (floor first) for rock and moss.
+        ivec3 airCell = c;
+        bool touchesHot = false;
+        int mossBeside = 0;
+        if (!isThinPlant(m)) {
+            int open = -1;
+            for (int f = 0; f < 6; ++f) {
+                uint n = matAt(p + FACES[f]);
+                if (n == MAT_AIR && open < 0) open = f;
+                if (isHot(n)) touchesHot = true;
+                if (n == MAT_MOSS) mossBeside++;
+            }
+            if (open < 0) continue;  // buried: nothing to do
+            // Moss also spreads up and down a step of rough floor or wall.
+            if (bareRock(m) && mossBeside == 0) {
+                for (int f = 0; f < 8; ++f) {
+                    ivec3 d = FACES[2 + (f >> 1)] + ivec3(0, (f & 1) == 0 ? 1 : -1, 0);
+                    if (matAt(p + d) == MAT_MOSS) mossBeside++;
+                }
+            }
+            airCell = (p + FACES[open]) >> 2;
+        } else {
+            touchesHot = isHot(matAt(p - UP)) || isHot(matAt(p + UP));
+        }
+        vec3 light = texelFetch(lightTex, pL(airCell), 0).rgb;
+        vec4 gas = texelFetch(gasTex, pL(airCell), 0) * 255.0;
+        float blue = light.b - 0.6 * light.r;
+        float life = smoothstep(PLANT_LIGHT_MIN, PLANT_LIGHT_FULL, blue);
+        bool lit = blue > PLANT_LIGHT_MIN;
+        bool burn = touchesHot || gas.a >= float(PLANT_FLAME_MIN);
+        bool harsh = lightHeat(light) > PLANT_HEAT_MAX || gas.g > float(PLANT_TOXIC_MAX);
+        uint lifeChance = uint(life * 65535.0);
+
+        if (bareRock(m)) {
+            if (!lit || burn || harsh) continue;
+            uint chance = mossBeside > 0 ? (MOSS_SPREAD * lifeChance) >> 16 : (MOSS_SEED * ((lifeChance * lifeChance) >> 16)) >> 16;
+            if (roll < chance) setMat(p, MAT_MOSS, false);
+        } else if (m == MAT_MOSS) {
+            if (burn || harsh) {
+                if (roll < 32768u) setMat(p, MAT_ROCK, false);
+            } else if (!lit) {
+                if (roll < MOSS_WITHER) setMat(p, MAT_ROCK, false);
+            } else {
+                ivec3 w = worldVoxel(p);
+                // Fungi on floors, in patches; vines under ceilings, as strands.
+                if (emptyAir(p + UP) && hash01((w >> 3) + ivec3(5, 0, 11)) < FUNGUS_PATCHES &&
+                    hash01(w + ivec3(0, 1, 0)) < FUNGUS_DENSITY && roll < ((FUNGUS_GROW * lifeChance) >> 16)) {
+                    setMat(p + UP, MAT_FUNGUS, true);
+                } else if (emptyAir(p - UP) && hash01(ivec3(w.x, 911, w.z)) < VINE_STRANDS &&
+                           roll < ((VINE_START * lifeChance) >> 16)) {
+                    setMat(p - UP, MAT_VINE, true);
+                }
+            }
+        } else if (m == MAT_FUNGUS) {
+            uint below = matAt(p - UP);
+            if (below == MAT_AIR || isThinPlant(below) || burn || harsh) {
+                setMat(p, MAT_AIR, false);
+            } else if (!lit && roll < FUNGUS_ROT) {
+                setMat(p, MAT_AIR, false);
+            }
+        } else {  // vines, living or dead
+            uint above = matAt(p + UP);
+            bool living = m == MAT_VINE;
+            if (above == MAT_AIR || above == MAT_FUNGUS || isHot(above) || burn) {
+                setMat(p, MAT_AIR, false);  // nothing holds it, or it burns
+            } else if (living && (harsh || (!lit && roll < VINE_DIE))) {
+                setMat(p, MAT_DEAD_VINE, false);
+            } else if (!living && lit && !harsh && roll < ((VINE_REVIVE * lifeChance) >> 16)) {
+                setMat(p, MAT_VINE, false);
+            } else if (living && lit && emptyAir(p - UP) && roll < ((VINE_GROW * lifeChance) >> 16)) {
+                int len = 1;
+                int maxLen = vineMaxLen(p);
+                while (len < maxLen) {
+                    uint a = matAt(p + UP * len);
+                    if (a != MAT_VINE && a != MAT_DEAD_VINE) break;
+                    ++len;
+                }
+                if (len < maxLen) setMat(p - UP, MAT_VINE, true);
+            }
+        }
+    }
+}
+
+// Dead vines hanging from the ceilings of a freshly generated box.
+void seedDeadVines() {
+    ivec3 size = ivec3(pc.camFwd.xyz);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(size.x * size.z)) return;
+    ivec3 base = ivec3(pc.camPos.xyz);
+    int x = base.x + int(i) % size.x;
+    int z = base.z + int(i) / size.x;
+    int top = base.y + size.y - 1;
+    bool ceiling = false;  // the voxel above is bare rock
+    for (int y = top; y > base.y; --y) {
+        ivec3 p = ivec3(x, y, z);
+        uint m = imageLoad(materialImg, pV(p)).r;
+        if (ceiling && m == MAT_AIR) {
+            ivec3 w = worldVoxel(p);
+            if (hash01((w >> 4) + ivec3(41, 3, 17)) < DEAD_VINE_PATCHES && hash01(w + ivec3(3, 0, 0)) < DEAD_VINE_DENSITY) {
+                int len = DEAD_VINE_MIN_LEN + int(hash01(w + ivec3(0, 0, 9)) * float(DEAD_VINE_MAX_LEN - DEAD_VINE_MIN_LEN + 1));
+                int k = 0;
+                for (; k < len && y - k > base.y; ++k) {
+                    ivec3 q = p - UP * k;
+                    if (imageLoad(materialImg, pV(q)).r != MAT_AIR || imageLoad(waterA, pV(q)).r != 0u) break;
+                    imageStore(materialImg, pV(q), uvec4(MAT_DEAD_VINE));
+                }
+                y -= max(k - 1, 0);
+            }
+        }
+        ceiling = bareRock(m);
+    }
+}
+
+void main() {
+    if (pc.misc.x == 1u) {
+        seedDeadVines();
+    } else {
+        growTick();
+    }
+}

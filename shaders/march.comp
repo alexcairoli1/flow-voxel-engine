@@ -109,12 +109,34 @@ bool cellSolid(ivec3 v, ivec3 s, uint faces) {
     return e == 0 || erosionNoise(worldVoxel(v) * 3 + s) >= erosionCut(e);
 }
 
+// Plants that stand in an air voxel are shaped from its sub-voxels instead:
+// a vine is a strand one sub-voxel thick (its column set per strand, so a
+// strand lines up from voxel to voxel; living ones carry leaves), a fungus a
+// stalk under a cap. Always traced this way, near or far.
+bool plantCellSolid(uint m, ivec3 v, ivec3 s) {
+    ivec3 w = worldVoxel(v);
+    if (m == MAT_FUNGUS) {
+        bool tall = hash01(w + ivec3(2, 0, 0)) < 0.5;
+        int capY = tall ? 2 : 1;
+        if (s.y > capY) return false;
+        if (s.y < capY) return s.x == 1 && s.z == 1;
+        return s.x == 1 || s.z == 1 || hash01(w * 3 + s) < 0.45;
+    }
+    uint h = hash3(uvec3(w.x, 4421, w.z));
+    ivec2 col = ivec2(int(h % 3u), int((h / 3u) % 3u));
+    if (s.x == col.x && s.z == col.y) return true;
+    // Leaves: a sub-voxel beside the strand here and there (living vines only).
+    return m == MAT_VINE && abs(s.x - col.x) + abs(s.z - col.y) == 1 && hash01(w * 3 + s) < 0.12;
+}
+
 // Second-level DDA through the 3x3x3 sub-voxels of solid voxel v, from where
 // the ray entered it. False if every sub-voxel on the path is eroded, so the
 // ray carries on into the next voxel.
 bool microTrace(vec3 ro, vec3 rd, vec3 invDir, ivec3 stepDir, ivec3 v, float tEnter, vec3 nEnter,
                 inout Hit hit) {
-    uint faces = exposedFaces(v);
+    const uint m = hit.material;
+    const bool plant = isThinPlant(m);
+    uint faces = plant ? 0u : exposedFaces(v);
     vec3 local = (ro + rd * tEnter - vec3(v)) * 3.0;
     ivec3 s = clamp(ivec3(floor(local)), ivec3(0), ivec3(2));
     vec3 tMax = ((vec3(v * 3 + s) + max(vec3(stepDir), 0.0)) / 3.0 - ro) * invDir;
@@ -122,11 +144,11 @@ bool microTrace(vec3 ro, vec3 rd, vec3 invDir, ivec3 stepDir, ivec3 v, float tEn
     float t = tEnter;
     vec3 n = nEnter;
     for (int i = 0; i < 7; ++i) {
-        if (cellSolid(v, s, faces)) {
+        if (plant ? plantCellSolid(m, v, s) : cellSolid(v, s, faces)) {
             hit.t = t;
             hit.normal = n;
             hit.cell = v * 3 + s;
-            hit.recessed = i > 0 && cellExposure(s, faces) == 0;
+            hit.recessed = !plant && i > 0 && cellExposure(s, faces) == 0;
             return true;
         }
         int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
@@ -253,10 +275,13 @@ Hit traceScene(vec3 ro, vec3 rd) {
     // Near voxels are re-traced as sub-voxels. A voxel eroded all the way
     // through on this ray's path lets the march carry on behind it; after a
     // few of those the next voxel is taken as a plain cube.
-    for (int k = 0; k < 4; ++k) {
+    // Fungi and vines are always traced as sub-voxels (they are mostly air),
+    // so a ray may pass a few of them before it reaches rock.
+    for (int k = 0; k < 6; ++k) {
         trace(ro, rd, tStart, hit);
         // Per-voxel jitter of the radius keeps the LOD edge from showing as a clean sphere.
-        if (!hit.solid || k == 3 || hit.material == MAT_BEACON || hit.t >= microRadius * (0.9 + 0.2 * hash01(worldVoxel(hit.voxel)))) {
+        if (!hit.solid || k == 5 || hit.material == MAT_BEACON ||
+            (!isThinPlant(hit.material) && (k >= 3 || hit.t >= microRadius * (0.9 + 0.2 * hash01(worldVoxel(hit.voxel)))))) {
             break;
         }
         if (microTrace(ro, rd, invDir, stepDir, hit.voxel, hit.t, hit.normal, hit)) {
@@ -283,6 +308,14 @@ vec3 materialColour(uint m, ivec3 v) {
         base = vec3(0.20, 0.30, 0.08);
     } else if (m == MAT_FIRE_VENT) {
         base = vec3(0.40, 0.34, 0.10);
+    } else if (m == MAT_MOSS) {
+        base = mix(vec3(0.05, 0.20, 0.14), vec3(0.10, 0.34, 0.20), n2) * (0.8 + 0.4 * n);
+    } else if (m == MAT_FUNGUS) {
+        base = mix(vec3(0.24, 0.32, 0.30), vec3(0.36, 0.42, 0.38), n);
+    } else if (m == MAT_VINE) {
+        base = mix(vec3(0.06, 0.20, 0.10), vec3(0.12, 0.30, 0.14), n);
+    } else if (m == MAT_DEAD_VINE) {
+        base = mix(vec3(0.16, 0.13, 0.10), vec3(0.26, 0.22, 0.17), n);
     } else {
         base = vec3(0.5);
     }
@@ -301,6 +334,17 @@ vec3 lavaEmission(ivec3 v, float time) {
 vec3 beaconEmission(ivec3 v, float time) {
     float breath = 0.85 + 0.15 * sin(time * 1.3 + hash01(v) * 6.28);
     return vec3(0.25, 0.75, 2.2) * breath;
+}
+
+// Living plants glow faintly: fungus caps a soft cyan that pulses slowly,
+// specks of moss and vine leaves here and there. Dead vines do not.
+vec3 plantGlow(uint m, ivec3 cell, float time) {
+    float h = hash01(cell + ivec3(23, 7, 51));
+    float pulse = 0.75 + 0.25 * sin(time * 0.8 + h * 6.28);
+    if (m == MAT_FUNGUS) return vec3(0.04, 0.30, 0.26) * pulse * (0.6 + 0.4 * h);
+    if (m == MAT_MOSS) return h < 0.06 ? vec3(0.03, 0.22, 0.16) * pulse : vec3(0.0);
+    if (m == MAT_VINE) return h < 0.10 ? vec3(0.02, 0.14, 0.08) * pulse : vec3(0.0);
+    return vec3(0.0);
 }
 
 bool horror() { return (pc.misc.y & 4u) != 0u; }
@@ -1003,6 +1047,7 @@ void main() {
             vec3 albedo = materialColour(hit.material, lookVoxel) * cellTint;
             vec3 light = lavaLight + spotLights(pos + hit.normal * 0.05, hit.normal) + ambientFloor();
             colour = albedo * light * groove * cavity;
+            if (isPlant(hit.material)) colour += plantGlow(hit.material, cell, time);
         }
     }
 

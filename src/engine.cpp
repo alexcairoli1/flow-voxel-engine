@@ -60,6 +60,7 @@ const char* kShaderFiles[] = {
     "audio_probe.comp.spv",    "chunk_io.comp.spv",        "sonar_scan.comp.spv",       "map_view.comp.spv",
     "gas_seed.comp.spv",
     "nearby.comp.spv",          "spot_shadow.comp.spv",
+    "plants.comp.spv",
 };
 constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
 
@@ -688,6 +689,17 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
                  groups(uint32_t(b.size[2]), 8));
     }
     computeBarrier(cmd);
+    // Dead vines from the new caves' ceilings, before kept chunks go back.
+    for (const Box& b : boxes) {
+        PushConstants pc = basePush(0.0f);
+        for (int i = 0; i < 3; ++i) {
+            pc.camPos[i] = float(b.voxel[i]);
+            pc.camFwd[i] = float(b.size[i]);
+        }
+        pc.misc[0] = 1;
+        dispatch(cmd, Plants, pc, groups(uint32_t(b.size[0] * b.size[2]), 64), 1, 1);
+    }
+    computeBarrier(cmd);
     stampDetail(cmd, "gen");
     const VkDeviceSize area = slotAreaBase(slot) + packAreaWords();
     auto* words = static_cast<uint32_t*>(chunkIo_.mapped) + area;
@@ -932,6 +944,25 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
         stampFlow(6 + pass);
     }
     pc.misc[0] = 0;
+    // Plants, in a box around the camera (counted with the gases).
+    if (config_.plantSpeed > 0) {
+        PushConstants plants = pc;
+        const int full[3] = {dims_[0] / 4, dims_[1] / 4, dims_[2] / 4};
+        int size[3];
+        for (int i = 0; i < 3; ++i) {
+            size[i] = i == 1 ? full[i] : std::min(config_.plantWindowCells, full[i]);
+            const int lo = std::clamp(int(plantCentre_[i]) / 4 - size[i] / 2, 0, full[i] - size[i]);
+            plants.sonar[i] = float(lo);
+            plants.camFwd[i] = float(size[i]);
+        }
+        plants.misc[0] = 0;
+        const uint32_t cells = uint32_t(size[0]) * uint32_t(size[1]) * uint32_t(size[2]);
+        for (int k = 0; k < config_.plantSpeed; ++k) {
+            plants.misc[3] = tickIndex_ * uint32_t(config_.plantSpeed) + uint32_t(k);
+            dispatch(cmd, Plants, plants, groups(cells, 64), 1, 1);
+            computeBarrier(cmd);
+        }
+    }
     if (stampQuery != UINT32_MAX) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, stampQuery + QueryGas);
     }
@@ -1102,6 +1133,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         camera.position[i] -= float(origin_[i]);
         camera.sonarOrigin[i] -= float(origin_[i]);
     }
+    for (int i = 0; i < 3; ++i) plantCentre_[i] = camera.position[i];
     if (queryPool_ != VK_NULL_HANDLE) {
         computeBarrier(cmd);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryStream);
@@ -1512,6 +1544,26 @@ std::vector<Engine::Source> Engine::findSources() {
         }
     }
     gpu_.destroyBuffer(staging);
+    return out;
+}
+
+std::array<uint64_t, 16> Engine::materialCounts() {
+    const uint32_t w = uint32_t(dims_[0]), h = uint32_t(dims_[1]), d = uint32_t(dims_[2]);
+    std::array<uint64_t, 16> out{};
+    const uint32_t slab = 32;
+    GpuBuffer mats = gpu_.createBuffer(VkDeviceSize(w) * h * slab, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    for (uint32_t z0 = 0; z0 < d; z0 += slab) {
+        gpu_.immediate([&](VkCommandBuffer cmd) {
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageOffset = {0, 0, int32_t(z0)};
+            region.imageExtent = {w, h, slab};
+            vkCmdCopyImageToBuffer(cmd, material_.image, VK_IMAGE_LAYOUT_GENERAL, mats.buffer, 1, &region);
+        });
+        const auto* m = static_cast<const uint8_t*>(mats.mapped);
+        for (uint64_t i = 0; i < uint64_t(w) * h * slab; ++i) ++out[m[i] & 15u];
+    }
+    gpu_.destroyBuffer(mats);
     return out;
 }
 
