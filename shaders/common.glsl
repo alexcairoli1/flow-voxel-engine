@@ -209,6 +209,10 @@ const uint EDIT_BEACON = 4u;     // places a light beacon: a post of up to 3 vox
 const uint MAX_GAS_BLASTS = 256u;
 const uint MAX_CPU_EDITS = 64u;
 const uint MAX_CHARGES = 16u;
+// Spot lights (helmet lamp, vehicle headlights), each with a shadow map of
+// SPOT_SHADOW_RES^2 distances, stacked in one image (binding 27).
+const uint MAX_SPOTS = 3u;
+const int SPOT_SHADOW_RES = 256;
 
 struct Edit {
     vec4 posRadius;  // centre in voxels, radius in voxels

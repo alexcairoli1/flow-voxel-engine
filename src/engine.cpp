@@ -41,7 +41,8 @@ enum Binding : uint32_t {
     BindDirty = 24,
     BindSonarMap = 25,
     BindNearby = 26,
-    BindingCount = 27,
+    BindSpotShadow = 27,
+    BindingCount = 28,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -58,7 +59,7 @@ const char* kShaderFiles[] = {
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
     "audio_probe.comp.spv",    "chunk_io.comp.spv",        "sonar_scan.comp.spv",       "map_view.comp.spv",
     "gas_seed.comp.spv",
-    "nearby.comp.spv",
+    "nearby.comp.spv",          "spot_shadow.comp.spv",
     "plants.comp.spv",
 };
 constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
@@ -115,7 +116,10 @@ constexpr VkDeviceSize kPickOffset = kCpuEditsOffset + kMaxCpuEdits * kEditEntry
 constexpr VkDeviceSize kChargeInfoOffset = kPickOffset + 32;
 constexpr VkDeviceSize kChargesOffset = kChargeInfoOffset + 16;
 constexpr VkDeviceSize kVehicleOffset = kChargesOffset + kMaxCharges * 16;  // two vec4
-constexpr VkDeviceSize kEditBufferBytes = kVehicleOffset + 32;
+constexpr VkDeviceSize kSpotsOffset = kVehicleOffset + 32;  // uvec4 count, then three vec4 per spot
+constexpr uint32_t kMaxSpots = 3;                            // MAX_SPOTS in common.glsl
+constexpr uint32_t kSpotShadowRes = 256;                     // SPOT_SHADOW_RES
+constexpr VkDeviceSize kEditBufferBytes = kSpotsOffset + 16 + kMaxSpots * 48;
 
 // Per frame slot: the liquid active list header (count, 1, 1, material
 // changes), the gas active list header (count, 1, 1, fire tiles), the gas
@@ -200,7 +204,7 @@ Engine::~Engine() {
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_}) {
+                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
         gpu_.destroyImage(*img);
     }
     gpu_.destroyBuffer(gasChanged_);
@@ -222,7 +226,7 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_, &sonarMap_}) {
+          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -253,6 +257,8 @@ void Engine::createResources() {
     gasB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable);
     gasEmit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, light, clearable);
     sonarMap_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, light, storage);
+    spotShadow_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, {kSpotShadowRes, kSpotShadowRes * kMaxSpots, 1},
+                                   storage);
     gasChanged_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * 2 * sizeof(uint32_t),
                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     gasActiveList_ = gpu_.createBuffer(16 + VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
@@ -303,7 +309,7 @@ void Engine::createResources() {
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
         for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                              &gasA_, &gasB_, &gasEmit_, &sonarMap_}) {
+                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -375,7 +381,7 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 13 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 14 * 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 2},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
@@ -454,6 +460,7 @@ void Engine::writeDescriptors() {
     storageBuffer(BindDirty, dirty_);
     storageImage(BindSonarMap, sonarMap_);
     storageBuffer(BindNearby, nearbyBuffer_);
+    storageImage(BindSpotShadow, spotShadow_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSets_[0];
@@ -1175,6 +1182,25 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
                                   vehicle_.drillPitch, vehicle_.drillSpin, vehicle_.visible ? 1.0f : 0.0f,
                                   vehicle_.lights ? 1.0f : 0.0f};
         vkCmdUpdateBuffer(cmd, edits_.buffer, kVehicleOffset, sizeof(vehicle), vehicle);
+        // Spot lights, in window voxels.
+        struct GpuSpots {
+            uint32_t count[4];
+            float data[kMaxSpots * 12];
+        } gs{};
+        gs.count[0] = uint32_t(std::min<size_t>(spots_.size(), kMaxSpots));
+        for (uint32_t i = 0; i < gs.count[0]; ++i) {
+            const SpotLight& l = spots_[i];
+            float* d = gs.data + i * 12;
+            for (int k = 0; k < 3; ++k) {
+                d[k] = l.position[k] - float(origin_[k]);
+                d[4 + k] = l.direction[k];
+                d[8 + k] = l.colour[k];
+            }
+            d[3] = l.range;
+            d[7] = std::cos(l.outerAngle);
+            d[11] = std::cos(l.innerAngle);
+        }
+        vkCmdUpdateBuffer(cmd, edits_.buffer, kSpotsOffset, sizeof(gs), &gs);
         if (info[0] > 0) {
             vkCmdUpdateBuffer(cmd, edits_.buffer, kChargesOffset, info[0] * 16, centres);
         }
@@ -1285,7 +1311,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     pc.camRight[3] = camera.aspect;
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
     pc.misc[0] = uint32_t(std::max(0.0f, camera.sonarRange));
-    pc.misc[1] = (camera.gasFog ? 1u : 0u) | (camera.sonarXray ? 2u : 0u);
+    pc.misc[1] = (camera.gasFog ? 1u : 0u) | (camera.sonarXray ? 2u : 0u) | (camera.horror ? 4u : 0u);
     pc.dims[3] = int32_t(std::max(0.0f, camera.microRadius));
     for (int i = 0; i < 3; ++i) {
         pc.sonar[i] = camera.sonarOrigin[i];
@@ -1310,6 +1336,12 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         map.sonar[3] = camera.position[1] + mapView_.cutAbove;
         dispatch(cmd, MapView, map, groups((config_.renderWidth + 1) / 2, 8), groups((config_.renderHeight + 1) / 2, 8), 1);  // 2x2 pixels a ray
     } else {
+        if (!spots_.empty()) {
+            // Shadow maps for the spot lights, then the march.
+            dispatch(cmd, SpotShadow, pc, kSpotShadowRes / 8, kSpotShadowRes / 8,
+                     uint32_t(std::min<size_t>(spots_.size(), kMaxSpots)));
+            computeBarrier(cmd);
+        }
         dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
     }
     if (overlayLines_ > 0) {

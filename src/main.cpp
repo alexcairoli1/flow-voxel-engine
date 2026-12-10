@@ -71,6 +71,7 @@ struct Options {
     int plantSpeed = 1;
     bool noFog = false;
     bool noXray = false;
+    bool classic = false;  // old lighting: no horror darkness or dust
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -130,6 +131,7 @@ void printUsage() {
         "  --sonar-m N         headless: show a sonar pulse frozen at radius N metres from the camera\n"
         "  --no-fog            do not draw gas (G toggles it in the window)\n"
         "  --no-xray           the sonar wave does not show what is behind the rock\n"
+        "  --classic           the old lighting: lava glow carries far, no dust in the air (F3 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
@@ -145,7 +147,7 @@ void printUsage() {
         "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
-        "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
+        "          M micro-voxels on/off, G gas fog on/off, F3 horror lighting on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
         "Tools:    1 pickaxe, 2 drill, 3 charges, 4 light beacon; left mouse uses the tool (hold to keep swinging or drilling,\n"
         "          click to place a charge or beacon); right mouse or X sets off every charge;\n"
         "          beacons glow blue and show on the sonar map, the pickaxe knocks them down\n");
@@ -202,6 +204,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--plant-speed") o.plantSpeed = std::max(0, std::atoi(next()));
         else if (a == "--no-fog") o.noFog = true;
         else if (a == "--no-xray") o.noXray = true;
+        else if (a == "--classic") o.classic = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -320,6 +323,7 @@ struct ViewEffects {
     float sonarRange = 40.0f;
     bool gasFog = true;
     bool sonarXray = true;
+    bool horror = true;  // dark caves, dust in the beams (F3)
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -418,6 +422,66 @@ struct Avatar {
             cam.pitch = pitch;
         }
     }
+    // The helmet lamp lags a little behind the view, so its beam sways as you
+    // turn. Unit vector, world space.
+    float lampDir[3] = {0.0f, 0.0f, 1.0f};
+    bool lampAimed = false;
+
+    // Spot lights for the engine: the helmet lamp (on foot or flying, when on)
+    // and the vehicle's two headlights (whenever it is out). snap: aim the
+    // lamp straight at the view (no sway), for a cut to another camera.
+    std::vector<SpotLight> spots(const FlyCamera& cam, float vs, bool lamp, float dt, bool snap) {
+        std::vector<SpotLight> out;
+        float f[3], r[3], u[3];
+        cam.basis(f, r, u);
+        const float k = (snap || !lampAimed) ? 1.0f : 1.0f - std::exp(-dt * 14.0f);
+        float len = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            lampDir[i] += (f[i] - lampDir[i]) * k;
+            len += lampDir[i] * lampDir[i];
+        }
+        len = std::sqrt(std::max(len, 1e-8f));
+        for (float& c : lampDir) c /= len;
+        lampAimed = true;
+        if (lamp && mode != Mode::Drive) {
+            // On the helmet: a hand above the eyes and a little to the right,
+            // so the shadows it casts peek out from behind what they belong to.
+            SpotLight l{};
+            for (int i = 0; i < 3; ++i) {
+                l.position[i] = ((i == 0 ? cam.x : (i == 1 ? cam.y : cam.z)) + u[i] * 0.14f + r[i] * 0.10f) / vs;
+                l.direction[i] = lampDir[i];
+            }
+            l.colour[0] = 2.3f, l.colour[1] = 2.2f, l.colour[2] = 2.0f;
+            l.range = 32.0f / vs;
+            l.outerAngle = 0.46f;  // ~26 degrees
+            l.innerAngle = 0.17f;
+            out.push_back(l);
+        }
+        if (vehiclePlaced) {
+            const float sy = std::sin(vehicle.yaw), cy = std::cos(vehicle.yaw);
+            const float fwd[3] = {sy, 0.0f, cy}, right[3] = {cy, 0.0f, -sy};
+            const float down = 0.10f;  // aimed a little at the floor ahead
+            for (float side : {-1.0f, 1.0f}) {
+                // On the hull's nose (see applyVehicle in march.comp).
+                SpotLight l{};
+                const float local[3] = {side * 0.44f, 0.86f, 0.90f};
+                for (int i = 0; i < 3; ++i) {
+                    l.position[i] = vehicle.body.pos[i] / vs + (right[i] * local[0] + fwd[i] * local[2]) / vs;
+                }
+                l.position[1] += local[1] / vs;
+                l.direction[0] = fwd[0] * std::cos(down);
+                l.direction[1] = -std::sin(down);
+                l.direction[2] = fwd[2] * std::cos(down);
+                l.colour[0] = 3.2f, l.colour[1] = 2.9f, l.colour[2] = 2.4f;
+                l.range = 45.0f / vs;
+                l.outerAngle = 0.52f;  // ~30 degrees
+                l.innerAngle = 0.22f;
+                out.push_back(l);
+            }
+        }
+        return out;
+    }
+
     VehicleView view(float vs, bool lights) const {
         VehicleView v;
         v.visible = vehiclePlaced;
@@ -447,6 +511,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.sonarRange = fx.sonarRange / voxelSize;
     s.gasFog = fx.gasFog;
     s.sonarXray = fx.sonarXray;
+    s.horror = fx.horror;
     return s;
 }
 
@@ -574,6 +639,7 @@ int runHeadless(const Options& o) {
     fx.sonarRadius = o.sonarM;
     fx.gasFog = !o.noFog;
     fx.sonarXray = !o.noXray;
+    fx.horror = !o.classic;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -729,6 +795,7 @@ int runHeadless(const Options& o) {
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+        engine.setSpots(avatar.spots(cam, engine.voxelSize(), fx.lamp, 1.0f / 30.0f, false));
         engine.recordFrame(cmd, 0,
                            toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, fx), time,
                            1);
@@ -961,6 +1028,7 @@ int runHeadless(const Options& o) {
             VK_CHECK(vkResetCommandBuffer(cmd, 0));
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+            engine.setSpots(avatar.spots(cam, engine.voxelSize(), fx.lamp, 0.0f, true));
             engine.recordFrame(cmd, 0,
                                toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, fx),
                                float(o.frames) / 30.0f, 0);
@@ -1046,6 +1114,7 @@ int runWindowed(const Options& o) {
     fx.sonarRange = o.sonarRangeM;
     fx.gasFog = !o.noFog;
     fx.sonarXray = !o.noXray;
+    fx.horror = !o.classic;
     const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
@@ -1131,6 +1200,7 @@ int runWindowed(const Options& o) {
                     sonarPinged = true;
                 }
                 if (e.key.key == SDLK_F2) speaker.setMuted(!speaker.muted());
+                if (e.key.key == SDLK_F3) fx.horror = !fx.horror;
                 if (e.key.key == SDLK_F5) saveRequested = true;
                 if (e.key.key == SDLK_N) map.open = !map.open;
                 if (e.key.key == SDLK_LEFTBRACKET) map.cutAbove = std::max(-200.0f, map.cutAbove - 10.0f);
@@ -1313,6 +1383,7 @@ int runWindowed(const Options& o) {
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
 
         const float time = float(double(now - start) / double(freq));
+        engine->setSpots(avatar.spots(cam, engine->voxelSize(), fx.lamp, float(dt), false));
         engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, fx), time,
                             ticks);
 
@@ -1386,8 +1457,8 @@ int runWindowed(const Options& o) {
                 std::snprintf(l3, sizeof(l3), "AWAKE: LIQUID BRICKS %u  GAS TILES %u  BURNING %u   %s   %uX%u %s",
                               s.activeBricks, s.activeGasTiles, s.fireTiles, lightState, render.width, render.height,
                               swapchain->presentModeName());
-                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  G GAS %s  L LAMP  F2 SOUND %s  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
-                              fx.microM > 0.0f ? "ON" : "OFF", fx.gasFog ? "ON" : "OFF",
+                std::snprintf(l4, sizeof(l4), "Q SONAR  M MICRO %s  G GAS %s  L LAMP  F3 DARK %s  F2 SOUND %s  F1 STATS  F11 FULLSCREEN  TAB MOUSE  ESC QUIT",
+                              fx.microM > 0.0f ? "ON" : "OFF", fx.gasFog ? "ON" : "OFF", fx.horror ? "ON" : "OFF",
                               speaker.isOpen() ? (speaker.muted() ? "OFF" : "ON") : "NONE");
                 const PickResult& pick = engine->pick();
                 char aim[48] = "NOTHING";

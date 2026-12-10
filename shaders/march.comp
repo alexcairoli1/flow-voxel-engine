@@ -3,11 +3,19 @@
 #include "common.glsl"
 #include "noise.glsl"
 #include "edits.glsl"
+#include "spots.glsl"
 
 // Primary visibility by hierarchical ray marching, one invocation per pixel.
 // Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
 // only bricks that hold something are walked voxel by voxel (DDA).
-// Lava is the only light in the world; the player carries a head lamp.
+// Lava (and the player's blue beacons) light the world through the light
+// volume; the helmet lamp and the vehicle's headlights are spot lights with
+// shadow maps (spots.glsl, spot_shadow.comp).
+//
+// Horror lighting (pc.misc.y bit 2): the light volume's glow is steepened so
+// lava lights the rock near it and the rest of a cave falls to black, and the
+// air holds dust: beams of the spot lights show in it (with the shadows of
+// the rock they pass), lava glow hazes it, and motes drift through the beams.
 //
 // Micro-voxel look: every 20 cm voxel is a 3x3x3 block of ~6.7 cm sub-voxels.
 // Near the camera (pc.dims.w voxels) the sub-voxels on exposed faces are
@@ -42,6 +50,7 @@ layout(binding = 8, rgba8) uniform writeonly image2D outputImg;
 layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 25, r8ui) uniform readonly uimage3D sonarMap;
+layout(binding = 27, r32f) uniform readonly image2D spotShadow;
 
 const int MAX_STEPS = 768;
 const uint WATER_VISIBLE = 24u;
@@ -338,17 +347,88 @@ vec3 plantGlow(uint m, ivec3 cell, float time) {
     return vec3(0.0);
 }
 
-vec3 sampleLight(vec3 pos, vec3 n) {
+bool horror() { return (pc.misc.y & 4u) != 0u; }
+
+// The frame's spot lights, unpacked once per workgroup (main fills it).
+shared Spot spotCache[MAX_SPOTS];
+
+// The light volume's glow as the scene sees it. With horror lighting on it is
+// steepened (L^2 / (L + k) per channel): bright light near lava hardly
+// changes, faint light far from it drops away, and reddens as it goes.
+vec3 caveLight(vec3 l) { return horror() ? l * l / (l + vec3(1.0)) : l; }
+
+// Light no lamp or lava reaches: just enough to make out shapes.
+vec3 ambientFloor() { return horror() ? vec3(0.0012, 0.0011, 0.0013) : vec3(0.004); }
+
+vec3 sampleLightRaw(vec3 pos, vec3 n) {
     // pos is in voxel units; the light volume covers the same space at 1/4 resolution.
     return texture(lightTex, lightUvw(pos + n * 2.5)).rgb;
 }
+vec3 sampleLight(vec3 pos, vec3 n) { return caveLight(sampleLightRaw(pos, n)); }
 
-vec3 headLamp(vec3 pos, vec3 n, vec3 rd, float t) {
-    if (pc.params.w < 0.5) return vec3(0.0);
-    float metres = t * pc.params.y;
-    float cone = smoothstep(0.82, 0.97, dot(rd, pc.camFwd.xyz));
-    float fall = 1.0 / (1.0 + 0.2 * metres * metres);
-    return vec3(1.0, 0.95, 0.85) * 1.3 * cone * fall * max(dot(n, -rd), 0.0);
+// Share of spot i's light reaching pos, from its shadow map. d is the unit
+// direction from the lamp, dist the distance (voxels). soft: 2x2 filtered.
+float spotShadowAt(uint i, Spot s, vec3 d, float dist, bool soft) {
+    vec2 uv = spotUv(s, d);
+    vec2 f = (uv * 0.5 + 0.5) * float(SPOT_SHADOW_RES) - 0.5;
+    // The bias grows with the texel's footprint at this distance.
+    float bias = 1.2 + dist * s.tanOuter * 4.0 / float(SPOT_SHADOW_RES);
+    int y0 = int(i) * SPOT_SHADOW_RES;
+    if (!soft) {
+        ivec2 tc = clamp(ivec2(f + 0.5), ivec2(0), ivec2(SPOT_SHADOW_RES - 1));
+        return dist - bias < imageLoad(spotShadow, tc + ivec2(0, y0)).r ? 1.0 : 0.0;
+    }
+    ivec2 t0 = ivec2(floor(f));
+    vec2 w = f - vec2(t0);
+    vec4 lit;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 tc = clamp(t0 + ivec2(k & 1, k >> 1), ivec2(0), ivec2(SPOT_SHADOW_RES - 1));
+        lit[k] = dist - bias < imageLoad(spotShadow, tc + ivec2(0, y0)).r ? 1.0 : 0.0;
+    }
+    return mix(mix(lit.x, lit.y, w.x), mix(lit.z, lit.w, w.x), w.y);
+}
+
+// Light on a surface at pos (voxels) with normal n from every spot light.
+vec3 spotLights(vec3 pos, vec3 n) {
+    vec3 sum = vec3(0.0);
+    uint count = min(spotInfo.x, MAX_SPOTS);
+    for (uint i = 0u; i < count; ++i) {
+        Spot s = spotCache[i];
+        vec3 l = pos - s.pos;
+        float dist = length(l);
+        vec3 d = l / max(dist, 1e-4);
+        float cosA = dot(d, s.dir);
+        float ndl = dot(n, -d);
+        if (cosA <= s.cosOuter || dist >= s.range || ndl <= 0.0) continue;
+        float shadow = spotShadowAt(i, s, d, dist, true);
+        sum += s.colour * (spotCone(s, cosA) * spotFalloff(s, dist, pc.params.y) * shadow * ndl);
+    }
+    return sum;
+}
+
+// Light the spots scatter toward the camera from a point in the air: the
+// beams in dust and gas. Mildly forward scattering (Henyey-Greenstein), so a
+// beam pointed at the camera glares and one seen from the side is fainter.
+vec3 spotScatter(vec3 pos, vec3 rd) {
+    vec3 sum = vec3(0.0);
+    uint count = min(spotInfo.x, MAX_SPOTS);
+    const float g = 0.45;
+    for (uint i = 0u; i < count; ++i) {
+        Spot s = spotCache[i];
+        vec3 l = pos - s.pos;
+        float dist = length(l);
+        vec3 d = l / max(dist, 1e-4);
+        float cosA = dot(d, s.dir);
+        if (cosA <= s.cosOuter || dist >= s.range) continue;
+        float shadow = spotShadowAt(i, s, d, dist, false);
+        float c = dot(d, -rd);
+        float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5);
+        // The air close to the lamp: falloff without the surface's cap of 1.
+        float m = dist * pc.params.y;
+        float near = 1.0 + 0.6 / (0.15 + m * m);
+        sum += s.colour * (spotCone(s, cosA) * spotFalloff(s, dist, pc.params.y) * near * shadow * phase);
+    }
+    return sum;
 }
 
 uint waterAt(ivec3 v) {
@@ -367,7 +447,6 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
     float t = max(span.x, 0.0) + 1e-3;
     vec3 transmit = vec3(1.0);
     vec3 scatter = vec3(0.0);
-    float lampCone = pc.params.w > 0.5 ? smoothstep(0.82, 0.97, dot(rd, pc.camFwd.xyz)) : 0.0;
     for (int i = 0; i < 128 && t < tStop; ++i) {
         vec3 pos = ro + rd * t;
         ivec3 c = clamp(ivec3(floor(pos)), ivec3(0), pc.dims.xyz - 1) >> 5;
@@ -387,9 +466,7 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
             float sigma = sSteam + sToxic + sFire;
             vec3 albedo = (sSteam * vec3(0.85, 0.85, 0.88) + sToxic * vec3(0.30, 0.65, 0.12) +
                            sFire * vec3(0.55, 0.50, 0.25)) / max(sigma, 1e-5);
-            float metres = t * pc.params.y;
-            vec3 light = texture(lightTex, lightUvw(pos)).rgb + vec3(0.002) +
-                         vec3(1.0, 0.95, 0.85) * 1.1 * lampCone / (1.0 + 0.2 * metres * metres);
+            vec3 light = caveLight(texture(lightTex, lightUvw(pos)).rgb) + vec3(0.002) + spotScatter(pos, rd);
             float a = 1.0 - exp(-sigma * dt);
             vec3 flame = vec3(3.0, 1.0, 0.2) * g.a * g.a * 0.35 * dt;
             scatter += transmit * (albedo * light * a + flame);
@@ -399,6 +476,128 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
         t += dt;
     }
     colour = colour * transmit + scatter;
+}
+
+// Dust in the air, for horror lighting: lamp beams (shadowed by the rock
+// they pass), warm haze where lava light is, out to DUST_RANGE_M. 16 samples
+// along the ray, spaced closer near the camera, jittered per pixel and frame
+// (the grain reads as film grain in the dark).
+const float DUST_RANGE_M = 40.0;
+const float DUST_DENSITY = 0.05;  // per metre, scaled by the drifting noise
+
+// Interleaved gradient noise: a cheap per-pixel jitter, shifted each frame.
+float pixelJitter(ivec2 pixel) {
+    vec2 p = vec2(pixel) + 5.588238 * float(pc.misc.z & 63u);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// Cheap smooth noise for the dust clouds: a few crossed sines, about -1..1.
+float dustNoise(vec3 m) {
+    return (sin(m.x * 0.9 + sin(m.z * 0.7)) + sin(m.z * 0.8 + sin(m.y * 1.1 + m.x * 0.3)) +
+            sin(m.y * 0.75 + sin(m.x * 0.6))) / 3.0;
+}
+
+// Dust is soft, so each 2x2 block of pixels (a quad of the 8x8 workgroup)
+// shares one ray through its centre: each of the four invocations takes a
+// quarter of it (4 of the 16 samples) and leaves its share in shared memory;
+// each pixel then adds up the quarters in front of its own surface.
+shared vec4 dustPart[64];
+
+// Called by every invocation of the workgroup (it has barriers).
+void applyDust(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout vec3 colour) {
+    uint li = gl_LocalInvocationIndex;
+    uvec2 lp = gl_LocalInvocationID.xy;
+    uint q0 = (lp.x & ~1u) + 8u * (lp.y & ~1u);
+    uint lane = (lp.x & 1u) + 2u * (lp.y & 1u);
+    float vs = pc.params.y;
+    float tEnd = DUST_RANGE_M / vs;
+
+    vec2 centre = vec2(pixel & ~1) + 1.0;
+    vec2 ndc = centre / vec2(size) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * pc.camFwd.w * pc.camRight.w +
+                        pc.camUp.xyz * ndc.y * pc.camFwd.w);
+    float jitter = pixelJitter(pixel >> 1);
+    // Samples closer together near the camera: t = tEnd * u^2. Lane k takes u in [k/4, (k+1)/4).
+    vec3 acc = vec3(0.0);
+    const int N = 4;
+    for (int i = 0; i < N; ++i) {
+        float u = (float(lane) + (float(i) + jitter) / float(N)) / 4.0;
+        float t = tEnd * u * u;
+        float dtM = tEnd * vs * 2.0 * u / float(4 * N);  // this sample's share of the ray, metres
+        vec3 p = ro + rd * t;
+        vec3 m = worldPos(p) * vs;
+        // Slow-drifting clouds of dust: thick here, thin there.
+        float cloud = 0.55 + 0.6 * dustNoise(m * 0.35 + vec3(0.05, -0.03, 0.04) * time);
+        float density = DUST_DENSITY * clamp(cloud, 0.1, 1.3);
+        vec3 lava = caveLight(texture(lightTex, lightUvw(p)).rgb);
+        acc += density * dtM * (spotScatter(p, rd) * 0.8 + lava * 0.3);
+    }
+    dustPart[li] = vec4(acc, 0.0);
+    barrier();
+    // This pixel's surface along the quad's ray, as u.
+    float uMe = sqrt(clamp(distT / tEnd, 0.0, 1.0));
+    vec3 sum = vec3(0.0);
+    for (uint k = 0u; k < 4u; ++k) {
+        float share = clamp(uMe * 4.0 - float(k), 0.0, 1.0);
+        sum += dustPart[q0 + (k & 1u) + 8u * (k >> 1u)].rgb * share;
+    }
+    colour += sum;
+}
+
+// Dust motes drifting through the light: a few specks per cubic metre near
+// the camera (out to MOTE_RANGE_M), each a tiny bright point lit by the spots
+// and the lava glow. Walks a 0.6 m grid along the ray; each cell holds one
+// mote or none, swaying inside the cell and sinking slowly.
+const float MOTE_RANGE_M = 7.0;
+const float MOTE_CELL_M = 0.6;
+
+void applyMotes(vec3 ro, vec3 rd, float distT, float time, float pixelAngle, inout vec3 colour) {
+    float vs = pc.params.y;
+    float cellV = MOTE_CELL_M / vs;  // cell size, voxels
+    float tEnd = min(distT, MOTE_RANGE_M / vs);
+    // In mote cells, world-anchored so they don't shift as the window moves.
+    vec3 o = worldPos(ro) / cellV;
+    vec3 invDir = 1.0 / rd;
+    ivec3 c = ivec3(floor(o));
+    ivec3 stepDir = ivec3(sign(rd));
+    vec3 tMax = (vec3(c) + max(vec3(stepDir), 0.0) - o) * invDir;
+    vec3 tDelta = abs(invDir);
+    float tCellEnd = tEnd / cellV;
+    float t = 0.0;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 28 && t < tCellEnd; ++i) {
+        // One hash per cell: presence, then three bytes for the position.
+        uint hh = hash3(uvec3(c + ivec3(0, 0, 7919)));
+        float h = float(hh & 255u) / 256.0;
+        if (h < 0.45) {
+            vec3 r = vec3(uvec3(hh >> 8u, hh >> 16u, hh >> 24u) & 255u) / 256.0;
+            float ph = h * 40.0;
+            vec3 sway = vec3(sin(time * 0.37 + ph), sin(time * 0.23 + ph * 1.7), sin(time * 0.31 + ph * 2.3)) * 0.18;
+            vec3 local = 0.2 + 0.6 * r + sway;
+            local.y = fract(local.y - time * 0.02 * (0.5 + r.x));  // sinking, wrapping in its cell
+            vec3 q = (vec3(c) + local) * cellV - vec3(win.origin.xyz);  // window voxels
+            vec3 oq = q - ro;
+            float tc = dot(oq, rd);
+            if (tc > 5.0 && tc < distT) {
+                float d2 = max(dot(oq, oq) - tc * tc, 0.0);
+                // At least about a pixel across; smaller specks keep their energy.
+                float size = 0.08;  // voxels (1.6 cm)
+                float rad = max(size, tc * pixelAngle * 0.7);
+                float w = exp(-d2 / (rad * rad)) * (size * size) / (rad * rad);
+                if (w > 0.002) {
+                    vec3 lit = spotScatter(q, rd) + caveLight(texture(lightTex, lightUvw(q)).rgb) * 0.5;
+                    float glint = 0.6 + 0.4 * sin(time * 3.0 + ph * 5.0);
+                    sum += lit * w * glint * 3.0;
+                }
+            }
+        }
+        int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
+        t = tMax[axis];
+        c[axis] += stepDir[axis];
+        tMax[axis] += tDelta[axis];
+    }
+    colour += sum;
 }
 
 // Moving surface detail for water, in [-1, 1], plus a foam amount in [0, 1].
@@ -469,7 +668,7 @@ void applyCharges(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout 
             if (t > 0.0 && t < distT) {
                 vec3 p = ro + rd * t;
                 vec3 nrm = normalize(p - ch.xyz);
-                vec3 light = sampleLight(p, nrm) + headLamp(p, nrm, rd, t) + vec3(0.01);
+                vec3 light = sampleLight(p, nrm) + spotLights(p, nrm) + vec3(0.01);
                 // Casing with a band, and the light on top.
                 float band = abs(nrm.y) < 0.25 ? 0.5 : 1.0;
                 colour = vec3(0.16, 0.15, 0.13) * band * light;
@@ -583,7 +782,7 @@ void applyVehicle(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout 
     } else {
         albedo = vec3(0.32, 0.30, 0.28);  // steel bit
     }
-    vec3 light = sampleLight(wp, wn) + headLamp(wp, wn, rd, best) + vec3(0.012);
+    vec3 light = sampleLight(wp, wn) + spotLights(wp + wn * 0.3, wn) + ambientFloor() * 3.0;
     vec3 c = albedo * light;
     // Sheen on the steel and the hull.
     if (part >= 2) c += vec3(0.08) * pow(max(dot(reflect(rd, wn), normalize(vec3(0.3, 1.0, 0.2))), 0.0), 16.0) * light;
@@ -797,6 +996,9 @@ void main() {
     vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * tanHalf * aspect + pc.camUp.xyz * ndc.y * tanHalf);
     vec3 ro = pc.camPos.xyz;
 
+    if (gl_LocalInvocationIndex < MAX_SPOTS) spotCache[gl_LocalInvocationIndex] = getSpot(gl_LocalInvocationIndex);
+    barrier();
+
     rd = safeDirection(rd);
     Hit hit = traceScene(ro, rd);
     float time = pc.params.x;
@@ -830,8 +1032,9 @@ void main() {
             cavity = hit.micro ? (hit.recessed ? 0.5 : 1.0)
                                : mix(1.0, erosionNoise(cell) < erosionCut(1) ? 0.5 : 1.0, detail);
         }
-        vec3 lavaLight = sampleLight(pos, hit.normal);
-        temperature = 1.0 - exp(-lightHeat(lavaLight) * 2.0);
+        vec3 rawLight = sampleLightRaw(pos, hit.normal);
+        temperature = 1.0 - exp(-lightHeat(rawLight) * 2.0);
+        vec3 lavaLight = caveLight(rawLight);
         if (isHot(hit.material)) {
             vec3 e = detail > 0.0 ? mix(lavaEmission(lookVoxel, time), lavaEmission(cell, time), detail)
                                   : lavaEmission(lookVoxel, time);
@@ -842,7 +1045,7 @@ void main() {
             temperature = 0.3;
         } else {
             vec3 albedo = materialColour(hit.material, lookVoxel) * cellTint;
-            vec3 light = lavaLight + headLamp(pos, hit.normal, rd, hit.t) + vec3(0.004);
+            vec3 light = lavaLight + spotLights(pos + hit.normal * 0.05, hit.normal) + ambientFloor();
             colour = albedo * light * groove * cavity;
             if (isPlant(hit.material)) colour += plantGlow(hit.material, cell, time);
         }
@@ -850,7 +1053,7 @@ void main() {
 
     if (hit.water) {
         vec3 wpos = ro + rd * hit.waterT;
-        vec3 light = sampleLight(wpos, hit.waterNormal) + headLamp(wpos, hit.waterNormal, rd, hit.waterT);
+        vec3 light = sampleLight(wpos, hit.waterNormal) + spotLights(wpos, hit.waterNormal) + ambientFloor();
         float depth = hit.waterDepth * pc.params.y;
         vec3 absorb = exp(-vec3(0.45, 0.12, 0.08) * depth * 5.0);
         float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, hit.waterNormal), 0.0), 5.0);
@@ -882,7 +1085,11 @@ void main() {
     // Thin dark haze so distance reads in the gloom.
     float metres = distT * pc.params.y;
     float haze = 1.0 - exp(-metres * 0.012);
-    colour = mix(colour, vec3(0.004, 0.003, 0.003), haze);
+    colour = mix(colour, horror() ? vec3(0.0008, 0.0006, 0.0006) : vec3(0.004, 0.003, 0.003), haze);
+    if (horror()) {
+        applyDust(pixel, size, ro, distT, time, colour);
+        applyMotes(ro, rd, distT, time, pixelAngle, colour);
+    }
 
     float sonarRadius = pc.sonar.w;
     if (sonarRadius > 0.0 && distT < 3999.0) {
