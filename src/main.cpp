@@ -46,7 +46,7 @@ struct Options {
     float voxelCm = 20.0f;
     float extentM = 128.0f;
     float heightM = 64.0f;
-    int streamChunks = 20;
+    int streamChunks = 10;
     std::string saveFile = "world.fvesave";  // F5 saves here, F9 loads
     std::string loadPath;                    // load this world at start
     std::string savePath;                    // headless: save the world at the end
@@ -94,7 +94,7 @@ void printUsage() {
         "  --extent-m N        size across of the window of the world kept on the GPU, in metres (default 128);\n"
         "                      the world itself goes on in every direction and the window follows the camera\n"
         "  --height-m N        world height in metres (default 64)\n"
-        "  --stream-chunks N   32^3-voxel chunks generated per frame as the window moves (default 20)\n"
+        "  --stream-chunks N   32^3-voxel chunks generated per frame as the window moves (default 10)\n"
         "  --save-file PATH    where F5 saves the world and F9 loads it from (default world.fvesave)\n"
         "  --load PATH         start from a saved world\n"
         "  --save PATH         headless: save the world at the end\n"

@@ -17,7 +17,7 @@ struct EngineConfig {
     float height = 64.0f;     // world height in metres (y)
     // Chunks (32^3 voxels) generated per frame as the window moves; the
     // rest of a newly uncovered slab follows on the next frames.
-    int streamChunksPerFrame = 20;
+    int streamChunksPerFrame = 10;
     uint32_t renderWidth = 1920;
     uint32_t renderHeight = 1080;
     std::string shaderDir;
@@ -389,6 +389,9 @@ private:
         int size[3];   // light cells
         int stepsLeft;
     };
+    // Grows `into` to cover `job` when the two are boxes side by side on
+    // one slab; false (nothing changed) otherwise.
+    static bool mergeLightJob(LightJob& into, const LightJob& job);
     void writeWindowUbo(VkCommandBuffer cmd);
     // Moves the window one chunk toward the camera if it has drifted from
     // the middle: packs the changed chunks leaving it, then fills the strip

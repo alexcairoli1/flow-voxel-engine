@@ -143,6 +143,8 @@ constexpr VkDeviceSize kProbeBytes = kProbeEmittersOffset + kAudioMaxEmitters * 
 constexpr uint32_t kReadbackBytes = kReadbackAudio + uint32_t(kProbeBytes);
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
+// cave_gen.comp's workgroup: a 4 x 32 x 4 block of voxels.
+constexpr uint32_t kGenGroup[3] = {4, 32, 4};
 
 enum Query : uint32_t {
     QueryStart = 0,
@@ -545,8 +547,8 @@ void Engine::fillRock(VkCommandBuffer cmd, const int voxel[3], const int size[3]
         pc.camFwd[i] = float(size[i]);
     }
     pc.misc[0] = 1;
-    dispatch(cmd, CaveGen, pc, groups(uint32_t(size[0]), 8), groups(uint32_t(size[1]), 8),
-             groups(uint32_t(size[2]), 8));
+    dispatch(cmd, CaveGen, pc, groups(uint32_t(size[0]), kGenGroup[0]), groups(uint32_t(size[1]), kGenGroup[1]),
+             groups(uint32_t(size[2]), kGenGroup[2]));
     computeBarrier(cmd);
     stampDetail(cmd, "rock");
     // The rock fill wrote brick occupancy and the light cells itself.
@@ -653,6 +655,11 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
     };
     std::vector<Box> boxes;
     uint32_t cells = 0;
+    // One box a frame; more only when more than a slab is waiting (flying
+    // fast), up to three.
+    const int boxCells = std::max(1, config_.streamChunksPerFrame / (dims_[1] / kChunk));
+    const size_t slabBoxes = size_t(std::max(1, std::max(dims_[0], dims_[2]) / kChunk / boxCells));
+    const size_t budget = all ? pending_.size() : std::min<size_t>(3, 1 + (pending_.empty() ? 0 : (pending_.size() - 1) / slabBoxes));
     while (!pending_.empty()) {
         const ChunkBox& b = pending_.front();
         Box w{};
@@ -670,8 +677,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
         }
         const uint32_t n = uint32_t(w.size[0] / kChunk) * uint32_t(w.size[1] / kChunk) * uint32_t(w.size[2] / kChunk);
         if (cells + n > uploadCapacity_ && !boxes.empty()) break;
-        // One box a frame, more while a backlog builds (flying fast).
-        if (!all && boxes.size() >= std::min<size_t>(2, 1 + pending_.size() / 12)) break;
+        if (boxes.size() >= budget) break;
         boxes.push_back(w);
         cells += n;
         pending_.pop_front();
@@ -685,10 +691,11 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
             pc.camPos[i] = float(b.voxel[i]);
             pc.camFwd[i] = float(b.size[i]);
         }
-        dispatch(cmd, CaveGen, pc, groups(uint32_t(b.size[0]), 8), groups(uint32_t(b.size[1]), 8),
-                 groups(uint32_t(b.size[2]), 8));
+        dispatch(cmd, CaveGen, pc, groups(uint32_t(b.size[0]), kGenGroup[0]), groups(uint32_t(b.size[1]), kGenGroup[1]),
+                 groups(uint32_t(b.size[2]), kGenGroup[2]));
     }
     computeBarrier(cmd);
+    stampDetail(cmd, "gen");
     // Dead vines from the new caves' ceilings, before kept chunks go back.
     for (const Box& b : boxes) {
         PushConstants pc = basePush(0.0f);
@@ -700,7 +707,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
         dispatch(cmd, Plants, pc, groups(uint32_t(b.size[0] * b.size[2]), 64), 1, 1);
     }
     computeBarrier(cmd);
-    stampDetail(cmd, "gen");
+    stampDetail(cmd, "vines");
     const VkDeviceSize area = slotAreaBase(slot) + packAreaWords();
     auto* words = static_cast<uint32_t*>(chunkIo_.mapped) + area;
     uint32_t* table = words + 4;
@@ -771,6 +778,9 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
             job.size[i] = b.size[i] / 4 + 2 * kBoxLightMargin;
         }
         job.stepsLeft = kBoxLightSteps;
+        // Boxes of one slab come one after another: one job grows over them
+        // instead of each spreading its own (their margins overlap).
+        if (!lightJobs_.empty() && mergeLightJob(lightJobs_.back(), job)) continue;
         lightJobs_.push_back(job);
     }
     computeBarrier(cmd);
@@ -788,6 +798,25 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
     stampDetail(cmd, "gasseed");
     // Light changes near the camera, too (lava coming into view).
     lightWindowFrames_ = std::max(lightWindowFrames_, 30);
+}
+
+bool Engine::mergeLightJob(LightJob& into, const LightJob& job) {
+    // Same extent on two axes, touching or overlapping on the third.
+    int differ = -1;
+    for (int i = 0; i < 3; ++i) {
+        if (into.voxel[i] == job.voxel[i] && into.size[i] == job.size[i]) continue;
+        if (differ >= 0) return false;
+        differ = i;
+    }
+    if (differ >= 0) {
+        const int a0 = into.voxel[differ], a1 = a0 + into.size[differ] * 4;
+        const int b0 = job.voxel[differ], b1 = b0 + job.size[differ] * 4;
+        if (b0 > a1 || a0 > b1) return false;
+        into.voxel[differ] = std::min(a0, b0);
+        into.size[differ] = (std::max(a1, b1) - into.voxel[differ]) / 4;
+    }
+    into.stepsLeft = job.stepsLeft;
+    return true;
 }
 
 void Engine::updateStreamStats() {
@@ -1120,9 +1149,10 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     if (detailPool_ != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, detailPool_, slot * kDetailStamps, kDetailStamps);
     stampDetail(cmd, "start");
     collectPack(slot);
-    // A frame that moves the window packs, fills and queues; generation
-    // waits for the next frame so the two costs don't stack.
-    if (!streamWindow(cmd, slot, worldCamera.position)) generatePending(cmd, slot, false);
+    // A frame that moves the window packs, fills and queues; every frame
+    // generates one box (a column of chunks) while any are waiting.
+    streamWindow(cmd, slot, worldCamera.position);
+    generatePending(cmd, slot, false);
     stampDetail(cmd, "end");
     detailOn_ = false;
     stats_.streamCpuMs =
