@@ -26,7 +26,7 @@ void main() {
     float d = length(vec3(c * 4) + 2.0 - pc.sonar.xyz);
     if (d < pc.camUp.x || d >= pc.sonar.w || d > pc.camUp.y) return;
 
-    int solid = 0, water = 0, hot = 0, magma = 0;
+    int solid = 0, water = 0, hot = 0, magma = 0, beacon = 0;
     ivec3 base = pV(c * 4);  // a light cell never straddles the seam
     for (int z = 0; z < 4; ++z) {
         for (int y = 0; y < 4; ++y) {
@@ -37,6 +37,9 @@ void main() {
                     magma++;  // veins in the rock: only shown where they meet open space
                 } else if (isHot(m)) {
                     hot++;
+                } else if (m == MAT_BEACON) {
+                    beacon++;
+                    solid++;
                 } else if (m != MAT_AIR) {
                     solid++;
                 } else if (imageLoad(waterA, p).r >= 128u) {
@@ -53,14 +56,15 @@ void main() {
         solid += hot;
         hot = 0;
     }
-    uint cls = hot > 0 ? MAP_LAVA
+    uint cls = beacon > 0 ? MAP_BEACON
+             : hot > 0 ? MAP_LAVA
              : water >= 8 ? MAP_WATER
              : solid == 64 ? MAP_SOLID
              : solid > 0 ? MAP_SURFACE
              : MAP_AIR;
     // Heat: how much lava light reaches the cell, on a log scale.
     vec3 l = imageLoad(lightA, pL(c)).rgb;
-    float warmth = hot > 0 ? 1.0 : magma > 0 ? 0.8 : clamp(log2(1.0 + dot(l, vec3(0.3, 0.6, 0.1))) / 8.0, 0.0, 1.0);
+    float warmth = hot > 0 ? 1.0 : magma > 0 ? 0.8 : clamp(log2(1.0 + lightHeat(l)) / 8.0, 0.0, 1.0);
     uint heat = uint(warmth * 31.0 + 0.5);
     imageStore(sonarMap, pL(c), uvec4(cls | (heat << 3)));
     atomicOr(dirty[coarseIndex(c >> 3)], DIRTY_MAP);

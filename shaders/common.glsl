@@ -22,11 +22,12 @@ const uint MAT_LAVA_VENT = 6u;    // lava source, feeds the cell below
 const uint MAT_TOXIC_VENT = 7u;   // toxic gas source in a floor, feeds the gas cell above
 const uint MAT_FIRE_VENT = 8u;    // explosive gas source in a ceiling, feeds the gas cell below
 const uint MAT_SEEP = 9u;         // aquifer seep in an upper ceiling: drips water into the cell below
+const uint MAT_BEACON = 10u;      // light beacon the player placed: solid, glows blue, lights its cell
 // MAT_LAVA is liquid: its amount lives in the fluid images like water's.
 // A cell holds water when its material is AIR, lava when it is LAVA.
 
 bool isHot(uint m) { return m == MAT_LAVA || m == MAT_MAGMA || m == MAT_LAVA_VENT; }
-bool isSource(uint m) { return m == MAT_SPRING || m >= MAT_LAVA_VENT; }  // includes MAT_SEEP
+bool isSource(uint m) { return m == MAT_SPRING || (m >= MAT_LAVA_VENT && m <= MAT_SEEP); }
 
 const uint OCC_SOLID = 1u;
 const uint OCC_WATER = 2u;
@@ -37,6 +38,21 @@ const uint WATER_CAP = 255u;
 
 // Light emitted by a 4x4x4 light cell that is all lava (scaled by how much is).
 const vec3 LAVA_LIGHT = vec3(1.0, 0.32, 0.06) * 6.0;
+// Light emitted by a light cell holding a beacon (any amount of one): a cold blue.
+const vec3 BEACON_LIGHT = vec3(0.10, 0.42, 1.0) * 5.0;
+
+// What a light cell (4x4x4 voxels) gives light propagation, from how many of
+// its voxels are hot, beacon and air: emission (rgb) and openness (a). Hot
+// voxels emit only with some air in the cell (an exposed surface). Used by
+// light_init, edit and liquid_sim alike.
+vec4 cellLightSource(float hot, float beacon, float air) {
+    float lava = hot * step(0.5, air) / 64.0;
+    return vec4(LAVA_LIGHT * lava + BEACON_LIGHT * min(beacon, 1.0), air / 64.0);
+}
+
+// How warm light reads on the thermal views (sonar, map): lava's red light
+// counts, a beacon's blue hardly does. Same scale as before for lava light.
+float lightHeat(vec3 l) { return dot(l, vec3(0.45, 0.15, 0.0)); }
 
 // Per-brick water activity, written by water_sim and read by water_list:
 // CHANGED_BIT if water moved, plus one bit per face that has water on it.
@@ -97,6 +113,7 @@ const uint MAP_SOLID = 2u;    // all rock
 const uint MAP_SURFACE = 3u;  // rock and open space: a cave wall
 const uint MAP_WATER = 4u;
 const uint MAP_LAVA = 5u;     // lava, magma or a lava vent
+const uint MAP_BEACON = 6u;   // a light beacon
 
 ivec3 brickDims() { return pc.dims.xyz / 8; }
 ivec3 coarseDims() { return pc.dims.xyz / 32; }
@@ -176,12 +193,15 @@ const uint EDIT_BLAST = 1u;      // charge: removes rock and basalt, frees magma
                                  // boils water, sets the air alight
 const uint EDIT_GAS_BLAST = 2u;  // burning explosive gas: a weaker, ragged blast
 const uint EDIT_BORE = 3u;       // vehicle drill: removes rock and basalt, breaches magma as lava
+const uint EDIT_BEACON = 4u;     // places a light beacon: a post of up to 3 voxels from the centre
+                                 // voxel along direction info.w (0..5: +x -x +y -y +z -z)
+// Every other kind also removes beacons it reaches.
 const uint MAX_GAS_BLASTS = 256u;
 const uint MAX_CPU_EDITS = 64u;
 const uint MAX_CHARGES = 16u;
 
 struct Edit {
     vec4 posRadius;  // centre in voxels, radius in voxels
-    uvec4 info;      // x kind, y seed, z chance per voxel (1..255, 255 always), w unused
+    uvec4 info;      // x kind, y seed, z chance per voxel (1..255, 255 always), w beacon direction
 };
 

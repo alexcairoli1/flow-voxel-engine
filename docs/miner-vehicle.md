@@ -7,7 +7,7 @@ You start on foot. The free-fly camera of the earlier builds is still there
 
 | Mode | Keys |
 | --- | --- |
-| On foot | WASD walk, Shift sprint, Space jump (swim up in water), C dive, mouse look, 1-3 tools, LMB use, RMB/X detonate |
+| On foot | WASD walk, Shift sprint, Space jump (swim up in water), C dive, mouse look, 1-4 tools (4 places a blue light beacon), LMB use, RMB/X detonate |
 | Any (not driving) | F fly/walk, E get in when within ~4.5 m, V call the vehicle to the open floor ahead |
 | Driving | W/S throttle, A/D steer, mouse X looks around the vehicle, mouse Y aims the drill (-34 to +26 degrees), LMB drill, E get out |
 

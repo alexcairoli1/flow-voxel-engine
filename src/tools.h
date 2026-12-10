@@ -6,12 +6,12 @@
 #include <vector>
 
 // The player's digging and blasting tools: pickaxe, drill and charges with a
-// remote detonator. Works in metres and seconds; hands the engine edits in
+// remote detonator, and light beacons to mark the way. Works in metres and seconds; hands the engine edits in
 // voxels. The terrain changes on the GPU (shaders/edit.comp); fire reaching a
 // charge, or another charge going off nearby, sets it off too.
 class Tools {
 public:
-    enum class Tool { Pickaxe, Drill, Charge };
+    enum class Tool { Pickaxe, Drill, Charge, Beacon };
 
     // Reach, size and pace of each tool (metres, seconds).
     struct Tuning {
@@ -28,6 +28,7 @@ public:
         float chainDelay = 0.1f;
         float detonateStagger = 0.12f;  // remote detonation fires charges this far apart
         float fireToIgnite = 0.15f;  // flame (0..1) in a charge's gas cell that sets it off
+        float beaconReach = 5.0f;
     };
 
     explicit Tools(float voxelSize) : voxelSize_(voxelSize) {}
@@ -46,6 +47,8 @@ public:
     // Scripted actions for headless tests, in metres.
     void digAt(Engine& engine, const float position[3], float radius);
     bool placeCharge(const float position[3]);
+    // A beacon post standing up from the air voxel at position.
+    void placeBeacon(Engine& engine, const float position[3], uint32_t direction = 2);
 
     bool showCrosshair = true;
 
@@ -63,6 +66,7 @@ public:
     void vehicleBite(const float at[3]) { soundEvents_.push_back({SoundEvent::DrillBite, {at[0], at[1], at[2]}}); }
 
     size_t chargeCount() const { return charges_.size(); }
+    int beaconsPlaced() const { return beaconsPlaced_; }
     void clearCharges() { charges_.clear(); }
     int detonations() const { return detonations_; }
     const Tuning& tuning() const { return tuning_; }
@@ -83,6 +87,7 @@ private:
     float drillTimer_ = 0.0f;
     int nextId_ = 1;
     int detonations_ = 0;
+    int beaconsPlaced_ = 0;
     std::vector<Charge> charges_;
     std::vector<SoundEvent> soundEvents_;
     bool drillHeld_ = false;
