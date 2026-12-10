@@ -15,6 +15,7 @@ under 1.5 ms at 128 m on the RTX 3070 laptop.**
 | 1 | Pickaxe | Left click (or hold) knocks out a ragged 0.5 m chunk of rock or basalt within 4 m, one swing every 0.3 s |
 | 2 | Drill | Hold left mouse: bites into rock or basalt within 3 m every flow tick, about 1.5 m/s into a face |
 | 3 | Charges | Left click places a charge on the surface under the crosshair (within 6 m, at most 16) |
+| 4 | Light beacon | Left click stands a 0.6 m blue light post on the face under the crosshair (within 5 m): up from a floor, down from a ceiling, out of a wall. It lights the cave around it, shows on the sonar map, and the pickaxe, drill or a blast knocks it down |
 | Right mouse or X | Detonator | Sets off every placed charge, 0.12 s apart |
 
 A crosshair marks what the tools aim at; the stats overlay's last line shows the tool, the

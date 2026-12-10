@@ -1093,7 +1093,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             editSeed_ = editSeed_ * 1664525u + 1013904223u;
             upload.push_back({{e.centre[0] - float(origin_[0]), e.centre[1] - float(origin_[1]),
                                e.centre[2] - float(origin_[2]), e.radius},
-                              {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), 0u}});
+                              {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), e.direction}});
         }
         pendingEdits_.erase(pendingEdits_.begin(), pendingEdits_.begin() + ptrdiff_t(n));
         vkCmdUpdateBuffer(cmd, edits_.buffer, kCpuEditsOffset, upload.size() * sizeof(GpuEdit), upload.data());
