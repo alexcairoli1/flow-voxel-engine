@@ -66,7 +66,9 @@ struct FrameStats {
     double lightMs = 0.0;
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
-    double streamCpuMs = 0.0;  // CPU time recording the streaming (packing, compressing, queueing)
+    double streamCpuMs = 0.0;
+    std::string streamParts;  // GPU ms of each streaming step this frame, e.g. "pack 0.20 fill 1.10"
+  // CPU time recording the streaming (packing, compressing, queueing)
     double streamMs = 0.0;  // moving the window and generating new ground, this frame
     uint32_t activeBricks = 0;     // liquid bricks awake last tick
     uint32_t activeGasTiles = 0;   // gas tiles awake last tick
@@ -330,6 +332,14 @@ private:
     uint32_t tickIndex_ = 0;
     int lastTicks_[kFramesInFlight]{};
     bool timestampsValid_[kFramesInFlight]{};
+    // Finer timestamps inside the streaming work, to split a slow move.
+    static constexpr uint32_t kDetailStamps = 16;
+    VkQueryPool detailPool_ = VK_NULL_HANDLE;
+    uint32_t detailSlot_ = 0;
+    bool detailOn_ = false;  // only inside recordFrame's streaming step
+    uint32_t detailCount_[kFramesInFlight]{};
+    const char* detailLabel_[kFramesInFlight][kDetailStamps]{};
+    void stampDetail(VkCommandBuffer cmd, const char* label);
     int lightStepsLeft_ = 0;
 
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;

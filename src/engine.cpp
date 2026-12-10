@@ -182,6 +182,7 @@ Engine::~Engine() {
         vkDestroyPipeline(dev, p, nullptr);
     }
     vkDestroyQueryPool(dev, queryPool_, nullptr);
+    vkDestroyQueryPool(dev, detailPool_, nullptr);
     vkDestroyDescriptorPool(dev, descriptorPool_, nullptr);
     vkDestroyPipelineLayout(dev, pipelineLayout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
@@ -302,6 +303,8 @@ void Engine::createResources() {
         queryInfo.queryCount = QueryCount * kFramesInFlight;
         VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &queryPool_));
         timestampPeriodNs_ = gpu_.properties().limits.timestampPeriod;
+        queryInfo.queryCount = kDetailStamps * kFramesInFlight;
+        VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &detailPool_));
     }
 }
 
@@ -513,14 +516,13 @@ void Engine::fillRock(VkCommandBuffer cmd, const int voxel[3], const int size[3]
     dispatch(cmd, CaveGen, pc, groups(uint32_t(size[0]), 8), groups(uint32_t(size[1]), 8),
              groups(uint32_t(size[2]), 8));
     computeBarrier(cmd);
+    stampDetail(cmd, "rock");
+    // The rock fill wrote brick occupancy and the light cells itself.
     pc.misc[0] = 0;
-    dispatch(cmd, OccBrick, pc, uint32_t(size[0] / 8), uint32_t(size[1] / 8), uint32_t(size[2] / 8));
-    computeBarrier(cmd);
     dispatch(cmd, OccCoarse, pc, groups(uint32_t(size[0] / 32), 4), groups(uint32_t(size[1] / 32), 4),
              groups(uint32_t(size[2] / 32), 4));
-    dispatch(cmd, LightInit, pc, groups(uint32_t(size[0] / 4), 4), groups(uint32_t(size[1] / 4), 4),
-             groups(uint32_t(size[2] / 4), 4));
     computeBarrier(cmd);
+    stampDetail(cmd, "coarse");
 }
 
 void Engine::recordPack(VkCommandBuffer cmd, uint32_t slot, const int voxel[3], const int size[3]) {
@@ -579,10 +581,12 @@ bool Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float camera
     size[axis] = kChunk;
     box[axis] = dir > 0 ? 0 : dims_[axis] - kChunk;
     recordPack(cmd, slot, box, size);
+    stampDetail(cmd, "pack");
 
     origin_[axis] += dir * kChunk;
     ring_[axis] = imod(origin_[axis], dims_[axis]);
     writeWindowUbo(cmd);
+    stampDetail(cmd, "ubo");
 
     // The slab coming in is plain rock until its generation comes round.
     box[axis] = dir > 0 ? dims_[axis] - kChunk : 0;
@@ -648,6 +652,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
                  groups(uint32_t(b.size[2]), 8));
     }
     computeBarrier(cmd);
+    stampDetail(cmd, "gen");
     const VkDeviceSize area = slotAreaBase(slot) + packAreaWords();
     auto* words = static_cast<uint32_t*>(chunkIo_.mapped) + area;
     uint32_t* table = words + 4;
@@ -679,6 +684,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
         pc.misc[2] = uploadCapacity_;
         dispatch(cmd, ChunkIO, pc, uploads, 1, 1);
         computeBarrier(cmd);
+        stampDetail(cmd, "unpack");
     }
     for (const Box& b : boxes) {
         PushConstants pc = basePush(0.0f);
@@ -689,6 +695,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
         dispatch(cmd, OccBrick, pc, uint32_t(b.size[0] / 8), uint32_t(b.size[1] / 8), uint32_t(b.size[2] / 8));
     }
     computeBarrier(cmd);
+    stampDetail(cmd, "occ");
     for (const Box& b : boxes) {
         PushConstants pc = basePush(0.0f);
         for (int i = 0; i < 3; ++i) {
@@ -709,6 +716,7 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
         lightJobs_.push_back(job);
     }
     computeBarrier(cmd);
+    stampDetail(cmd, "lightinit");
     // Light changes near the camera, too (lava coming into view).
     lightWindowFrames_ = std::max(lightWindowFrames_, 30);
 }
@@ -997,10 +1005,17 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     // Streaming: the window follows the camera; new ground is generated a
     // box a frame. From here on positions go to the GPU in window voxels.
     const auto cpuStart = std::chrono::steady_clock::now();
+    detailSlot_ = slot;
+    detailCount_[slot] = 0;
+    detailOn_ = true;
+    if (detailPool_ != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, detailPool_, slot * kDetailStamps, kDetailStamps);
+    stampDetail(cmd, "start");
     collectPack(slot);
     // A frame that moves the window packs, fills and queues; generation
     // waits for the next frame so the two costs don't stack.
     if (!streamWindow(cmd, slot, worldCamera.position)) generatePending(cmd, slot, false);
+    stampDetail(cmd, "end");
+    detailOn_ = false;
     stats_.streamCpuMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart).count();
     for (int i = 0; i < 3; ++i) slotOrigin_[slot][i] = origin_[i];
@@ -1200,6 +1215,28 @@ void Engine::collectStats(uint32_t slot) {
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
     stats_.streamMs = ms(ts[QueryStart], ts[QueryStream]);
+    stats_.streamParts.clear();
+    const uint32_t nd = detailCount_[slot];
+    if (detailPool_ != VK_NULL_HANDLE && nd > 2) {
+        uint64_t d[kDetailStamps] = {};
+        if (vkGetQueryPoolResults(gpu_.device(), detailPool_, slot * kDetailStamps, nd, sizeof(d), d, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            char part[48];
+            for (uint32_t i = 1; i < nd; ++i) {
+                std::snprintf(part, sizeof(part), "%s%s %.2f", i > 1 ? " " : "", detailLabel_[slot][i], ms(d[i - 1], d[i]));
+                stats_.streamParts += part;
+            }
+        }
+    }
+}
+
+void Engine::stampDetail(VkCommandBuffer cmd, const char* label) {
+    uint32_t& n = detailCount_[detailSlot_];
+    if (!detailOn_ || detailPool_ == VK_NULL_HANDLE || n >= kDetailStamps) return;
+    if (n > 0) computeBarrier(cmd);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, detailPool_, detailSlot_ * kDetailStamps + n);
+    detailLabel_[detailSlot_][n] = label;
+    ++n;
 }
 
 void Engine::queueEdit(const EditRequest& edit) { pendingEdits_.push_back(edit); }

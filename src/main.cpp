@@ -521,9 +521,9 @@ int runHeadless(const Options& o) {
             if (s.gpuTotalMs > 10.0) {
                 ++gpuFramesOver10;
                 std::printf("frame %4d | SLOW frame %.2f ms: stream %.2f liquid %.2f gas %.2f light %.2f march %.2f | "
-                            "moves %u pending %u\n",
+                            "moves %u pending %u | stream: %s\n",
                             frame, s.gpuTotalMs, s.streamMs, s.simMs, s.gasMs, s.lightMs, s.marchMs, s.windowMoves,
-                            s.pendingChunks);
+                            s.pendingChunks, s.streamParts.c_str());
             }
             if (wallMs - s.gpuTotalMs > 30.0) {  // the CPU, not the GPU, held this frame up
                 std::printf("frame %4d | SLOW wall %.1f ms (streaming CPU %.1f ms, GPU %.2f ms, chunks packed %u)\n",

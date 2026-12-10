@@ -10,6 +10,8 @@
 // out the same. The box (window voxels) is pc.camPos.xyz, size pc.camFwd.xyz.
 // pc.misc.x == 1 only fills the box with plain rock: the window has just
 // moved over it and the real thing is generated over the next few frames.
+// The rock fill also writes what occupancy_brick and light_init would work
+// out for solid rock (solid, asleep, dark, closed), so it is one pass.
 //
 // Water comes from above, not from springs scattered through the caves:
 //   - surface inlets: shafts that drop from under the surface cap (the top
@@ -29,6 +31,11 @@ layout(binding = 2, r8ui) uniform writeonly uimage3D waterB;
 layout(binding = 13, rgba8) uniform writeonly image3D gasA;
 layout(binding = 14, rgba8) uniform writeonly image3D gasB;
 layout(binding = 15, r32ui) uniform writeonly uimage3D gasEmit;
+layout(binding = 3, r8ui) uniform writeonly uimage3D brickOcc;     // rock fill only
+layout(binding = 5, rgba16f) uniform writeonly image3D lightA;     // rock fill only
+layout(binding = 6, rgba16f) uniform writeonly image3D lightB;     // rock fill only
+layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;  // rock fill only
+layout(binding = 9, std430) buffer Changed { uint changed[]; };     // rock fill only
 
 // --- Surface inlets -------------------------------------------------------------
 // One candidate inlet per INLET_CELL_M square of the map, jittered inside it,
@@ -140,6 +147,19 @@ void main() {
         imageStore(materialImg, pV(q), uvec4(MAT_ROCK));
         imageStore(waterA, pV(q), uvec4(0u));
         imageStore(waterB, pV(q), uvec4(0u));
+        if (all(equal(q & 3, ivec3(0)))) {
+            ivec3 c = pL(q >> 2);
+            imageStore(lightInit, c, vec4(0.0));
+            imageStore(lightA, c, vec4(0.0));
+            imageStore(lightB, c, vec4(0.0));
+        }
+        if (all(equal(q & 7, ivec3(0)))) {
+            ivec3 b = q >> 3;
+            imageStore(brickOcc, pB(b), uvec4(OCC_SOLID));
+            uint total = uint(brickDims().x * brickDims().y * brickDims().z);
+            changed[brickIndex(b)] = 0u;
+            changed[total + brickIndex(b)] = 0u;
+        }
         return;
     }
     ivec3 p = worldVoxel(q);
