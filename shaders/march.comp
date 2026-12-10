@@ -479,7 +479,7 @@ void applyGas(vec3 ro, vec3 rd, float tEnd, float time, inout vec3 colour) {
 }
 
 // Dust in the air, for horror lighting: lamp beams (shadowed by the rock
-// they pass), warm haze where lava light is, out to DUST_RANGE_M. 16 samples
+// they pass), warm haze where lava light is, out to DUST_RANGE_M. 8 samples
 // along the ray, spaced closer near the camera, jittered per pixel and frame
 // (the grain reads as film grain in the dark).
 const float DUST_RANGE_M = 40.0;
@@ -499,7 +499,7 @@ float dustNoise(vec3 m) {
 
 // Dust is soft, so each 2x2 block of pixels (a quad of the 8x8 workgroup)
 // shares one ray through its centre: each of the four invocations takes a
-// quarter of it (4 of the 16 samples) and leaves its share in shared memory;
+// quarter of it (2 of the 8 samples) and leaves its share in shared memory;
 // each pixel then adds up the quarters in front of its own surface.
 shared vec4 dustPart[64];
 
@@ -520,7 +520,7 @@ void applyDust(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout 
     float jitter = pixelJitter(pixel >> 1);
     // Samples closer together near the camera: t = tEnd * u^2. Lane k takes u in [k/4, (k+1)/4).
     vec3 acc = vec3(0.0);
-    const int N = 4;
+    const int N = 2;
     for (int i = 0; i < N; ++i) {
         float u = (float(lane) + (float(i) + jitter) / float(N)) / 4.0;
         float t = tEnd * u * u;
@@ -549,7 +549,7 @@ void applyDust(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout 
 // the camera (out to MOTE_RANGE_M), each a tiny bright point lit by the spots
 // and the lava glow. Walks a 0.6 m grid along the ray; each cell holds one
 // mote or none, swaying inside the cell and sinking slowly.
-const float MOTE_RANGE_M = 7.0;
+const float MOTE_RANGE_M = 6.0;
 const float MOTE_CELL_M = 0.6;
 
 void applyMotes(vec3 ro, vec3 rd, float distT, float time, float pixelAngle, inout vec3 colour) {
@@ -566,7 +566,7 @@ void applyMotes(vec3 ro, vec3 rd, float distT, float time, float pixelAngle, ino
     float tCellEnd = tEnd / cellV;
     float t = 0.0;
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < 28 && t < tCellEnd; ++i) {
+    for (int i = 0; i < 22 && t < tCellEnd; ++i) {
         // One hash per cell: presence, then three bytes for the position.
         uint hh = hash3(uvec3(c + ivec3(0, 0, 7919)));
         float h = float(hh & 255u) / 256.0;

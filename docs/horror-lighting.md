@@ -44,11 +44,11 @@ haze, are darker. The sonar's thermal view still reads the unsteepened light.
 - **Dust** (`applyDust`): along each view ray out to 40 m, light scattered
   toward the camera from the spot lights (shadowed, mildly forward
   scattering, so headlights pointed at you glare) and from the lava glow, in
-  dust whose density drifts slowly (a few crossed sines). 16 samples, closer
+  dust whose density drifts slowly (a few crossed sines). 8 samples, closer
   together near the camera, jittered per pixel and frame. Each 2x2 block of
-  pixels shares one ray: each of its four invocations takes four samples, and
+  pixels shares one ray: each of its four invocations takes two samples, and
   each pixel adds up the quarters in front of its own surface.
-- **Motes** (`applyMotes`): a 0.6 m grid out to 7 m; a cell holds a speck
+- **Motes** (`applyMotes`): a 0.6 m grid out to 6 m; a cell holds a speck
   (45%) that sways and sinks slowly. Specks light up only where a beam or lava
   glow reaches them, at least about a pixel wide, dimmer when smaller.
 
