@@ -9,8 +9,8 @@
 //   pc.misc.x == 0: the player's edits for this frame (cpuEdits, direct dispatch)
 //   pc.misc.x == 1: blasts asked for by burning gas last tick (blasts, indirect)
 //
-// Every kind but EDIT_BEACON carves a ragged sphere: rock, basalt and
-// beacons become air. EDIT_BEACON places a beacon post instead. The vehicle
+// Every kind but EDIT_BEACON carves a ragged sphere: rock, basalt,
+// beacons and plants become air. EDIT_BEACON places a beacon post instead. The vehicle
 // drill (bore) also breaches magma as lava. Blasts also
 // free magma as full lava cells, boil water in the crater to steam, set the
 // air alight out to BLAST_FIRE_REACH times the radius (so explosive gas there
@@ -92,7 +92,7 @@ void main() {
         if (chance < 255u && (hash3(uvec3(p + seedOffset)) & 255u) >= chance) continue;
         uint m = imageLoad(materialImg, pV(p)).r;
         uint newMat = m;
-        if (m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON) {
+        if (m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON || isPlant(m)) {
             newMat = MAT_AIR;
         } else if (freesMagma && m == MAT_MAGMA) {
             newMat = MAT_LAVA;

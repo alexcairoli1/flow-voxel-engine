@@ -80,3 +80,45 @@ const uint GAS_BLAST_BREAK = 150u;
 // raises this much dust (drawn with the steam).
 const float BLAST_FIRE_REACH = 1.6;
 const uint BLAST_DUST = 90u;
+
+// --- Plants (plants.comp) -----------------------------------------------------
+// Moss, fungi and vines live only in a beacon's cold blue light. Each tick
+// every light cell (80 cm) near the camera looks at PLANT_SAMPLES random
+// voxels of its own and applies the rules below; chances are of 65536 per
+// look. A voxel is looked at about once a second at 2 samples a cell.
+const uint PLANT_SAMPLES = 2u;
+// How blue the light must be: light.b minus 0.6 light.r (lava's light is red, so
+// it does not count). Below MIN plants die back; growth ramps up to FULL.
+const float PLANT_LIGHT_MIN = 0.03;
+const float PLANT_LIGHT_FULL = 0.2;
+// Heat that burns plants (lightHeat of the light in the cell; lava's own
+// surface cell is ~2.7), toxic gas and flame that kill them (0..255).
+const float PLANT_HEAT_MAX = 0.35;
+const uint PLANT_TOXIC_MAX = 24u;
+const uint PLANT_FLAME_MIN = 16u;
+// Moss: spreads from mossy neighbours, and seeds itself on bare lit rock
+// (scaled by the light squared, so it starts close to the beacon).
+const uint MOSS_SPREAD = 12000u;
+const uint MOSS_SEED = 90u;
+const uint MOSS_WITHER = 600u;  // in the dark, back to bare rock
+// Fungi: caps on lit mossy floor, in patches (share of floor that can hold one).
+const uint FUNGUS_GROW = 500u;
+const uint FUNGUS_ROT = 400u;
+const float FUNGUS_PATCHES = 0.4;  // share of 1.6 m patches with fungi
+const float FUNGUS_DENSITY = 0.3;  // share of a patch's voxels
+// Vines: start under lit mossy ceiling, grow down a voxel at a time to a
+// length set per strand, die back to dead vines in the dark, revive in light.
+const uint VINE_START = 1200u;
+const uint VINE_GROW = 4000u;
+const uint VINE_DIE = 500u;
+const uint VINE_REVIVE = 2500u;
+const float VINE_STRANDS = 0.10;  // share of ceiling voxels that can start a strand
+const int VINE_MIN_LEN = 3;       // voxels
+const int VINE_MAX_LEN = 22;
+// Dead vines the generator hangs from cave ceilings (plants.comp, seed mode):
+// share of 3.2 m ceiling patches that have them, share of a patch's ceiling
+// voxels that start a strand, and strand length in voxels.
+const float DEAD_VINE_PATCHES = 0.25;
+const float DEAD_VINE_DENSITY = 0.06;
+const int DEAD_VINE_MIN_LEN = 2;
+const int DEAD_VINE_MAX_LEN = 16;

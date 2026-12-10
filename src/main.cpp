@@ -67,6 +67,8 @@ struct Options {
     int springBudget = 12000;
     bool listSources = false;
     bool waterStats = false;
+    bool plantStats = false;
+    int plantSpeed = 1;
     bool noFog = false;
     bool noXray = false;
     float lightWindowM = 76.8f;
@@ -116,6 +118,8 @@ void printUsage() {
         "  --headless          render offscreen, no window\n"
         "  --list-sources      headless: print where water inlets, seeps and vents are, in metres\n"
         "  --water-stats       headless: at the end, print how much water there is and how much stands in pools\n"
+        "  --plant-stats       headless: at the end, count the plant voxels (moss, fungi, vines, dead vines)\n"
+        "  --plant-speed N     plant growth steps per flow tick (default 1; 0 stops plants; more for tests)\n"
         "  --frames N          frames to run in headless mode (default 120)\n"
         "  --screenshot PATH   save the last headless frame as a .ppm\n"
         "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
@@ -194,6 +198,8 @@ Options parseOptions(int argc, char** argv) {
         if (a == "--headless") o.headless = true;
         else if (a == "--list-sources") o.listSources = true;
         else if (a == "--water-stats") o.waterStats = true;
+        else if (a == "--plant-stats") o.plantStats = true;
+        else if (a == "--plant-speed") o.plantSpeed = std::max(0, std::atoi(next()));
         else if (a == "--no-fog") o.noFog = true;
         else if (a == "--no-xray") o.noXray = true;
         else if (a == "--mute") o.mute = true;
@@ -547,6 +553,7 @@ int runHeadless(const Options& o) {
     config.lightConvergeSteps = o.lightConverge;
     config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
     config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
+    config.plantSpeed = o.plantSpeed;
     config.streamChunksPerFrame = o.streamChunks;
     Engine engine(gpu, config);
     printWorld(gpu, engine, o);
@@ -873,6 +880,14 @@ int runHeadless(const Options& o) {
             std::printf("\n");
         }
     }
+    if (o.plantStats) {
+        vkDeviceWaitIdle(gpu.device());
+        const std::array<uint64_t, 16> n = engine.materialCounts();
+        std::printf("Plants: moss %llu, fungi %llu, vines %llu, dead vines %llu voxels (beacon %llu)\n",
+                    static_cast<unsigned long long>(n[11]), static_cast<unsigned long long>(n[12]),
+                    static_cast<unsigned long long>(n[13]), static_cast<unsigned long long>(n[14]),
+                    static_cast<unsigned long long>(n[10]));
+    }
     std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),
                 static_cast<unsigned long long>(gasBlasts));
     if (!o.audioWav.empty()) {
@@ -996,6 +1011,7 @@ int runWindowed(const Options& o) {
     config.lightConvergeSteps = o.lightConverge;
     config.springBrickBudget = uint32_t(std::max(0, o.springBudget));
     config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
+    config.plantSpeed = o.plantSpeed;
     config.streamChunksPerFrame = o.streamChunks;
     auto engine = std::make_unique<Engine>(*gpu, config);
     printWorld(*gpu, *engine, o);

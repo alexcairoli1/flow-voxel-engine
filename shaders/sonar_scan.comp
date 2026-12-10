@@ -40,7 +40,7 @@ void main() {
                 } else if (m == MAT_BEACON) {
                     beacon++;
                     solid++;
-                } else if (m != MAT_AIR) {
+                } else if (m != MAT_AIR && !isThinPlant(m)) {
                     solid++;
                 } else if (imageLoad(waterA, p).r >= 128u) {
                     water++;

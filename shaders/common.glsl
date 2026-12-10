@@ -23,8 +23,18 @@ const uint MAT_TOXIC_VENT = 7u;   // toxic gas source in a floor, feeds the gas 
 const uint MAT_FIRE_VENT = 8u;    // explosive gas source in a ceiling, feeds the gas cell below
 const uint MAT_SEEP = 9u;         // aquifer seep in an upper ceiling: drips water into the cell below
 const uint MAT_BEACON = 10u;      // light beacon the player placed: solid, glows blue, lights its cell
+// Plants (plants.comp): they live only in a beacon's blue light.
+const uint MAT_MOSS = 11u;        // living moss on a rock surface: solid, like the rock it covers
+const uint MAT_FUNGUS = 12u;      // a fungus cap on mossy floor, in the air voxel above it: not solid to walk
+const uint MAT_VINE = 13u;        // a living vine strand hanging from mossy ceiling: not solid to walk
+const uint MAT_DEAD_VINE = 14u;   // a dead, dried vine strand (generated in the dark; revives in beacon light)
+// Material ids fit in 4 bits (nearby.comp packs them so): 15 is the last free one.
 // MAT_LAVA is liquid: its amount lives in the fluid images like water's.
 // A cell holds water when its material is AIR, lava when it is LAVA.
+
+// Plants that stand in an air voxel: thin, not walls. Sonar reads them as air.
+bool isThinPlant(uint m) { return m >= MAT_FUNGUS && m <= MAT_DEAD_VINE; }
+bool isPlant(uint m) { return m >= MAT_MOSS && m <= MAT_DEAD_VINE; }
 
 bool isHot(uint m) { return m == MAT_LAVA || m == MAT_MAGMA || m == MAT_LAVA_VENT; }
 bool isSource(uint m) { return m == MAT_SPRING || (m >= MAT_LAVA_VENT && m <= MAT_SEEP); }

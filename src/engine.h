@@ -34,6 +34,11 @@ struct EngineConfig {
     // each) around the camera, this many steps a frame (kept even).
     int lightWindowCells = 96;
     int lightWindowSteps = 4;
+    // Plants grow, wither and burn in a box of this many light cells across
+    // (x and z, full height) around the camera, once per flow tick times
+    // plantSpeed (more for tests; 0 stops them).
+    int plantWindowCells = 96;
+    int plantSpeed = 1;
     float lightDecay = 0.996f;
     float exposure = 1.2f;
 };
@@ -268,6 +273,8 @@ public:
         std::vector<Pool> pools;
     };
     WaterStats waterStats();
+    // Voxels of each material id in the window. Slow (reads the volume back). For tests.
+    std::array<uint64_t, 16> materialCounts();
 
     // Terrain edits for the next flow tick (at most 64 a tick; more wait).
     void queueEdit(const EditRequest& edit);
@@ -320,6 +327,7 @@ private:
         MapView,
         GasSeed,
         NearbyCopy,
+        Plants,
         PassCount
     };
 
@@ -389,6 +397,7 @@ private:
     uint32_t brickCount_ = 0;
     uint32_t gasTileCount_ = 0;
     int lightWindowFrames_ = 0;  // frames left to run the light window
+    float plantCentre_[3] = {0, 0, 0};  // camera in window voxels, for the plant box
     uint32_t parity_ = 0;
     uint32_t frameIndex_ = 0;
 public:
