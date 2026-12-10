@@ -65,8 +65,10 @@ void main() {
     const uint matWords = data + slot * 2u * CHUNK_WORDS;
     const uint liqWords = matWords + CHUNK_WORDS;
     const ivec3 corner = pV(cell * 32);  // a chunk never straddles the ring's seam
+    // Neighbouring invocations take neighbouring words, so the writes to (and
+    // reads from) the host-visible buffer go out in full bursts over PCIe.
     for (uint k = 0u; k < 16u; ++k) {
-        uint w = lid * 16u + k;
+        uint w = k * 512u + lid;
         uint i = w * 4u;  // first voxel of the word
         ivec3 p = corner + ivec3(int(i & 31u), int((i >> 5) & 31u), int(i >> 10));
         if (pc.misc.x == 0u) {
