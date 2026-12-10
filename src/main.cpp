@@ -609,6 +609,11 @@ int runHeadless(const Options& o) {
     int worstCleanFrame = 0;
     int lastSnapFrame = -1000;
     double typicalTick = 0.0;  // running average, for spotting spikes
+    // The flow tick's steps: sum and worst of each, and the steps of the worst tick.
+    double flowSum[FrameStats::kFlowParts] = {}, flowMax[FrameStats::kFlowParts] = {},
+           flowAtWorst[FrameStats::kFlowParts] = {};
+    double brickSum = 0.0;
+    uint32_t bricksAtWorst = 0, gasTilesAtWorst = 0;
 
     double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
     int counted = 0;
@@ -779,6 +784,9 @@ int runHeadless(const Options& o) {
         if (frame >= 2 && tick > worstTick) {
             worstTick = tick;
             worstTickFrame = frame;
+            std::copy(std::begin(s.flowParts), std::end(s.flowParts), flowAtWorst);
+            bricksAtWorst = s.activeBricks;
+            gasTilesAtWorst = s.activeGasTiles;
         }
         if (frame >= 2 && !afterSnap && tick > worstCleanTick) {
             worstCleanTick = tick;
@@ -798,6 +806,11 @@ int runHeadless(const Options& o) {
             sumGas += s.gasMs;
             sumLight += s.lightMs;
             sumMarch += s.marchMs;
+            for (int k = 0; k < FrameStats::kFlowParts; ++k) {
+                flowSum[k] += s.flowParts[k];
+                flowMax[k] = std::max(flowMax[k], s.flowParts[k]);
+            }
+            brickSum += s.activeBricks;
             ++counted;
             if (s.lightStepsLeft == 0) {
                 settledSim += s.simMs;
@@ -890,6 +903,13 @@ int runHeadless(const Options& o) {
                     worstCleanTick, worstCleanFrame);
     }
     if (counted > 0) {
+        static const char* kFlowNames[FrameStats::kFlowParts] = {"edits", "liquid list", "liquid down", "liquid sideways",
+                                                                 "gas list", "gas pass 0", "gas pass 1"};
+        std::printf("Flow tick steps, average / worst / in the worst tick (%u bricks, %u gas tiles), ms; average %.0f bricks:\n",
+                    bricksAtWorst, gasTilesAtWorst, brickSum / counted);
+        for (int k = 0; k < FrameStats::kFlowParts; ++k) {
+            std::printf("  %-16s %.3f / %.3f / %.3f\n", kFlowNames[k], flowSum[k] / counted, flowMax[k], flowAtWorst[k]);
+        }
         std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
                     counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
                     (sumSim + sumGas + sumLight + sumMarch) / counted);

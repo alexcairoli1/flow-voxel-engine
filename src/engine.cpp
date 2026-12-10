@@ -193,6 +193,7 @@ Engine::~Engine() {
     }
     vkDestroyQueryPool(dev, queryPool_, nullptr);
     vkDestroyQueryPool(dev, detailPool_, nullptr);
+    vkDestroyQueryPool(dev, flowPool_, nullptr);
     vkDestroyDescriptorPool(dev, descriptorPool_, nullptr);
     vkDestroyPipelineLayout(dev, pipelineLayout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
@@ -318,6 +319,8 @@ void Engine::createResources() {
         timestampPeriodNs_ = gpu_.properties().limits.timestampPeriod;
         queryInfo.queryCount = kDetailStamps * kFramesInFlight;
         VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &detailPool_));
+        queryInfo.queryCount = kFlowStamps * kFramesInFlight;
+        VK_CHECK(vkCreateQueryPool(gpu_.device(), &queryInfo, nullptr, &flowPool_));
     }
 }
 
@@ -830,6 +833,17 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     const uint32_t tx = uint32_t(dims_[0] / 32), ty = uint32_t(dims_[1] / 32), tz = uint32_t(dims_[2] / 32);
     pc.misc[1] = parity_;
     pc.misc[3] = tickIndex_;
+    // Timestamps between the steps (the timed tick only; they sit after
+    // barriers the tick has anyway, so they add none).
+    const bool stamped = stampQuery != UINT32_MAX && flowPool_ != VK_NULL_HANDLE;
+    auto stampFlow = [&](uint32_t i) {
+        if (stamped) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, flowPool_, slot * kFlowStamps + i);
+    };
+    if (stamped) {
+        vkCmdResetQueryPool(cmd, flowPool_, slot * kFlowStamps, kFlowStamps);
+        flowStamped_[slot] = true;
+    }
+    stampFlow(0);
 
     // Reset the liquid list's count and side counter (word 3). The gas list
     // keeps last tick's count until the gas half, for the vents' budget.
@@ -859,10 +873,12 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     }
     vkCmdFillBuffer(cmd, edits_.buffer, 0, 4, 0u);
     computeBarrier(cmd);
+    stampFlow(1);
 
     // Liquids (water and lava).
     dispatch(cmd, LiquidList, pc, groups(bx, 4), groups(by, 4), groups(bz, 4));
     computeBarrier(cmd);
+    stampFlow(2);
     const VkDeviceSize half = VkDeviceSize(brickCount_) * sizeof(uint32_t);
     vkCmdFillBuffer(cmd, changed_.buffer, (1u - parity_) * half, half, 0u);
     computeBarrier(cmd);
@@ -872,6 +888,7 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
         vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
         vkCmdDispatchIndirect(cmd, activeList_.buffer, 0);
         computeBarrier(cmd);
+        stampFlow(3 + pass);
     }
 
     if (stampQuery != UINT32_MAX) {
@@ -885,6 +902,7 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     computeBarrier(cmd);
     dispatch(cmd, GasList, pc, groups(tx, 4), groups(ty, 4), groups(tz, 4));
     computeBarrier(cmd);
+    stampFlow(5);
     const VkDeviceSize gasHalf = VkDeviceSize(gasTileCount_) * sizeof(uint32_t);
     vkCmdFillBuffer(cmd, gasChanged_.buffer, (1u - parity_) * gasHalf, gasHalf, 0u);
     computeBarrier(cmd);
@@ -894,6 +912,7 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
         vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
         vkCmdDispatchIndirect(cmd, gasActiveList_.buffer, 0);
         computeBarrier(cmd);
+        stampFlow(6 + pass);
     }
     pc.misc[0] = 0;
     if (stampQuery != UINT32_MAX) {
@@ -1337,6 +1356,14 @@ void Engine::collectStats(uint32_t slot) {
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
     stats_.streamMs = ms(ts[QueryStart], ts[QueryStream]);
+    if (flowStamped_[slot]) {
+        flowStamped_[slot] = false;
+        uint64_t f[kFlowStamps] = {};
+        if (vkGetQueryPoolResults(gpu_.device(), flowPool_, slot * kFlowStamps, kFlowStamps, sizeof(f), f,
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            for (int i = 0; i < FrameStats::kFlowParts; ++i) stats_.flowParts[i] = ms(f[i], f[i + 1]);
+        }
+    }
     stats_.streamParts.clear();
     const uint32_t nd = detailCount_[slot];
     if (detailPool_ != VK_NULL_HANDLE && nd > 2) {

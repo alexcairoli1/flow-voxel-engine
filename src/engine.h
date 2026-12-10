@@ -70,6 +70,11 @@ struct FrameStats {
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
     double streamCpuMs = 0.0;
+    // GPU ms of the steps of the last timed flow tick: edits (with the list
+    // resets), liquid list, liquid vertical pass, liquid sideways pass, gas
+    // list, gas pass 0, gas pass 1.
+    static constexpr int kFlowParts = 7;
+    double flowParts[kFlowParts] = {};
     std::string streamParts;  // GPU ms of each streaming step this frame, e.g. "pack 0.20 fill 1.10"
   // CPU time recording the streaming (packing, compressing, queueing)
     double streamMs = 0.0;  // moving the window and generating new ground, this frame
@@ -392,6 +397,10 @@ private:
     // Finer timestamps inside the streaming work, to split a slow move.
     static constexpr uint32_t kDetailStamps = 16;
     VkQueryPool detailPool_ = VK_NULL_HANDLE;
+    // Timestamps between the steps of the frame's last flow tick.
+    static constexpr uint32_t kFlowStamps = FrameStats::kFlowParts + 1;
+    VkQueryPool flowPool_ = VK_NULL_HANDLE;
+    bool flowStamped_[kFramesInFlight]{};
     uint32_t detailSlot_ = 0;
     bool detailOn_ = false;  // only inside recordFrame's streaming step
     uint32_t detailCount_[kFramesInFlight]{};
