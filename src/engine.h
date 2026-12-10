@@ -323,6 +323,9 @@ private:
     int lightWindowFrames_ = 0;  // frames left to run the light window
     uint32_t parity_ = 0;
     uint32_t frameIndex_ = 0;
+public:
+    static std::string describeCheckpoint(uint32_t tag);
+private:
     uint32_t tickIndex_ = 0;
     int lastTicks_[kFramesInFlight]{};
     bool timestampsValid_[kFramesInFlight]{};

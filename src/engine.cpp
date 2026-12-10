@@ -141,6 +141,7 @@ enum Query : uint32_t {
 } // namespace
 
 Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config) {
+    gpu_.describeCheckpoint = &Engine::describeCheckpoint;
     config_.lightIterations = std::max(2, config_.lightIterations & ~1);
     config_.lightConvergeSteps = std::max(0, config_.lightConvergeSteps & ~1);
     // Grid sizes must be multiples of 32 (one coarse occupancy cell).
@@ -456,7 +457,16 @@ Engine::PushConstants Engine::basePush(float timeSeconds) const {
 void Engine::dispatch(VkCommandBuffer cmd, Pass pass, PushConstants& pc, uint32_t x, uint32_t y, uint32_t z) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[pass]);
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+    // Hang diagnostics: frame number and pass, before and after the dispatch.
+    gpu_.checkpoint(cmd, (frameIndex_ << 9) | (uint32_t(pass) << 1));
     vkCmdDispatch(cmd, x, y, z);
+    gpu_.checkpoint(cmd, (frameIndex_ << 9) | (uint32_t(pass) << 1) | 1u);
+}
+
+std::string Engine::describeCheckpoint(uint32_t tag) {
+    const uint32_t pass = (tag >> 1) & 255u;
+    std::string name = pass < sizeof(kShaderFiles) / sizeof(kShaderFiles[0]) ? kShaderFiles[pass] : "pass " + std::to_string(pass);
+    return std::string(tag & 1u ? "after " : "before ") + name + " in frame " + std::to_string(tag >> 9);
 }
 
 void Engine::placeWindow(const float worldVoxel[3]) {

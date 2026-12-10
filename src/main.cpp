@@ -37,6 +37,7 @@ struct ScriptEvent {
 struct Options {
     bool headless = false;
     bool validation = false;
+    bool trace = false;  // headless: one line per frame (hang hunting)
     bool vsync = false;
     int frames = 120;
     std::string screenshot;
@@ -94,6 +95,7 @@ void printUsage() {
         "  --light-window-m N  size of the light update cube around the camera while flows change light (default 77)\n"
         "  --vsync             cap to display refresh (default uncapped)\n"
         "  --validation        enable Vulkan validation layers\n"
+        "  --trace             headless: print one line per frame (to find where a run stops)\n"
         "  --headless          render offscreen, no window\n"
         "  --list-sources      headless: print where water inlets, seeps and vents are, in metres\n"
         "  --water-stats       headless: at the end, print how much water there is and how much stands in pools\n"
@@ -173,6 +175,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
         else if (a == "--validation") o.validation = true;
+        else if (a == "--trace") o.trace = true;
         else if (a == "--vsync") o.vsync = true;
         else if (a == "--frames") o.frames = std::atoi(next());
         else if (a == "--screenshot") o.screenshot = next();
@@ -379,6 +382,8 @@ bool waypointAt(const Options& o, int frame, float out[3]) {
 }
 
 int runHeadless(const Options& o) {
+    // Unbuffered, so a run that stops shows exactly where.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     Gpu gpu(nullptr, o.validation);
     EngineConfig config;
     config.voxelSize = o.voxelCm / 100.0f;
@@ -494,9 +499,14 @@ int runHeadless(const Options& o) {
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
         VK_CHECK(vkQueueSubmit(gpu.queue(), 1, &submit, fence));
-        VK_CHECK(vkWaitForFences(gpu.device(), 1, &fence, VK_TRUE, UINT64_MAX));
+        gpu.waitFence(fence, ("headless frame " + std::to_string(frame)).c_str());
         VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
         engine.collectStats(0);
+        if (o.trace) {
+            const FrameStats& t = engine.stats();
+            std::printf("trace %d | moves %u pending %u stored %zu | gpu %.2f ms\n", frame, t.windowMoves,
+                        t.pendingChunks, t.storedChunks, t.gpuTotalMs);
+        }
         const FrameStats& s = engine.stats();
         gasBlasts += s.gasBlasts;
         // The large-world gate: every frame's GPU time, and the CPU's.
@@ -688,7 +698,7 @@ int runHeadless(const Options& o) {
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &cmd;
             VK_CHECK(vkQueueSubmit(gpu.queue(), 1, &submit, fence));
-            VK_CHECK(vkWaitForFences(gpu.device(), 1, &fence, VK_TRUE, UINT64_MAX));
+            gpu.waitFence(fence, "headless screenshot frame");
             VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
             const std::string path = stem + "_" + std::to_string(i + 1) + ".ppm";
             engine.saveScreenshot(path);
@@ -869,7 +879,7 @@ int runWindowed(const Options& o) {
         VkCommandBuffer cmd = cmds[slot];
         VkFence fence = fences[slot];
         VkSemaphore imageAvailable = imageAvailables[slot];
-        VK_CHECK(vkWaitForFences(gpu->device(), 1, &fence, VK_TRUE, UINT64_MAX));
+        gpu->waitFence(fence, "frame in flight");
         engine->collectStats(slot);
 
         if (saveRequested || loadRequested) {
