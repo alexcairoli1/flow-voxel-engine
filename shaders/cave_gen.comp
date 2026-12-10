@@ -109,6 +109,8 @@ const float HALL_STOREY_M = 12.0;
 const float HALL_ABOVE_LAVA_M = 3.0;  // first storey's floor above the lava level
 const float HALL_SLAB_M = 2.5;        // rock kept under a hall floor
 const float HALL_EDGE = 0.18;         // footprint noise above this is hall
+const float CHAMBER_EDGE = 0.14;      // chamber density above this is air
+const float WORM_WIDTH = 0.055;       // climbing tunnels (was 0.075 before cave levels)
 
 // 0: not a hall or its floor slab; 1: hall air; 2: floor slab (rock).
 int hallAt(vec3 w, vec3 ext) {
@@ -131,9 +133,158 @@ int hallAt(vec3 w, vec3 ext) {
     return dy < floorY + height ? 1 : 0;
 }
 
-// p is a world voxel. The world has solid rock 2 m thick at the bottom and
-// top (the surface cap); sideways it goes on.
-bool isAir(ivec3 p) {
+// --- Cave levels ------------------------------------------------------------------
+// Real caves are not an even sponge: their passages run in a few near-level
+// tiers (old water tables), joined by shafts. Here every hall storey is also a
+// cave level. On each level a network of passages runs where a 2D noise of the
+// map is near zero: wide trunks from a low-frequency noise, narrower branches
+// from a higher one. The branches are masked out over broad patches, so their
+// loops break into dead ends and side passages that join a trunk. The map is
+// domain-warped so passages meander. Where a trunk or branch of one level
+// crosses one of the level above, some crossings get a pitch: a shaft between
+// the two floors.
+//
+// Each stretch of passage has a cross-section, chosen by a slow noise along it:
+//   - tube: a phreatic tube, round roof over a flat floor (about half of them)
+//   - canyon: tall and narrow, its floor 2.5 to 7.5 m below the level
+//   - keyhole: a tube with a narrow canyon slot cut into its floor
+//   - crawl: under a metre high, on branches only: dig or go round
+// The passage floor sits within a metre of the hall floors of the same storey,
+// so passages leave the halls at floor level.
+const float LEVEL_FLOOR_M = 0.3;     // passage floor over the storey base, middle of its roll
+const float TRUNK_SCALE_M = 56.0;
+const float TRUNK_HALF_M = 2.0;      // trunk half-width
+const float BRANCH_SCALE_M = 26.0;
+const float BRANCH_HALF_M = 1.3;
+const float BRANCH_MASK = 0.05;      // branches where a broad noise is above this (about half the map)
+const float PITCH_CELL_M = 24.0;
+const float PITCH_KEEP = 0.35;       // share of crossings that get a pitch
+const float CANYON_KIND = -0.3;      // kind noise below this: canyon
+const float KEYHOLE_KIND = 0.2;      // above this: keyhole (trunks) ...
+const float CRAWL_KIND = 0.5;        // ... and above this on branches: crawl
+
+struct Level {
+    float u;       // distance from the passage's centre line / its half-width (>= 1: rock)
+    float floorY;  // passage floor, world metres
+    float kind;    // cross-section selector
+    float depth;   // canyon depth under the floor
+    float trunk;   // 1 on a trunk, 0 on a branch
+};
+
+// Cave levels around one height: storey s (its passages) and s + 1 (its
+// canyons reach down into this storey's band, and pitches join the two).
+struct Levels {
+    int s;
+    Level lo;
+    Level hi;
+};
+
+float storeyBase(int s, vec3 ext) { return ext.y * 0.2 + HALL_ABOVE_LAVA_M + float(s) * HALL_STOREY_M; }
+
+bool storeyOk(int s, vec3 ext) { return s >= 0 && storeyBase(s, ext) + 4.0 <= ext.y - CAP_M - 3.0; }
+
+int storeyBelow(float y, vec3 ext) { return int(floor((y - storeyBase(0, ext)) / HALL_STOREY_M)); }
+
+// Distance from a channel's centre line (the zero line of a 2D noise at
+// scale scaleM), over its half-width. The noise is divided by its gradient,
+// so a channel keeps its width where the noise is flat. Far from the line
+// (|n| large) the gradient is not worked out: 9 is returned.
+float channel(vec2 mw, float scaleM, float z, float halfM) {
+    float n = snoise(vec3(mw / scaleM, z));
+    // The noise's gradient is under about 4 / scaleM per metre.
+    if (abs(n) > 1.3 * halfM * 4.0 / scaleM) return 9.0;
+    const float e = 0.25;
+    float nx = snoise(vec3((mw + vec2(e, 0.0)) / scaleM, z));
+    float nz = snoise(vec3((mw + vec2(0.0, e)) / scaleM, z));
+    float g = max(length(vec2(nx - n, nz - n)) / e, 0.2 / scaleM);
+    return abs(n) / (g * halfM);
+}
+
+Level levelAt(vec2 xz, int s, vec3 ext) {
+    Level l;
+    l.u = 9.0;
+    l.floorY = -1000.0;
+    l.kind = 0.0;
+    l.depth = 0.0;
+    l.trunk = 0.0;
+    if (!storeyOk(s, ext)) return l;
+    float fs = float(s);
+    vec2 m = xz + fs * vec2(-61.0, 137.0);  // levels do not repeat each other
+    vec2 warp = vec2(snoise(vec3(m / 48.0, fs * 5.0 + 11.0)), snoise(vec3(m / 48.0, fs * 5.0 + 19.0)));
+    vec2 mw = m + 9.0 * warp;
+    float n1 = channel(mw, TRUNK_SCALE_M, fs * 3.7 + 200.0, TRUNK_HALF_M);
+    float n2 = 9.0;
+    if (snoise(vec3(m / 80.0, fs * 2.9 + 600.0)) >= BRANCH_MASK) {
+        n2 = channel(mw, BRANCH_SCALE_M, fs * 3.7 + 300.0, BRANCH_HALF_M);
+    }
+    l.trunk = n1 <= n2 ? 1.0 : 0.0;
+    l.u = min(n1, n2);
+    if (l.u >= 1.3) return l;
+    l.floorY = storeyBase(s, ext) + LEVEL_FLOOR_M + 0.5 * snoise(vec3(m / 70.0, fs + 400.0));
+    l.kind = snoise(vec3(m / 34.0, fs * 2.3 + 500.0));
+    l.depth = 5.0 + 2.5 * snoise(vec3(m / 23.0, fs + 700.0));
+    // Canyons of the lowest level stop short of the lava.
+    l.depth = min(l.depth, l.floorY - ext.y * 0.2 - 1.5);
+    return l;
+}
+
+Levels levelsAt(vec3 w, vec3 ext) {
+    Levels lv;
+    lv.s = storeyBelow(w.y, ext);
+    lv.lo = levelAt(w.xz, lv.s, ext);
+    // The level above only reaches down this far (canyons, at most 8 m), or
+    // joins this one through a pitch.
+    lv.hi = lv.lo;
+    lv.hi.u = 9.0;
+    if (w.y > storeyBase(lv.s + 1, ext) - 8.4 || lv.lo.u <= 0.8) lv.hi = levelAt(w.xz, lv.s + 1, ext);
+    return lv;
+}
+
+float sq(float x) { return x * x; }
+
+// Is height y inside this level's passage?
+bool passageAir(Level l, float y) {
+    if (l.u >= 1.3) return false;
+    float dy = y - l.floorY;
+    float u = l.u;
+    if (l.trunk < 0.5 && l.kind > CRAWL_KIND) {
+        // Crawl: wide and low, a lens under a metre high.
+        float a = 1.0 - sq(u / 1.25);
+        return a > 0.0 && dy >= 0.0 && dy < 0.15 + 0.75 * sqrt(a);
+    }
+    if (l.kind < CANYON_KIND) {
+        // Canyon: narrow, a little wider towards the top, rounded off above.
+        float up = clamp((dy + l.depth) / (l.depth + 3.5), 0.0, 1.0);
+        float wid = (0.36 + 0.14 * up) * (dy > 2.6 ? 1.0 - (dy - 2.6) / 1.2 : 1.0);
+        return u < wid && dy > -l.depth;
+    }
+    if (u >= 1.0) return false;
+    // Tube: a round roof over a flat floor (sediment fills the bottom).
+    float h = l.trunk > 0.5 ? 3.0 : 2.4;
+    float c = 0.6;
+    bool tube = dy >= 0.0 && sq(u) + sq((dy - c) / (h - c)) < 1.0;
+    // Keyhole: a slot in the tube's floor where a stream cut down.
+    bool slot = l.kind > KEYHOLE_KIND && u < 0.28 && dy > -l.depth && dy < 0.5;
+    return tube || slot;
+}
+
+// A pitch where passages of two levels cross, in some crossings.
+bool pitchAir(Levels lv, vec2 xz, float y) {
+    if (lv.lo.u > 0.8 || lv.hi.u > 0.8) return false;
+    ivec2 cell = ivec2(floor(xz / PITCH_CELL_M));
+    uvec3 key = uvec3(uint(cell.x + 65536), uint(cell.y + 65536), 91u + uint(lv.s));
+    if (float(hash3(key) & 0xffffu) / 65536.0 >= PITCH_KEEP) return false;
+    return y > lv.lo.floorY && y < lv.hi.floorY + 1.5;
+}
+
+bool levelAir(Levels lv, vec3 w) {
+    return passageAir(lv.lo, w.y) || passageAir(lv.hi, w.y) || pitchAir(lv, w.xz, w.y);
+}
+
+// p is a world voxel; lv the cave levels of its column (levelsAt), worked out
+// once for the voxel and its neighbours above and below. The world has solid
+// rock 2 m thick at the bottom and top (the surface cap); sideways it goes on.
+bool isAir(ivec3 p, Levels lv) {
     float vs = pc.params.y;
     vec3 w = vec3(p) * vs;
     vec3 ext = vec3(pc.dims.xyz) * vs;
@@ -151,16 +302,22 @@ bool isAir(ivec3 p) {
     if (hall == 1 || spawn) return true;
     if (hall == 2) return inShaft(w, ext);
 
+    // A neighbour above or below can sit in another storey's band.
+    if (storeyBelow(w.y, ext) != lv.s) lv = levelsAt(w, ext);
+    if (levelAir(lv, w)) return true;
+
     // Chambers: low-frequency density, squashed vertically so caverns are wide.
     // A second, even lower octave carves the occasional huge cavern.
     float chambers = fbm(w * vec3(1.0, 1.5, 1.0) / 46.0, 4);
     float giants = snoise(w * vec3(1.0, 1.8, 1.0) / 110.0 + vec3(31.0, 7.0, 3.0));
-    // Tunnels: where two noise fields are both near zero, a winding tube forms.
+    // Climbing tunnels: where two noise fields are both near zero, a winding
+    // tube forms in any direction. Thinner and rarer than before: most passage
+    // now runs along the levels.
     float t1 = snoise(w / 24.0 + vec3(11.3, 0.0, 0.0));
     float t2 = snoise(w / 24.0 + vec3(-7.1, 3.3, 5.5));
-    bool tunnel = abs(t1) < 0.075 && abs(t2) < 0.075;
+    bool tunnel = abs(t1) < WORM_WIDTH && abs(t2) < WORM_WIDTH;
 
-    return chambers > 0.14 || giants > 0.45 || tunnel || inShaft(w, ext);
+    return chambers > CHAMBER_EDGE || giants > 0.45 || tunnel || inShaft(w, ext);
 }
 
 int imod(int a, int m) { return ((a % m) + m) % m; }
@@ -215,9 +372,10 @@ void main() {
     // rest instead of all flowing at once.
     float lavaLevel = ext.y * 0.2;
 
+    Levels lv = levelsAt(w, ext);
     uint mat = MAT_AIR;
     uint fluid = 0u;
-    if (isAir(p)) {
+    if (isAir(p, lv)) {
         if (w.y < lavaLevel) {
             mat = MAT_LAVA;
             fluid = WATER_CAP;
@@ -230,8 +388,8 @@ void main() {
         } else if (w.y < ext.y * 0.32 + 4.0 * snoise(w / 18.0)) {
             mat = MAT_BASALT;
         }
-        bool ceiling = isAir(p - ivec3(0, 1, 0));
-        bool floor_ = isAir(p + ivec3(0, 1, 0)) && w.y > lavaLevel + 1.0;
+        bool ceiling = isAir(p - ivec3(0, 1, 0), lv);
+        bool floor_ = isAir(p + ivec3(0, 1, 0), lv) && w.y > lavaLevel + 1.0;
         // Water: surface inlets over the shafts, seeps from the aquifer band.
         if (ceiling && inletPatch(w, ext)) {
             mat = MAT_SPRING;
