@@ -1207,7 +1207,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             map.sonar[i] = camera.position[i];
         }
         map.sonar[3] = camera.position[1] + mapView_.cutAbove;
-        dispatch(cmd, MapView, map, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
+        dispatch(cmd, MapView, map, groups((config_.renderWidth + 1) / 2, 8), groups((config_.renderHeight + 1) / 2, 8), 1);  // 2x2 pixels a ray
     } else {
         dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
     }
