@@ -35,11 +35,16 @@ const uint STEAM_PER_WATER_DIV = 1u;
 // --- Gases (80 cm cells) ------------------------------------------------------
 // Buoyancy: share of the gas that moves one cell up (steam, explosive) or down
 // (toxic) per tick, as a divisor. Diffusion: difference / divisor to each of
-// the six neighbours (>= 7 keeps it conservative).
+// the four sideways neighbours (>= 5 keeps it conservative).
 // Divisor 6 moves a plume roughly 4 m/s at 80 cm cells and 30 Hz.
 const uint STEAM_RISE_DIV = 6u;
 const uint FIRE_GAS_RISE_DIV = 8u;
 const uint TOXIC_SINK_DIV = 8u;
+// Toxic and explosive gas come to rest stacked: each cell nearer the floor
+// (toxic) or ceiling (explosive) holds this much more than the next one away.
+// Smaller spreads a pocket deeper and thinner. Steam always rises.
+const int TOXIC_LEAN = 48;
+const int FIRE_GAS_LEAN = 48;
 const uint STEAM_DIFFUSE_DIV = 12u;
 const uint TOXIC_DIFFUSE_DIV = 14u;
 const uint FIRE_GAS_DIFFUSE_DIV = 10u;
@@ -49,6 +54,9 @@ const uint STEAM_COOL_TICKS = 2u;
 // Vents stop adding gas once their cell holds this much.
 const uint VENT_GAS_CAP = 200u;
 const uint VENT_GAS_RATE = 2u;  // per vent voxel per tick
+// Vents blow for this many ticks of every cycle (30 ticks a second).
+const uint VENT_CYCLE_TICKS = 1800u;
+const uint VENT_ON_TICKS = 450u;
 
 // Explosive gas ignites from heat (lava or magma in the cell) or a burning
 // neighbour, then burns fast as a front; the flame fades over a few ticks.

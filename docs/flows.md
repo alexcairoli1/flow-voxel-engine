@@ -51,11 +51,25 @@ toxic and explosive gas (they mix) plus a flame value, as RGBA8. At 256 m that i
 64 MB, plus 64 MB for new gas arriving from the liquids. A gas tile is 8x8x8 cells, which
 is exactly one 32^3 coarse occupancy cell.
 
-`gas_list.comp` and `gas_sim.comp` mirror the liquids: tiles sleep unless they or a
-neighbour with gas on the shared face changed last tick; pass 0 moves gas up or down
-between cell pairs (buoyancy), pass 1 mixes with the six neighbours, then adds new gas
-and runs ignition, burning and condensation. A cell is open when at least a tenth of its
-voxels are air.
+`gas_list.comp` and `gas_sim.comp` mirror the liquids: tiles sleep unless they changed
+last tick or a neighbour changed a cell on the face they share; pass 0 moves gas up or
+down between cell pairs (buoyancy), pass 1 mixes with the four sideways neighbours, then
+adds new gas and runs ignition, burning and condensation. A cell is open when at least a
+tenth of its voxels are air.
+
+Settling. Steam always rises. Toxic and explosive gas use one vertical rule (`lean` in
+`gas_sim.comp`) that comes to rest: gas moves towards the floor (toxic) or ceiling
+(explosive) until the cell on that side holds `TOXIC_LEAN`/`FIRE_GAS_LEAN` (48) more,
+and back if it holds more than that, with a dead zone so small differences don't move.
+Before, buoyancy always pushed and six-way mixing pushed back across every layer's
+surface, so amounts cycled by a unit or two forever and gas tiles never slept; and any
+neighbour holding gas was woken whenever a tile changed, which kept about as many idle
+tiles in the list as busy ones.
+
+Vents breathe: each blows for 15 s of every 60 s (`VENT_ON_TICKS`, `VENT_CYCLE_TICKS`),
+at its own phase, so its plume settles and sleeps in between. A vent that blew forever
+kept its whole plume busy, and that was most of the gas cost. The hiss stops and comes
+back, which is something to listen for.
 
 Liquids hand gas over through `gasEmit`, an r32ui image on the gas grid that the liquid
 pass adds to with atomics (12 bits of steam, 10 each of toxic and explosive) and the gas
@@ -127,6 +141,8 @@ Good views in the 128 x 64 m world (`--extent-m 128 --height-m 64`) after 300 fr
 ## Known limits
 
 - Steam condenses into nothing rather than back into water.
+- Gas does not mix up or down by diffusion any more, only sideways; stacked layers
+  come from the lean rule.
 - Burning gas does not push other fluids. (Dense burning gas now blows out rock; see
   [digging.md](digging.md).)
 - Lava cells draw as full blocks whatever their amount, so a thin flow looks chunky

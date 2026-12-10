@@ -77,7 +77,7 @@ Scenes in the 128 x 64 m world (`--extent-m 128 --height-m 64`):
 
 - Ceiling blast that frees magma into a lavafall:
   `--frames 300 --camera 118,17,11,299,12 --charge 200:105.5,21.4,19.1 --charge 200:103,21,19.1 --detonate 250 --snap 253 --snap 262`
-- Gas fire setting off charges in a tunnel (the pocket ignites by itself at about frame 270):
+- Gas fire setting off charges in a tunnel (the pocket ignites by itself at about frame 576 since the vents breathe, and again around frame 2274; it was frame 270):
   `--frames 300 --camera 28.8,25.0,123.5,180,35 --charge 100:28.8,30.4,121.4 --charge 100:28.8,27.6,121.4 --snap 270 --snap 273`
 - Drilling the floor where a waterfall lands: `--frames 330 --camera 24,17,13,212,-28 --use 150:drill,60`
 

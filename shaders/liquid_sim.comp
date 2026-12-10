@@ -185,6 +185,16 @@ int lavaSide(uint la, bool sa, ivec3 b) {
     return (int(la) - int(lb)) / LAVA_SPREAD_DIV;
 }
 
+// Gas vents breathe: each blows for VENT_ON_TICKS of every VENT_CYCLE_TICKS,
+// at its own phase (one per 32^3 coarse cell, so a vent's voxels agree).
+// Between breaths the gas they let out settles and its tiles fall asleep;
+// a vent that blew forever kept its whole plume busy. Also something to
+// listen for: the hiss stops, and comes back.
+bool ventBreathing(ivec3 ventVoxel) {
+    uint phase = hash3(uvec3(ventVoxel >> 5) + uvec3(5u, 6u, 7u)) % VENT_CYCLE_TICKS;
+    return (pc.misc.w + phase) % VENT_CYCLE_TICKS < VENT_ON_TICKS;
+}
+
 void emitGas(ivec3 voxel, uint amount, uint shift) {
     if (amount == 0u || !inVolume(voxel)) return;
     uint cap = shift == EMIT_STEAM_SHIFT ? EMIT_STEAM_MAX : EMIT_GAS_MAX;
@@ -335,7 +345,7 @@ void main() {
             ivec3 outlet = m == MAT_TOXIC_VENT ? t + UP : t - UP;
             int channel = m == MAT_TOXIC_VENT ? 1 : 2;
             ivec3 voxel = origin + outlet - 1;
-            if (open(outlet) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
+            if (open(outlet) && ventBreathing(origin + t - 1) && gasAmount(voxel, channel) < VENT_GAS_CAP) {
                 emitGas(voxel, VENT_GAS_RATE, m == MAT_TOXIC_VENT ? EMIT_TOXIC_SHIFT : EMIT_FIRE_SHIFT);
                 atomicAdd(sharedSound[4], 1u);
             }
