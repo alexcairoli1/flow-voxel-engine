@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Fills the sonar map as a pulse's shell sweeps outward. One invocation per
+// map cell (a light cell, 4^3 voxels) of the box pc.camPos.xyz (light cells,
+// size pc.camFwd.xyz). A cell whose centre lies between the shell's last
+// radius (pc.camUp.x) and its radius now (pc.sonar.w), within the sonar's
+// range (pc.camUp.y), is classified from its voxels and its heat (the lava
+// light volume) and written to the map. Like ground-penetrating radar the
+// pulse goes through rock: everything in range is mapped, seen or not.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
+layout(binding = 5, rgba16f) uniform readonly image3D lightA;
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+layout(binding = 25, r8ui) uniform uimage3D sonarMap;
+
+void main() {
+    ivec3 local = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(local, ivec3(pc.camFwd.xyz)))) return;
+    ivec3 c = ivec3(pc.camPos.xyz) + local;
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, lightDims()))) return;
+    float d = length(vec3(c * 4) + 2.0 - pc.sonar.xyz);
+    if (d < pc.camUp.x || d >= pc.sonar.w || d > pc.camUp.y) return;
+
+    int solid = 0, water = 0, hot = 0, magma = 0;
+    ivec3 base = pV(c * 4);  // a light cell never straddles the seam
+    for (int z = 0; z < 4; ++z) {
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                ivec3 p = base + ivec3(x, y, z);
+                uint m = imageLoad(materialImg, p).r;
+                if (m == MAT_MAGMA) {
+                    magma++;  // veins in the rock: only shown where they meet open space
+                } else if (isHot(m)) {
+                    hot++;
+                } else if (m != MAT_AIR) {
+                    solid++;
+                } else if (imageLoad(waterA, p).r >= 128u) {
+                    water++;
+                }
+            }
+        }
+    }
+    // Lava and magma show where they meet open space (a lake's surface, a
+    // vein in a wall); inside a lake or the rock they read as solid.
+    bool open = solid + hot + magma < 64;
+    solid += magma;  // a vein is a warm wall
+    if (!open) {
+        solid += hot;
+        hot = 0;
+    }
+    uint cls = hot > 0 ? MAP_LAVA
+             : water >= 8 ? MAP_WATER
+             : solid == 64 ? MAP_SOLID
+             : solid > 0 ? MAP_SURFACE
+             : MAP_AIR;
+    // Heat: how much lava light reaches the cell, on a log scale.
+    vec3 l = imageLoad(lightA, pL(c)).rgb;
+    float warmth = hot > 0 ? 1.0 : magma > 0 ? 0.8 : clamp(log2(1.0 + dot(l, vec3(0.3, 0.6, 0.1))) / 8.0, 0.0, 1.0);
+    uint heat = uint(warmth * 31.0 + 0.5);
+    imageStore(sonarMap, pL(c), uvec4(cls | (heat << 3)));
+    atomicOr(dirty[coarseIndex(c >> 3)], DIRTY_MAP);
+}

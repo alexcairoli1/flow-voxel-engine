@@ -51,6 +51,9 @@ struct Options {
     std::string savePath;                    // headless: save the world at the end
     // Headless: camera path, frame -> position in metres (linear in between).
     std::vector<std::array<float, 4>> waypoints;
+    std::vector<int> pings;   // headless: sonar pulses at these frames
+    bool mapView = false;     // headless: draw the sonar map
+    float mapAngles[4] = {35.0f, -40.0f, 60.0f, 6.0f};  // yaw, pitch (degrees), distance, cut above (metres)
     uint32_t width = 0;   // 0: 1600x900 window, 2560x1440 headless
     uint32_t height = 0;
     float renderScale = 1.0f;
@@ -86,6 +89,9 @@ void printUsage() {
         "  --save-file PATH    where F5 saves the world and F9 loads it from (default world.fvesave)\n"
         "  --load PATH         start from a saved world\n"
         "  --save PATH         headless: save the world at the end\n"
+        "  --ping F            headless: send a sonar pulse from the camera at frame F (repeatable)\n"
+        "  --map yaw,pitch,distance,cut   headless: draw the sonar map instead of the view (degrees, metres;\n"
+        "                      cut: leave out what is higher than this above the camera)\n"
         "  --waypoint F:x,y,z  headless: be at x,y,z metres at frame F, moving in a straight line between\n"
         "                      waypoints (repeatable); the camera keeps its --camera angles\n"
         "  --width N --height N   window size (default 1600x900) or headless size (default 2560x1440)\n"
@@ -119,6 +125,7 @@ void printUsage() {
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
+        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height),\n"
         "          M micro-voxels on/off, G gas fog on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
         "Tools:    1 pickaxe, 2 drill, 3 charges; left mouse uses the tool (hold to keep swinging or drilling,\n"
         "          click to place a charge); right mouse or X sets off every charge\n");
@@ -186,6 +193,17 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--stream-chunks") o.streamChunks = std::atoi(next());
         else if (a == "--save-file") o.saveFile = next();
         else if (a == "--load") o.loadPath = next();
+        else if (a == "--ping") o.pings.push_back(std::atoi(next()));
+        else if (a == "--map") {
+            float v[5] = {};
+            const std::string value = std::string(next()) + ",0";
+            if (!parseCamera(value, v)) {
+                std::fprintf(stderr, "Bad value for --map (want yaw,pitch,distance,cut)\n");
+                std::exit(2);
+            }
+            o.mapView = true;
+            for (int i = 0; i < 4; ++i) o.mapAngles[i] = v[i];
+        }
         else if (a == "--save") o.savePath = next();
         else if (a == "--waypoint") {
             ScriptEvent ev;
@@ -419,6 +437,15 @@ int runHeadless(const Options& o) {
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
+    if (o.mapView) {
+        MapViewState map;
+        map.open = true;
+        map.yaw = o.mapAngles[0] * 3.14159265f / 180.0f;
+        map.pitch = o.mapAngles[1] * 3.14159265f / 180.0f;
+        map.distance = o.mapAngles[2] / engine.voxelSize();
+        map.cutAbove = o.mapAngles[3] / engine.voxelSize();
+        engine.setMapView(map);
+    }
 
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = gpu.commandPool();
@@ -470,6 +497,15 @@ int runHeadless(const Options& o) {
             cam.z = along[2];
         }
         const uint64_t frameStart = SDL_GetPerformanceCounter();
+        if (std::find(o.pings.begin(), o.pings.end(), frame) != o.pings.end()) {
+            fx.sonarOrigin[0] = cam.x;
+            fx.sonarOrigin[1] = cam.y;
+            fx.sonarOrigin[2] = cam.z;
+            fx.sonarRadius = 0.01f;
+        } else if (!o.pings.empty() && fx.sonarRadius > 0.0f) {
+            fx.sonarRadius += kSonarSpeed / 30.0f;
+            if (fx.sonarRadius > fx.sonarRange * 1.4f) fx.sonarRadius = 0.0f;
+        }
         bool held = false, pressed = false;
         for (const ScriptEvent& ev : o.script) {
             if (ev.kind == ScriptEvent::Use && frame >= ev.frame && frame < ev.frame + ev.holdFrames) {
@@ -796,6 +832,7 @@ int runWindowed(const Options& o) {
     speaker.setMuted(o.mute);
     bool sonarPinged = false;
     bool saveRequested = false, loadRequested = false;
+    MapViewState map;
     std::string worldMessage;  // shown on the overlay for a few seconds
     uint64_t worldMessageUntil = 0;
     bool usePressed = false;
@@ -817,7 +854,17 @@ int runWindowed(const Options& o) {
             case SDL_EVENT_QUIT: running = false; break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: needResize = true; break;
             case SDL_EVENT_MOUSE_MOTION:
-                if (mouseCaptured) cam.look(e.motion.xrel, e.motion.yrel, 0.0025f);
+                if (mouseCaptured && map.open) {
+                    map.yaw += e.motion.xrel * 0.004f;
+                    map.pitch = std::clamp(map.pitch - e.motion.yrel * 0.004f, -1.55f, 1.2f);
+                } else if (mouseCaptured) {
+                    cam.look(e.motion.xrel, e.motion.yrel, 0.0025f);
+                }
+                break;
+            case SDL_EVENT_MOUSE_WHEEL:
+                if (map.open) {
+                    map.distance = std::clamp(map.distance * std::pow(0.88f, e.wheel.y), 20.0f, 1200.0f);
+                }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (!mouseCaptured) {
@@ -847,6 +894,9 @@ int runWindowed(const Options& o) {
                 }
                 if (e.key.key == SDLK_F2) speaker.setMuted(!speaker.muted());
                 if (e.key.key == SDLK_F5) saveRequested = true;
+                if (e.key.key == SDLK_N) map.open = !map.open;
+                if (e.key.key == SDLK_LEFTBRACKET) map.cutAbove = std::max(-200.0f, map.cutAbove - 10.0f);
+                if (e.key.key == SDLK_RIGHTBRACKET) map.cutAbove = std::min(400.0f, map.cutAbove + 10.0f);
                 if (e.key.key == SDLK_F9) loadRequested = true;
                 if (e.key.key == SDLK_F1) {
                     showStats = !showStats;
@@ -870,7 +920,9 @@ int runWindowed(const Options& o) {
         prev = now;
 
         const bool* keys = SDL_GetKeyboardState(nullptr);
-        const float speed = (keys[SDL_SCANCODE_LSHIFT] ? 24.0f : 6.0f) * float(dt);
+        // Moving stops while the map is open; the world carries on.
+        const float speed = map.open ? 0.0f : (keys[SDL_SCANCODE_LSHIFT] ? 24.0f : 6.0f) * float(dt);
+        engine->setMapView(map);
         cam.move(speed * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]),
                  speed * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]),
                  speed * float(keys[SDL_SCANCODE_SPACE] - keys[SDL_SCANCODE_C]));
@@ -1040,7 +1092,10 @@ int runWindowed(const Options& o) {
                 std::snprintf(l5, sizeof(l5), "TOOL %s   AIM %s   CHARGES %zu   1 PICK  2 DRILL  3 CHARGE  LMB USE  RMB/X DETONATE",
                               tools.toolName(), aim, tools.chargeCount());
                 char l6[128];
-                if (now < worldMessageUntil) {
+                if (map.open) {
+                    std::snprintf(l6, sizeof(l6), "SONAR MAP   MOUSE TURN  WHEEL ZOOM  [ ] CUT %.0f M ABOVE YOU   Q PULSE  N CLOSE   %zu CHUNKS MAPPED AWAY",
+                                  map.cutAbove * engine->voxelSize(), s.mappedChunks);
+                } else if (now < worldMessageUntil) {
                     std::snprintf(l6, sizeof(l6), "%s", worldMessage.c_str());
                 } else {
                     std::snprintf(l6, sizeof(l6), "AT %.0f %.0f %.0f M   WINDOW MOVES %u (%.2f MS)   CHANGED CHUNKS %zu (%.0f KB)   F5 SAVE  F9 LOAD",

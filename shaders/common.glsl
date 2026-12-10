@@ -83,6 +83,21 @@ vec3 lightUvw(vec3 voxelPos) { return (voxelPos + vec3(win.ring.xyz)) / vec3(pc.
 ivec3 worldVoxel(ivec3 p) { return p + win.origin.xyz; }
 vec3 worldPos(vec3 p) { return p + vec3(win.origin.xyz); }
 
+// Per-chunk flags (binding 24): what a chunk holds that the generator would
+// not give back, so it is kept when the window moves away.
+const uint DIRTY_TERRAIN = 1u;  // materials or liquids changed
+const uint DIRTY_MAP = 2u;      // the sonar has mapped some of it
+
+// --- Sonar map -----------------------------------------------------------------
+// One byte per light cell (4^3 voxels), binding 25: what the sonar found there.
+// Bits 0-2 the class, bits 3-7 heat (0..31).
+const uint MAP_UNKNOWN = 0u;
+const uint MAP_AIR = 1u;      // open
+const uint MAP_SOLID = 2u;    // all rock
+const uint MAP_SURFACE = 3u;  // rock and open space: a cave wall
+const uint MAP_WATER = 4u;
+const uint MAP_LAVA = 5u;     // lava, magma or a lava vent
+
 ivec3 brickDims() { return pc.dims.xyz / 8; }
 ivec3 coarseDims() { return pc.dims.xyz / 32; }
 ivec3 lightDims() { return pc.dims.xyz / 4; }

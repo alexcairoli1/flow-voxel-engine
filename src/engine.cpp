@@ -39,7 +39,8 @@ enum Binding : uint32_t {
     BindWindow = 22,
     BindChunkIO = 23,
     BindDirty = 24,
-    BindingCount = 25,
+    BindSonarMap = 25,
+    BindingCount = 26,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -54,12 +55,16 @@ const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
     "light_propagate.comp.spv", "liquid_list.comp.spv",    "liquid_sim.comp.spv",       "gas_list.comp.spv",
     "gas_sim.comp.spv",        "edit.comp.spv",            "march.comp.spv",            "overlay.comp.spv",
-    "audio_probe.comp.spv",    "chunk_io.comp.spv",
+    "audio_probe.comp.spv",    "chunk_io.comp.spv",        "sonar_scan.comp.spv",       "map_view.comp.spv",
 };
 
 // Streaming (shaders/chunk_io.comp): a chunk is one 32^3 coarse cell; its
-// materials and liquid amounts travel as 2 x 8192 words.
+// materials and liquid amounts travel as 2 x 8192 words, then its sonar map
+// (8^3 cells) as 128. Flags as DIRTY_* in common.glsl.
 constexpr VkDeviceSize kChunkWords = 2 * 8192;
+constexpr VkDeviceSize kMapWords = 128;
+constexpr VkDeviceSize kSlotWords = kChunkWords + kMapWords;
+constexpr uint32_t kDirtyTerrain = 1, kDirtyMap = 2;
 constexpr int kChunk = 32;
 // Light steps run around a freshly generated box, and how far around it.
 constexpr int kBoxLightSteps = 96;
@@ -188,7 +193,7 @@ Engine::~Engine() {
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                          &output_, &gasA_, &gasB_, &gasEmit_}) {
+                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_}) {
         gpu_.destroyImage(*img);
     }
     gpu_.destroyBuffer(gasChanged_);
@@ -209,7 +214,7 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_}) {
+          &gasB_, &gasEmit_, &sonarMap_}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -239,6 +244,7 @@ void Engine::createResources() {
                              clearable | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     gasB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable);
     gasEmit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, light, clearable);
+    sonarMap_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, light, storage);
     gasChanged_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * 2 * sizeof(uint32_t),
                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     gasActiveList_ = gpu_.createBuffer(16 + VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
@@ -288,7 +294,7 @@ void Engine::createResources() {
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
         for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                              &gasA_, &gasB_, &gasEmit_}) {
+                              &gasA_, &gasB_, &gasEmit_, &sonarMap_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -358,7 +364,7 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 13},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
@@ -434,6 +440,7 @@ void Engine::writeDescriptors() {
     writes[BindWindow].pBufferInfo = &bufferInfos[BindWindow];
     storageBuffer(BindChunkIO, chunkIo_);
     storageBuffer(BindDirty, dirty_);
+    storageImage(BindSonarMap, sonarMap_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSet_;
@@ -493,8 +500,8 @@ int Engine::physical(int logical, int axis, int scale) const {
     return imod(logical + ring_[axis] / scale, dims_[axis] / scale);
 }
 
-VkDeviceSize Engine::packAreaWords() const { return 4 + VkDeviceSize(packCapacity_) * (4 + kChunkWords); }
-VkDeviceSize Engine::uploadAreaWords() const { return 4 + VkDeviceSize(uploadCapacity_) * (4 + kChunkWords); }
+VkDeviceSize Engine::packAreaWords() const { return 4 + VkDeviceSize(packCapacity_) * (4 + kSlotWords); }
+VkDeviceSize Engine::uploadAreaWords() const { return 4 + VkDeviceSize(uploadCapacity_) * (4 + kSlotWords); }
 VkDeviceSize Engine::slotAreaBase(uint32_t slot) const { return VkDeviceSize(slot) * (packAreaWords() + uploadAreaWords()); }
 
 void Engine::writeWindowUbo(VkCommandBuffer cmd) {
@@ -552,16 +559,21 @@ void Engine::collectPack(uint32_t slot) {
     const uint32_t n = std::min(words[0], packCapacity_);
     const uint32_t* table = words + 4;
     const uint32_t* data = table + VkDeviceSize(packCapacity_) * 4;
-    std::vector<uint8_t> raw(kChunkWords * 4);
+    std::vector<uint8_t> raw(kSlotWords * 4);
     for (uint32_t i = 0; i < n; ++i) {
         const int cell[3] = {int(table[i * 4]) + packOrigin_[slot][0] / kChunk, int(table[i * 4 + 1]),
                              int(table[i * 4 + 2]) + packOrigin_[slot][2] / kChunk};
+        const uint32_t flags = table[i * 4 + 3];
+        const uint64_t key = chunkKey(cell[0], cell[1], cell[2]);
         // One bulk copy out of mapped memory, then compress from the copy.
-        std::memcpy(raw.data(), data + VkDeviceSize(i) * kChunkWords, raw.size());
-        std::vector<uint8_t> packed = compressChunk(raw.data(), raw.size());
-        auto& entry = store_[chunkKey(cell[0], cell[1], cell[2])];
-        storeBytes_ = storeBytes_ - entry.size() + packed.size();
-        entry = std::move(packed);
+        std::memcpy(raw.data(), data + VkDeviceSize(i) * kSlotWords, raw.size());
+        if (flags & kDirtyTerrain) {
+            std::vector<uint8_t> packed = compressChunk(raw.data(), kChunkWords * 4);
+            auto& entry = store_[key];
+            storeBytes_ = storeBytes_ - entry.size() + packed.size();
+            entry = std::move(packed);
+        }
+        if (flags & kDirtyMap) mapStore_[key] = compressChunk(raw.data() + kChunkWords * 4, kMapWords * 4);
     }
     lastPackCount_ = n;
 }
@@ -656,21 +668,31 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
     const VkDeviceSize area = slotAreaBase(slot) + packAreaWords();
     auto* words = static_cast<uint32_t*>(chunkIo_.mapped) + area;
     uint32_t* table = words + 4;
-    auto* data = reinterpret_cast<uint8_t*>(table + VkDeviceSize(uploadCapacity_) * 4);
+    auto* data = reinterpret_cast<uint8_t*>(table + VkDeviceSize(uploadCapacity_) * 4);  // kSlotWords per chunk
     uint32_t uploads = 0;
     for (const Box& b : boxes) {
         for (int z = 0; z < b.size[2] / kChunk; ++z) {
             for (int y = 0; y < b.size[1] / kChunk; ++y) {
                 for (int x = 0; x < b.size[0] / kChunk; ++x) {
                     const int cell[3] = {b.voxel[0] / kChunk + x, b.voxel[1] / kChunk + y, b.voxel[2] / kChunk + z};
-                    auto it = store_.find(chunkKey(cell[0] + origin_[0] / kChunk, cell[1], cell[2] + origin_[2] / kChunk));
-                    if (it == store_.end() || uploads >= uploadCapacity_) continue;
-                    if (!decompressChunk(it->second, data + VkDeviceSize(uploads) * kChunkWords * 4, kChunkWords * 4)) {
-                        continue;
+                    const uint64_t key = chunkKey(cell[0] + origin_[0] / kChunk, cell[1], cell[2] + origin_[2] / kChunk);
+                    auto terrain = store_.find(key);
+                    auto map = mapStore_.find(key);
+                    if ((terrain == store_.end() && map == mapStore_.end()) || uploads >= uploadCapacity_) continue;
+                    uint8_t* slotBytes = data + VkDeviceSize(uploads) * kSlotWords * 4;
+                    uint32_t flags = 0;
+                    if (terrain != store_.end() && decompressChunk(terrain->second, slotBytes, kChunkWords * 4)) {
+                        flags |= kDirtyTerrain;
                     }
+                    if (map != mapStore_.end() &&
+                        decompressChunk(map->second, slotBytes + kChunkWords * 4, kMapWords * 4)) {
+                        flags |= kDirtyMap;
+                    }
+                    if (flags == 0) continue;
                     table[uploads * 4] = uint32_t(cell[0]);
                     table[uploads * 4 + 1] = uint32_t(cell[1]);
                     table[uploads * 4 + 2] = uint32_t(cell[2]);
+                    table[uploads * 4 + 3] = flags;
                     ++uploads;
                 }
             }
@@ -728,6 +750,7 @@ void Engine::updateStreamStats() {
     stats_.pendingChunks = pending;
     stats_.storedChunks = store_.size();
     stats_.storedBytes = storeBytes_;
+    stats_.mappedChunks = mapStore_.size();
     stats_.chunksSavedLastMove = lastPackCount_;
 }
 
@@ -1109,6 +1132,38 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     }
 
     recordAudioProbe(cmd, pc, camera, slot);
+
+    // Sonar map: the shell swept from where it was last frame to where it is.
+    if (camera.sonarRadius > 0.0f) {
+        bool samePulse = camera.sonarRadius >= scanRadius_;
+        for (int i = 0; i < 3; ++i) samePulse = samePulse && worldCamera.sonarOrigin[i] == scanOrigin_[i];
+        const float r0 = samePulse ? scanRadius_ : 0.0f;
+        const float r1 = std::min(camera.sonarRadius, camera.sonarRange + 2.0f);
+        if (r1 > r0) {
+            PushConstants scan = pc;
+            int lo[3], size[3];
+            for (int i = 0; i < 3; ++i) {
+                lo[i] = std::max(0, int(std::floor((camera.sonarOrigin[i] - r1) / 4.0f)));
+                const int hi = std::min(dims_[i] / 4, int(std::ceil((camera.sonarOrigin[i] + r1) / 4.0f)) + 1);
+                size[i] = std::max(0, hi - lo[i]);
+                scan.camPos[i] = float(lo[i]);
+                scan.camFwd[i] = float(size[i]);
+                scan.sonar[i] = camera.sonarOrigin[i];
+            }
+            scan.sonar[3] = r1;
+            scan.camUp[0] = r0;
+            scan.camUp[1] = camera.sonarRange;
+            if (size[0] > 0 && size[1] > 0 && size[2] > 0) {
+                dispatch(cmd, SonarScan, scan, groups(uint32_t(size[0]), 4), groups(uint32_t(size[1]), 4),
+                         groups(uint32_t(size[2]), 4));
+                computeBarrier(cmd);
+            }
+        }
+        scanRadius_ = std::max(r1, r0);
+        for (int i = 0; i < 3; ++i) scanOrigin_[i] = worldCamera.sonarOrigin[i];
+    } else {
+        scanRadius_ = 0.0f;
+    }
     probeRecorded_[slot] = true;
     recordLight(cmd, pc, camera);
     if (queryPool_ != VK_NULL_HANDLE) {
@@ -1135,7 +1190,27 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         pc.sonar[i] = camera.sonarOrigin[i];
     }
     pc.sonar[3] = camera.sonarRadius;
-    dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
+    if (mapView_.open) {
+        // The map instead of the view: an orbit camera around the player.
+        PushConstants map = pc;
+        const float cp = std::cos(mapView_.pitch), sp = std::sin(mapView_.pitch);
+        const float cy = std::cos(mapView_.yaw), sy = std::sin(mapView_.yaw);
+        const float fwd[3] = {sy * cp, sp, cy * cp};
+        const float right[3] = {cy, 0.0f, -sy};
+        const float up[3] = {fwd[1] * right[2] - fwd[2] * right[1], fwd[2] * right[0] - fwd[0] * right[2],
+                             fwd[0] * right[1] - fwd[1] * right[0]};
+        for (int i = 0; i < 3; ++i) {
+            map.camPos[i] = camera.position[i] - fwd[i] * mapView_.distance;
+            map.camFwd[i] = fwd[i];
+            map.camRight[i] = right[i];
+            map.camUp[i] = up[i];
+            map.sonar[i] = camera.position[i];
+        }
+        map.sonar[3] = camera.position[1] + mapView_.cutAbove;
+        dispatch(cmd, MapView, map, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
+    } else {
+        dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
+    }
     if (overlayLines_ > 0) {
         computeBarrier(cmd);
         const uint32_t w = std::min(config_.renderWidth, kOverlayLineLength * 12 + 32);
@@ -1412,7 +1487,7 @@ Engine::WaterStats Engine::waterStats() {
 
 namespace {
 constexpr char kSaveMagic[8] = {'F', 'V', 'E', 'W', 'O', 'R', 'L', 'D'};
-constexpr uint32_t kSaveVersion = 1;
+constexpr uint32_t kSaveVersion = 2;  // 2: the sonar map follows the chunks
 
 template <typename T>
 void put(std::ofstream& out, const T& v) {
@@ -1454,10 +1529,13 @@ bool Engine::saveWorld(const std::string& path, const std::vector<uint8_t>& extr
     put(out, uint32_t(extra.size()));
     out.write(reinterpret_cast<const char*>(extra.data()), std::streamsize(extra.size()));
     put(out, uint64_t(store_.size()));
-    for (const auto& [key, bytes] : store_) {
-        put(out, key);
-        put(out, uint32_t(bytes.size()));
-        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    for (const auto* table : {&store_, &mapStore_}) {
+        if (table == &mapStore_) put(out, uint64_t(mapStore_.size()));
+        for (const auto& [key, bytes] : *table) {
+            put(out, key);
+            put(out, uint32_t(bytes.size()));
+            out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        }
     }
     if (!out) {
         error = "failed writing " + path;
@@ -1477,7 +1555,8 @@ bool Engine::loadWorld(const std::string& path, std::vector<uint8_t>& extra, std
     uint32_t version = 0;
     float voxelSize = 0.0f;
     int32_t dims[3] = {}, origin[3] = {};
-    if (!in || std::memcmp(magic, kSaveMagic, sizeof(magic)) != 0 || !get(in, version) || version != kSaveVersion) {
+    if (!in || std::memcmp(magic, kSaveMagic, sizeof(magic)) != 0 || !get(in, version) || version < 1 ||
+        version > kSaveVersion) {
         error = path + " is not a saved world of this version";
         return false;
     }
@@ -1492,28 +1571,32 @@ bool Engine::loadWorld(const std::string& path, std::vector<uint8_t>& extra, std
     get(in, extraBytes);
     extra.resize(extraBytes);
     in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extraBytes));
-    uint64_t count = 0;
-    get(in, count);
-    std::unordered_map<uint64_t, std::vector<uint8_t>> store;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> store, mapStore;
     size_t bytesTotal = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-        uint64_t key = 0;
-        uint32_t n = 0;
-        if (!get(in, key) || !get(in, n) || n > kChunkWords * 8) {
-            error = path + " is cut short or damaged";
-            return false;
+    for (auto* table : {&store, &mapStore}) {
+        if (table == &mapStore && version < 2) break;
+        uint64_t count = 0;
+        get(in, count);
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t key = 0;
+            uint32_t n = 0;
+            if (!get(in, key) || !get(in, n) || n > kChunkWords * 8) {
+                error = path + " is cut short or damaged";
+                return false;
+            }
+            std::vector<uint8_t> bytes(n);
+            in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(n));
+            if (!in) {
+                error = path + " is cut short or damaged";
+                return false;
+            }
+            if (table == &store) bytesTotal += n;
+            (*table)[key] = std::move(bytes);
         }
-        std::vector<uint8_t> bytes(n);
-        in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(n));
-        if (!in) {
-            error = path + " is cut short or damaged";
-            return false;
-        }
-        bytesTotal += n;
-        store[key] = std::move(bytes);
     }
     vkDeviceWaitIdle(gpu_.device());
     store_ = std::move(store);
+    mapStore_ = std::move(mapStore);
     storeBytes_ = bytesTotal;
     for (int i = 0; i < 3; ++i) {
         origin_[i] = origin[i];

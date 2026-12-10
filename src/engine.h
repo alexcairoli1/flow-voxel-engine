@@ -85,7 +85,18 @@ struct FrameStats {
     uint32_t pendingChunks = 0;
     size_t storedChunks = 0;
     size_t storedBytes = 0;
+    size_t mappedChunks = 0;  // chunks the sonar map holds outside the window
     uint32_t chunksSavedLastMove = 0;
+};
+
+// The sonar map view: an orbit camera around the player over what the
+// sonar pulses found. Drawn instead of the normal view while open.
+struct MapViewState {
+    bool open = false;
+    float yaw = 0.6f;        // radians, around the player
+    float pitch = -0.7f;     // radians, negative looks down
+    float distance = 300.0f; // voxels from the player
+    float cutAbove = 30.0f;  // voxels above the player: higher cells are left out
 };
 
 // A change to the terrain, carried out on the GPU at the start of the next
@@ -236,6 +247,10 @@ public:
     void setAudioQueries(const std::vector<AudioQuery>& queries);
     const AudioView& audio() const { return audio_; }
 
+    // The sonar map: pulses (CameraState sonar*) fill it as they sweep out,
+    // through rock; it travels with the world like kept chunks and is saved.
+    void setMapView(const MapViewState& view) { mapView_ = view; }
+
     // Stats text drawn in the top-left corner. Empty hides the overlay.
     void setOverlayText(const std::vector<std::string>& lines);
 
@@ -255,6 +270,8 @@ private:
         Overlay,
         AudioProbe,
         ChunkIO,
+        SonarScan,
+        MapView,
         PassCount
     };
 
@@ -358,6 +375,12 @@ private:
     std::vector<LightJob> lightJobs_;
     // Chunks that differ from the generator, compressed: world chunk -> bytes.
     std::unordered_map<uint64_t, std::vector<uint8_t>> store_;
+    // Sonar map of chunks outside the window (8^3 cells each, compressed).
+    std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
+    GpuImage sonarMap_;
+    MapViewState mapView_;
+    float scanRadius_ = 0.0f;  // how far the current pulse has mapped (voxels)
+    float scanOrigin_[3] = {}; // its origin, world voxels
     size_t storeBytes_ = 0;
     uint32_t windowMoves_ = 0;
     uint32_t lastPackCount_ = 0;
