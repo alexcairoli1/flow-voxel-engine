@@ -46,6 +46,8 @@ struct Options {
     float voxelCm = 20.0f;
     float extentM = 128.0f;
     float heightM = 64.0f;
+    bool heightGiven = false;
+    int world = 0;  // 0: the endless caves; 1: the first map, the jungle sinkhole
     int streamChunks = 10;
     std::string saveFile = "world.fvesave";  // F5 saves here, F9 loads
     std::string loadPath;                    // load this world at start
@@ -94,7 +96,9 @@ void printUsage() {
         "  --voxel-cm N        voxel size in centimetres (default 20)\n"
         "  --extent-m N        size across of the window of the world kept on the GPU, in metres (default 128);\n"
         "                      the world itself goes on in every direction and the window follows the camera\n"
-        "  --height-m N        world height in metres (default 64)\n"
+        "  --height-m N        window height in metres (default 64; 128 in the sinkhole)\n"
+        "  --world NAME        caves (default: endless generated caves) or sinkhole (the first map: a jungle\n"
+        "                      sinkhole 260 m deep, dig down through water, dry caves and lava)\n"
         "  --stream-chunks N   32^3-voxel chunks generated per frame as the window moves (default 10)\n"
         "  --save-file PATH    where F5 saves the world and F9 loads it from (default world.fvesave)\n"
         "  --load PATH         start from a saved world\n"
@@ -219,7 +223,18 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--screenshot") o.screenshot = next();
         else if (a == "--voxel-cm") o.voxelCm = float(std::atof(next()));
         else if (a == "--extent-m") o.extentM = float(std::atof(next()));
-        else if (a == "--height-m") o.heightM = float(std::atof(next()));
+        else if (a == "--height-m") {
+            o.heightM = float(std::atof(next()));
+            o.heightGiven = true;
+        } else if (a == "--world") {
+            const std::string w = next();
+            if (w == "sinkhole") o.world = 1;
+            else if (w == "caves") o.world = 0;
+            else {
+                std::fprintf(stderr, "Unknown world %s (want caves or sinkhole)\n", w.c_str());
+                std::exit(2);
+            }
+        }
         else if (a == "--stream-chunks") o.streamChunks = std::atoi(next());
         else if (a == "--save-file") o.saveFile = next();
         else if (a == "--load") o.loadPath = next();
@@ -530,8 +545,12 @@ std::string shaderDirectory() {
 void printWorld(const Gpu& gpu, const Engine& engine, const Options& o) {
     std::printf("GPU: %s\n", gpu.deviceName());
     std::printf("Window: %d x %d x %d voxels (%.0f cm, %.0f x %.0f x %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
-                engine.dimX(), engine.dimY(), engine.dimZ(), o.voxelCm, o.extentM, o.heightM, o.extentM,
-                double(engine.voxelCount()) / 1e6, double(engine.gpuBytes()) / (1024.0 * 1024.0));
+                engine.dimX(), engine.dimY(), engine.dimZ(), o.voxelCm, o.extentM, engine.dimY() * engine.voxelSize(),
+                o.extentM, double(engine.voxelCount()) / 1e6, double(engine.gpuBytes()) / (1024.0 * 1024.0));
+    if (engine.worldHeight() > engine.dimY()) {
+        std::printf("World: %s, %.0f m tall; the window moves up and down with the camera\n",
+                    o.world == 1 ? "the jungle sinkhole" : "caves", engine.worldHeight() * engine.voxelSize());
+    }
 }
 
 // The player in a saved world: camera position and angles.
@@ -556,6 +575,36 @@ void readPlayer(const std::vector<uint8_t>& bytes, FlyCamera& cam) {
 // world around it.
 void startWorld(FlyCamera& cam, Engine& engine, const Options& o);
 
+// The sinkhole map (shaders/map_sinkhole.glsl): 288 m of world, the window
+// 128 m tall unless --height-m says otherwise, so the garden and the rim
+// above it fit in one view.
+constexpr float kSinkholeWorldM = 288.0f;
+constexpr float kSinkholeSurfaceM = 268.8f;  // jungle floor around the hole (map z = 0)
+constexpr float kSinkholeCentre[2] = {64.0f, 64.0f};
+
+void applyWorld(EngineConfig& config, const Options& o) {
+    config.world = o.world;
+    if (o.world == 1) {
+        if (!o.heightGiven) config.height = 128.0f;
+        config.worldHeight = kSinkholeWorldM;
+        config.windowLift = 16.0f;
+        // The map is 96 m across inside its granite casing: a 128 m window
+        // holds all of it and stays put; the camera can't leave it.
+        config.fixedAcross = true;
+        config.centreAcross[0] = kSinkholeCentre[0];
+        config.centreAcross[1] = kSinkholeCentre[1];
+    }
+}
+
+// The sinkhole's window stays put across: keep the camera a few metres
+// inside it (beyond the granite casing that is all jungle rim anyway).
+void keepInMap(FlyCamera& cam, const Engine& engine, const Options& o) {
+    if (o.world != 1) return;
+    const float half = engine.dimX() * engine.voxelSize() * 0.5f - 3.0f;
+    cam.x = std::clamp(cam.x, kSinkholeCentre[0] - half, kSinkholeCentre[0] + half);
+    cam.z = std::clamp(cam.z, kSinkholeCentre[1] - half, kSinkholeCentre[1] + half);
+}
+
 void placeDefaultCamera(FlyCamera& cam, const Engine& engine, const Options& o) {
     const float vs = engine.voxelSize();
     cam.x = engine.dimX() * vs * 0.5f;
@@ -563,6 +612,14 @@ void placeDefaultCamera(FlyCamera& cam, const Engine& engine, const Options& o) 
     cam.z = engine.dimZ() * vs * 0.5f;
     cam.yaw = 0.6f;
     cam.pitch = -0.35f;
+    if (o.world == 1) {
+        // On the garden floor south-west of the plunge pool, facing the waterfall.
+        cam.x = kSinkholeCentre[0] - 12.0f;
+        cam.y = kSinkholeSurfaceM - 64.0f + 2.2f;
+        cam.z = kSinkholeCentre[1] + 6.0f;
+        cam.yaw = 0.45f;
+        cam.pitch = 0.3f;
+    }
     if (o.hasCamera) {
         cam.x = o.camera[0];
         cam.y = o.camera[1];
@@ -618,6 +675,7 @@ int runHeadless(const Options& o) {
     config.voxelSize = o.voxelCm / 100.0f;
     config.extent = o.extentM;
     config.height = o.heightM;
+    applyWorld(config, o);
     config.renderWidth = std::max(8u, uint32_t(float(o.width) * o.renderScale));
     config.renderHeight = std::max(8u, uint32_t(float(o.height) * o.renderScale));
     config.shaderDir = shaderDirectory();
@@ -1081,6 +1139,7 @@ int runWindowed(const Options& o) {
     config.voxelSize = o.voxelCm / 100.0f;
     config.extent = o.extentM;
     config.height = o.heightM;
+    applyWorld(config, o);
     config.renderWidth = render.width;
     config.renderHeight = render.height;
     config.shaderDir = shaderDirectory();
@@ -1242,6 +1301,7 @@ int runWindowed(const Options& o) {
         prev = now;
 
         const bool* keys = SDL_GetKeyboardState(nullptr);
+        keepInMap(cam, *engine, o);
         // Moving stops while the map is open; the world carries on.
         engine->setMapView(map);
         {

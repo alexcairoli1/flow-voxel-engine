@@ -125,7 +125,9 @@ void growTick() {
         float life = smoothstep(PLANT_LIGHT_MIN, PLANT_LIGHT_FULL, blue);
         bool lit = blue > PLANT_LIGHT_MIN;
         bool burn = touchesHot || gas.a >= float(PLANT_FLAME_MIN);
-        bool harsh = lightHeat(light) > PLANT_HEAT_MAX || gas.g > float(PLANT_TOXIC_MAX);
+        // Daylight (the sinkhole) is not heat: its blue takes its red back out.
+        float heat = lightHeat(light) - (sinkholeWorld() ? 0.45 * light.b : 0.0);
+        bool harsh = heat > PLANT_HEAT_MAX || gas.g > float(PLANT_TOXIC_MAX);
         uint lifeChance = uint(life * 65535.0);
 
         if (bareRock(m)) {

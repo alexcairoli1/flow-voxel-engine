@@ -173,7 +173,14 @@ Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config
     config_.lightWindowSteps = std::max(2, config_.lightWindowSteps & ~1);
     // One pack area holds a whole slab of chunks leaving the window; one
     // upload area a frame's worth of generated chunks.
+    // A world taller than the window streams in y too: its slabs lie flat.
+    worldH_ = config_.worldHeight > 0.0f
+                  ? std::max(dims_[1], int(std::lround(config_.worldHeight / config_.voxelSize)) / kChunk * kChunk)
+                  : dims_[1];
     packCapacity_ = uint32_t(dims_[1] / kChunk) * uint32_t(std::max(dims_[0], dims_[2]) / kChunk);
+    if (worldH_ > dims_[1]) {
+        packCapacity_ = std::max(packCapacity_, uint32_t(dims_[0] / kChunk) * uint32_t(dims_[2] / kChunk));
+    }
     config_.streamChunksPerFrame = std::max(config_.streamChunksPerFrame, dims_[1] / kChunk);
     // Up to four boxes a frame when a backlog builds.
     uploadCapacity_ = uint32_t(config_.streamChunksPerFrame) * 4;
@@ -509,12 +516,15 @@ std::string Engine::describeCheckpoint(uint32_t tag) {
 
 void Engine::placeWindow(const float worldVoxel[3]) {
     for (int a : {0, 2}) {
-        const int cell = floorDiv(int(std::floor(worldVoxel[a])), kChunk);
+        const float at = config_.fixedAcross ? config_.centreAcross[a / 2] / config_.voxelSize : worldVoxel[a];
+        const int cell = floorDiv(int(std::floor(at)), kChunk);
         origin_[a] = (cell - dims_[a] / kChunk / 2) * kChunk;
         ring_[a] = imod(origin_[a], dims_[a]);
     }
-    origin_[1] = 0;
-    ring_[1] = 0;
+    // In y the window centres on the camera too, kept inside the world.
+    const int cellY = floorDiv(int(std::floor(worldVoxel[1] + config_.windowLift / config_.voxelSize)), kChunk);
+    origin_[1] = std::clamp((cellY - dims_[1] / kChunk / 2) * kChunk, 0, worldH_ - dims_[1]);
+    ring_[1] = imod(origin_[1], dims_[1]);
 }
 
 uint64_t Engine::chunkKey(int x, int y, int z) {
@@ -532,7 +542,7 @@ VkDeviceSize Engine::uploadAreaWords() const { return 4 + VkDeviceSize(uploadCap
 VkDeviceSize Engine::slotAreaBase(uint32_t slot) const { return VkDeviceSize(slot) * (packAreaWords() + uploadAreaWords()); }
 
 void Engine::writeWindowUbo(VkCommandBuffer cmd) {
-    const int32_t data[8] = {ring_[0], ring_[1], ring_[2], 0, origin_[0], origin_[1], origin_[2], 0};
+    const int32_t data[8] = {ring_[0], ring_[1], ring_[2], config_.world, origin_[0], origin_[1], origin_[2], worldH_};
     computeBarrier(cmd);
     vkCmdUpdateBuffer(cmd, windowUbo_.buffer, 0, sizeof(data), data);
     computeBarrier(cmd);
@@ -588,7 +598,8 @@ void Engine::collectPack(uint32_t slot) {
     const uint32_t* data = table + VkDeviceSize(packCapacity_) * 4;
     std::vector<uint8_t> raw(kSlotWords * 4);
     for (uint32_t i = 0; i < n; ++i) {
-        const int cell[3] = {int(table[i * 4]) + packOrigin_[slot][0] / kChunk, int(table[i * 4 + 1]),
+        const int cell[3] = {int(table[i * 4]) + packOrigin_[slot][0] / kChunk,
+                             int(table[i * 4 + 1]) + packOrigin_[slot][1] / kChunk,
                              int(table[i * 4 + 2]) + packOrigin_[slot][2] / kChunk};
         const uint32_t flags = table[i * 4 + 3];
         const uint64_t key = chunkKey(cell[0], cell[1], cell[2]);
@@ -608,8 +619,16 @@ void Engine::collectPack(uint32_t slot) {
 bool Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float cameraWorld[3]) {
     // Keep the camera within a chunk of the middle; move one chunk a frame.
     float off[3] = {};
-    for (int a : {0, 2}) off[a] = cameraWorld[a] - (float(origin_[a]) + float(dims_[a]) * 0.5f);
-    const int axis = std::abs(off[0]) >= std::abs(off[2]) ? 0 : 2;
+    for (int a = 0; a < 3; ++a) off[a] = cameraWorld[a] - (float(origin_[a]) + float(dims_[a]) * 0.5f);
+    off[1] += config_.windowLift / config_.voxelSize;
+    if (config_.fixedAcross) off[0] = off[2] = 0.0f;
+    // Up and down only in a world taller than the window, and not past its
+    // top or bottom.
+    if (worldH_ <= dims_[1] || (off[1] > 0.0f && origin_[1] + dims_[1] >= worldH_) || (off[1] < 0.0f && origin_[1] <= 0)) {
+        off[1] = 0.0f;
+    }
+    int axis = std::abs(off[0]) >= std::abs(off[2]) ? 0 : 2;
+    if (std::abs(off[1]) > float(kChunk) && std::abs(off[1]) >= std::abs(off[axis])) axis = 1;
     if (std::abs(off[axis]) <= float(kChunk)) return false;
     const int dir = off[axis] > 0.0f ? 1 : -1;
     collectPack(slot);  // the caller waited for this slot, so its last pack is in
@@ -630,13 +649,31 @@ bool Engine::streamWindow(VkCommandBuffer cmd, uint32_t slot, const float camera
     // The slab coming in is plain rock until its generation comes round.
     box[axis] = dir > 0 ? dims_[axis] - kChunk : 0;
     fillRock(cmd, box, size);
-    const int other = axis == 0 ? 2 : 0;
     const int cellsY = dims_[1] / kChunk;
+    if (axis == 1) {
+        // A flat slab: rows of chunks along x, a frame's worth each.
+        const int run = std::min(config_.streamChunksPerFrame, dims_[0] / kChunk);
+        for (int z = 0; z < dims_[2] / kChunk; ++z) {
+            for (int x = 0; x < dims_[0] / kChunk; x += run) {
+                ChunkBox b{};
+                b.cell[0] = origin_[0] / kChunk + x;
+                b.cell[1] = (origin_[1] + box[1]) / kChunk;
+                b.cell[2] = origin_[2] / kChunk + z;
+                b.size[0] = std::min(run, dims_[0] / kChunk - x);
+                b.size[1] = 1;
+                b.size[2] = 1;
+                pending_.push_back(b);
+            }
+        }
+        ++windowMoves_;
+        return true;
+    }
+    const int other = axis == 0 ? 2 : 0;
     const int run = std::max(1, config_.streamChunksPerFrame / cellsY);
     for (int c = 0; c < dims_[other] / kChunk; c += run) {
         ChunkBox b{};
         b.cell[axis] = (origin_[axis] + box[axis]) / kChunk;
-        b.cell[1] = 0;
+        b.cell[1] = origin_[1] / kChunk;
         b.cell[other] = origin_[other] / kChunk + c;
         b.size[axis] = 1;
         b.size[1] = cellsY;
@@ -658,7 +695,12 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
     // One box a frame; more only when more than a slab is waiting (flying
     // fast), up to three.
     const int boxCells = std::max(1, config_.streamChunksPerFrame / (dims_[1] / kChunk));
-    const size_t slabBoxes = size_t(std::max(1, std::max(dims_[0], dims_[2]) / kChunk / boxCells));
+    size_t slabBoxes = size_t(std::max(1, std::max(dims_[0], dims_[2]) / kChunk / boxCells));
+    if (worldH_ > dims_[1]) {
+        // Flat slabs (moving in y) come in rows of chunks.
+        const int run = std::min(config_.streamChunksPerFrame, dims_[0] / kChunk);
+        slabBoxes = std::max(slabBoxes, size_t((dims_[0] / kChunk + run - 1) / run) * size_t(dims_[2] / kChunk));
+    }
     const size_t budget = all ? pending_.size() : std::min<size_t>(3, 1 + (pending_.empty() ? 0 : (pending_.size() - 1) / slabBoxes));
     while (!pending_.empty()) {
         const ChunkBox& b = pending_.front();
@@ -718,7 +760,8 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
             for (int y = 0; y < b.size[1] / kChunk; ++y) {
                 for (int x = 0; x < b.size[0] / kChunk; ++x) {
                     const int cell[3] = {b.voxel[0] / kChunk + x, b.voxel[1] / kChunk + y, b.voxel[2] / kChunk + z};
-                    const uint64_t key = chunkKey(cell[0] + origin_[0] / kChunk, cell[1], cell[2] + origin_[2] / kChunk);
+                    const uint64_t key =
+                        chunkKey(cell[0] + origin_[0] / kChunk, cell[1] + origin_[1] / kChunk, cell[2] + origin_[2] / kChunk);
                     auto terrain = store_.find(key);
                     auto map = mapStore_.find(key);
                     if ((terrain == store_.end() && map == mapStore_.end()) || uploads >= uploadCapacity_) continue;
@@ -797,7 +840,9 @@ void Engine::generatePending(VkCommandBuffer cmd, uint32_t slot, bool all) {
     computeBarrier(cmd);
     stampDetail(cmd, "gasseed");
     // Light changes near the camera, too (lava coming into view).
-    lightWindowFrames_ = std::max(lightWindowFrames_, 30);
+    // In the sinkhole, daylight fills the open air of the hole: it takes
+    // longer to build up again when the window comes back over it.
+    lightWindowFrames_ = std::max(lightWindowFrames_, config_.world == 1 ? 150 : 30);
 }
 
 bool Engine::mergeLightJob(LightJob& into, const LightJob& job) {
@@ -861,6 +906,7 @@ void Engine::generateWorld() {
         for (int z = 0; z < dims_[2] / kChunk; z += run) {
             ChunkBox b{};
             b.cell[0] = origin_[0] / kChunk + x;
+            b.cell[1] = origin_[1] / kChunk;
             b.cell[2] = origin_[2] / kChunk + z;
             b.size[0] = 1;
             b.size[1] = cellsY;
@@ -979,7 +1025,8 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
         const int full[3] = {dims_[0] / 4, dims_[1] / 4, dims_[2] / 4};
         int size[3];
         for (int i = 0; i < 3; ++i) {
-            size[i] = i == 1 ? full[i] : std::min(config_.plantWindowCells, full[i]);
+            // Full height in the caves (64 m); a tall window (the sinkhole) keeps it to 64 m too.
+            size[i] = std::min(i == 1 ? 80 : config_.plantWindowCells, full[i]);
             const int lo = std::clamp(int(plantCentre_[i]) / 4 - size[i] / 2, 0, full[i] - size[i]);
             plants.sonar[i] = float(lo);
             plants.camFwd[i] = float(size[i]);
@@ -1556,10 +1603,11 @@ std::vector<Engine::Source> Engine::findSources() {
             for (uint32_t y = 0; y < h; ++y) {
                 for (uint32_t x = 0; x < w; ++x) {
                     const uint8_t v = m[(uint64_t(z) * h + y) * w + x];
-                    if (v != 4 && v < 6) continue;
+                    if (v != 4 && (v < 6 || v > 9)) continue;  // springs, vents and seeps
                     // Outlets are up to 3x3 voxels: report one voxel per outlet.
                     // Stored position -> world voxel.
-                    const int p[3] = {imod(int(x) - ring_[0], dims_[0]) + origin_[0], int(y),
+                    const int p[3] = {imod(int(x) - ring_[0], dims_[0]) + origin_[0],
+                                      imod(int(y) - ring_[1], dims_[1]) + origin_[1],
                                       imod(int(z0 + z) - ring_[2], dims_[2]) + origin_[2]};
                     bool known = false;
                     for (const Source& s : out) {
@@ -1645,10 +1693,11 @@ Engine::WaterStats Engine::waterStats() {
                     // World voxel of this stored cell.
                     const int wx = imod(int(x) - ring_[0], dims_[0]) + origin_[0];
                     const int wz = imod(int(gz) - ring_[2], dims_[2]) + origin_[2];
+                    const int wy = imod(int(y) - ring_[1], dims_[1]) + origin_[1];
                     // Sum positions weighted by water; divided below.
                     c.units += amount;
                     c.sum[0] += double(wx) * amount;
-                    c.sum[1] += double(y) * amount;
+                    c.sum[1] += double(wy) * amount;
                     c.sum[2] += double(wz) * amount;
                     // Open surface: dry air for 3 cells above (not the top of a
                     // waterfall landing on the pool). Kept with its x, z.
@@ -1657,9 +1706,9 @@ Engine::WaterStats Engine::waterStats() {
                         const uint64_t j = i + uint64_t(k) * w;
                         open = m[j] == 0 && a[j] == 0;
                     }
-                    if (open && int(y) > c.surface[1]) {
+                    if (open && wy > c.surface[1]) {
                         c.surface[0] = wx;
-                        c.surface[1] = int(y);
+                        c.surface[1] = wy;
                         c.surface[2] = wz;
                     }
                 }
@@ -1686,7 +1735,7 @@ Engine::WaterStats Engine::waterStats() {
 
 namespace {
 constexpr char kSaveMagic[8] = {'F', 'V', 'E', 'W', 'O', 'R', 'L', 'D'};
-constexpr uint32_t kSaveVersion = 2;  // 2: the sonar map follows the chunks
+constexpr uint32_t kSaveVersion = 3;  // 2: the sonar map follows the chunks; 3: which world
 
 template <typename T>
 void put(std::ofstream& out, const T& v) {
@@ -1725,6 +1774,8 @@ bool Engine::saveWorld(const std::string& path, const std::vector<uint8_t>& extr
     put(out, config_.voxelSize);
     for (int i = 0; i < 3; ++i) put(out, int32_t(dims_[i]));
     for (int i = 0; i < 3; ++i) put(out, int32_t(origin_[i]));
+    put(out, int32_t(config_.world));
+    put(out, int32_t(worldH_));
     put(out, uint32_t(extra.size()));
     out.write(reinterpret_cast<const char*>(extra.data()), std::streamsize(extra.size()));
     put(out, uint64_t(store_.size()));
@@ -1764,6 +1815,15 @@ bool Engine::loadWorld(const std::string& path, std::vector<uint8_t>& extra, std
     for (int i = 0; i < 3; ++i) get(in, origin[i]);
     if (voxelSize != config_.voxelSize || dims[0] != dims_[0] || dims[1] != dims_[1] || dims[2] != dims_[2]) {
         error = "the save was made with another voxel size or window size (--voxel-cm, --extent-m, --height-m)";
+        return false;
+    }
+    int32_t world = 0, worldH = dims[1];
+    if (version >= 3) {
+        get(in, world);
+        get(in, worldH);
+    }
+    if (world != config_.world || worldH != worldH_) {
+        error = "the save was made in another world (--world)";
         return false;
     }
     uint32_t extraBytes = 0;

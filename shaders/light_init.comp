@@ -34,7 +34,7 @@ void main() {
     }
     // A lava cell needs some air in it (an exposed surface) to emit; beacons
     // always do (they come back with kept chunks).
-    imageStore(lightInit, pL(c), cellLightSource(float(lava), float(beacon), float(air)));
+    imageStore(lightInit, pL(c), cellLightSourceAt(c, float(lava), float(beacon), float(air)));
     imageStore(lightA, pL(c), vec4(0.0));
     imageStore(lightB, pL(c), vec4(0.0));
 }

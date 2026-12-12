@@ -20,6 +20,8 @@ Sonar map: every Q pulse maps the caves around you, through rock; N opens a rota
 
 Miner and drill vehicle: you start on foot with physics (walking, jumping, swimming, steps); E gets into the drill vehicle parked nearby, which bores a tunnel as it drives and breaches magma veins as lava. F switches to the old free-fly camera. See [docs/miner-vehicle.md](docs/miner-vehicle.md).
 
+First map: `fve --world sinkhole` is the jungle sinkhole, a sunlit garden at the bottom of a 64 m hole with a waterfall, then drowned galleries, dry caves and halls, a hot zone and a lava floor to dig down through, inside an unbreakable granite edge. The window now also moves up and down, so the world can be deeper than the window. See [docs/first-map.md](docs/first-map.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)

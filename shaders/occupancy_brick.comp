@@ -55,6 +55,13 @@ void main() {
     uint flags = 0u;
     flags |= occFor(m);
     if (isSource(m)) flags |= OCC_SPRING;
+    // A spring, seep or lava vent just over the brick feeds its top row: the
+    // brick must be simulated to take it in (else it sleeps and the source
+    // pours nowhere).
+    if (gl_LocalInvocationID.y == 7u && inVolume(p + ivec3(0, 1, 0))) {
+        uint a = imageLoad(materialImg, pV(p + ivec3(0, 1, 0))).r;
+        if (a == MAT_SPRING || a == MAT_SEEP || a == MAT_LAVA_VENT) flags |= OCC_SPRING;
+    }
     if (imageLoad(waterA, pV(p)).r != 0u) {
         flags |= OCC_WATER;
         if (liquidCanMove(p, m == MAT_LAVA)) flags |= MOVES;
