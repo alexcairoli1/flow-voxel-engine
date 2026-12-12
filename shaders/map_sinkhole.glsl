@@ -292,7 +292,7 @@ void sinkholeGenerate(ivec3 q) {
             }
             // Vines hanging from the hole's overhang and the garden trees.
             if (mat == MAT_AIR && fluid == 0u && m.z > SK_FLOOR + 1.0 && m.z < -2.0 &&
-                hash01(ivec3(p.x, 911, p.z)) < 0.025) {
+                hash01(ivec3(p.x, 911, p.z)) < 0.012) {
                 float r = skWallR(m);
                 if (r > skHoleR(m.z) - 3.0) {
                     int len = int((3.0 + 13.0 * hash01(ivec3(p.x, 77, p.z))) / vs);
