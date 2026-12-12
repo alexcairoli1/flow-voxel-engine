@@ -2,6 +2,8 @@
 
 `fve --world sinkhole` starts the first map: a hole 60 m across in a jungle floor, a garden at the bottom of it, and under that 200 m of caves to dig and swim down through, water, then dry caves, then lava. It follows the plan doc and the Blender concept (`concept_art/scripts/sinkhole.py`). The endless caves are still the default (`--world caves`).
 
+![The garden from the spawn: waterfall, plunge pool, stream](images/first-map/garden.jpg)
+
 ## Layout
 
 Map coordinates are metres, x east, y north, z up, z = 0 the jungle floor. The hole's axis is world (64, 64); map z = 0 is world height 268.8 m; the world is 288 m tall.
@@ -58,6 +60,22 @@ fve --headless --world sinkhole --voxel-cm 40 --validation --camera 86,207,84,0,
 ```
 
 The window moves 10 times, keeps 243 changed chunks, no validation errors, and the hole dug at the start is there on the way back.
+
+## RTX 3070 laptop, 2560 x 1440 (headless)
+
+| Run | Average | Slowest GPU frame | Frames over 10 ms |
+| --- | --- | --- | --- |
+| Sinkhole, spawn (900 frames, twice) | 6.62 / 6.67 ms | 9.39 / 8.94 ms | 0 / 0 |
+| Sinkhole, descent down the shaft to the lava and back (1300 frames, 48 window moves) | 3.04 ms | 6.64 ms | 0 |
+| Sinkhole, rim | 5.89 ms | 8.21 ms | 0 |
+| Caves 1 km walk, this branch / main | 3.50 / 3.52 ms | 10.32 / 10.82 ms | 2 / 4 |
+
+At the spawn and rim about 90% of the frame is the ray march (the open hole is a long view, 5.2 to 6 ms). Liquid, gas and light stay under 0.35 ms there. The slowest window move on the descent took 1.88 ms; frames that moved the window averaged 3.97 ms. The sinkhole window holds 918 MB of GPU volumes (the caves' 467 MB).
+
+| | |
+| --- | --- |
+| ![Rim](images/first-map/rim.jpg) | ![Waterfall](images/first-map/waterfall.jpg) |
+| ![Lava floor](images/first-map/lava.jpg) | ![Dry hall with beacons](images/first-map/dryhall.jpg) |
 
 ## Not in this version
 
