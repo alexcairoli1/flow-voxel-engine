@@ -14,7 +14,20 @@ struct EngineConfig {
     // The GPU volume is a window onto an endless world (in x and z) that
     // follows the camera: extent is its size across, height the world's.
     float extent = 128.0f;    // window size in metres across (x and z)
-    float height = 64.0f;     // world height in metres (y)
+    float height = 64.0f;     // window height in metres (y)
+    // Which world the generator makes: 0 the endless caves (the window is
+    // the world's full height), 1 the first map, the jungle sinkhole
+    // (shaders/map_sinkhole.glsl), worldHeight metres tall: the window then
+    // also moves up and down with the camera.
+    int world = 0;
+    float worldHeight = 0.0f;  // metres; 0: the window's height
+    // The window's middle sits this far above the camera (in a taller world),
+    // so a camera at the bottom of the hole still has the rim in the window.
+    float windowLift = 0.0f;   // metres
+    // A bounded map (the sinkhole) keeps the window still across, centred
+    // here (metres), so the whole hole stays in it wherever the camera is.
+    bool fixedAcross = false;
+    float centreAcross[2] = {0.0f, 0.0f};  // world x, z
     // Chunks (32^3 voxels) generated per frame as the window moves; the
     // rest of a newly uncovered slab follows on the next frames.
     int streamChunksPerFrame = 10;
@@ -252,6 +265,7 @@ public:
     const GpuImage& output() const { return output_; }
     int dimX() const { return dims_[0]; }
     int dimY() const { return dims_[1]; }
+    int worldHeight() const { return worldH_; }  // voxels
     int dimZ() const { return dims_[2]; }
     uint64_t voxelCount() const { return uint64_t(dims_[0]) * dims_[1] * dims_[2]; }
     uint64_t gpuBytes() const;
@@ -446,7 +460,8 @@ private:
     GpuImage gasA_, gasB_, gasEmit_;
     GpuBuffer audioGrid_, audioProbe_;
     GpuBuffer windowUbo_, chunkIo_, dirty_;
-    int origin_[3] = {0, 0, 0};  // world voxel of window (0, 0, 0); multiples of 32, y 0
+    int origin_[3] = {0, 0, 0};  // world voxel of window (0, 0, 0); multiples of 32
+    int worldH_ = 0;             // world height in voxels (>= dims_[1]; more: the window moves in y too)
     int ring_[3] = {0, 0, 0};    // where window (0, 0, 0) is stored in the images
     int slotOrigin_[kFramesInFlight][3] = {};  // origin_ of the frame recorded in each slot
     bool packPending_[kFramesInFlight]{};

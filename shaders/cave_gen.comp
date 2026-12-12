@@ -508,12 +508,14 @@ bool outletColumn(ivec3 p, int period, int cx, int cz) {
     return abs(imod(p.x, period) - cx) <= 1 && abs(imod(p.z, period) - cz) <= 1;
 }
 
+#include "map_sinkhole.glsl"
+
 void main() {
     ivec3 local = ivec3(gl_GlobalInvocationID);
     ivec3 q = ivec3(pc.camPos.xyz) + local;  // window voxel
     // The whole workgroup fills the caches (shared memory, barriers) before
     // any of it leaves.
-    if (pc.misc.x != 1u) fillCaches(worldVoxel(ivec3(pc.camPos.xyz) + ivec3(gl_WorkGroupID * gl_WorkGroupSize)));
+    if (pc.misc.x != 1u && !sinkholeWorld()) fillCaches(worldVoxel(ivec3(pc.camPos.xyz) + ivec3(gl_WorkGroupID * gl_WorkGroupSize)));
     if (any(greaterThanEqual(local, ivec3(pc.camFwd.xyz)))) {
         return;
     }
@@ -546,6 +548,10 @@ void main() {
             changed[brickIndex(b)] = 0u;
             changed[total + brickIndex(b)] = 0u;
         }
+        return;
+    }
+    if (sinkholeWorld()) {
+        sinkholeGenerate(q);
         return;
     }
     ivec3 p = worldVoxel(q);

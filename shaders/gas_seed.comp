@@ -68,12 +68,26 @@ void main() {
         float vs = pc.params.y;
         vec3 w = worldPos(vec3(g) * 4.0 + 2.0) * vs;
         vec3 ext = vec3(pc.dims.xyz) * vs;
-        if (inToxicZone(w, ext)) {
+        bool toxicZone, fireZone, bell;
+        if (sinkholeWorld()) {
+            // The sinkhole's dry series: toxic pools on floors, explosive gas
+            // under the roofs (map_sinkhole.glsl).
+            vec3 m = skMap(w);
+            bool dry = m.z < -132.0 && m.z > -190.0;
+            toxicZone = dry && snoise(w / 22.0 + vec3(41.7, 3.3, 12.9)) > 0.35;
+            fireZone = dry && m.z > -180.0 && snoise(w / 22.0 + vec3(-17.2, 9.6, 27.4)) > 0.4;
+            bell = false;
+        } else {
+            toxicZone = inToxicZone(w, ext);
+            fireZone = inFireZone(w, ext);
+            bell = airBellAt(w, ext);
+        }
+        if (toxicZone) {
             if (!cellOpen(g - UP) && levelWith(g, -1)) seed.g = SEED_TOXIC;
         }
         // Air bells over the flooded stream level hold toxic gas (cave_levels.glsl).
-        if (airBellAt(w, ext)) seed.g = SEED_TOXIC;
-        if (inFireZone(w, ext)) {
+        if (bell) seed.g = SEED_TOXIC;
+        if (fireZone) {
             bool nearCeiling = !cellOpen(g + UP) && levelWith(g, 1);
             bool nearHeat = false;
             for (int z = -HOT_CLEAR; z <= HOT_CLEAR && nearCeiling && !nearHeat; ++z) {

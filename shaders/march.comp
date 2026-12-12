@@ -324,10 +324,16 @@ vec3 materialColour(uint m, ivec3 v) {
         base = vec3(0.40, 0.34, 0.10);
     } else if (m == MAT_MOSS) {
         base = mix(vec3(0.05, 0.20, 0.14), vec3(0.10, 0.34, 0.20), n2) * (0.8 + 0.4 * n);
+        // The sinkhole's jungle: leaf and moss greens, a little yellow.
+        if (sinkholeWorld()) base = mix(vec3(0.07, 0.17, 0.04), vec3(0.16, 0.28, 0.07), n2) * (0.75 + 0.5 * n);
     } else if (m == MAT_FUNGUS) {
         base = mix(vec3(0.24, 0.32, 0.30), vec3(0.36, 0.42, 0.38), n);
     } else if (m == MAT_VINE) {
         base = mix(vec3(0.06, 0.20, 0.10), vec3(0.12, 0.30, 0.14), n);
+    } else if (m == MAT_GRANITE) {
+        // Dark speckled granite: the map's edge.
+        base = mix(vec3(0.13, 0.14, 0.16), vec3(0.20, 0.21, 0.24), n2) * (0.8 + 0.4 * n);
+        if (n > 0.93) base = vec3(0.55, 0.53, 0.5);
     } else if (m == MAT_DEAD_VINE) {
         base = mix(vec3(0.16, 0.13, 0.10), vec3(0.26, 0.22, 0.17), n);
     } else {
@@ -1082,7 +1088,9 @@ void main() {
             vec3 albedo = materialColour(hit.material, lookVoxel) * cellTint;
             vec3 light = lavaLight + spotLights(pos + hit.normal * 0.05, hit.normal) + ambientFloor();
             colour = albedo * light * groove * cavity;
-            if (isPlant(hit.material)) colour += plantGlow(hit.material, cell, time);
+            // Plants' glow shows in the dark (in daylight it read as noise).
+            float glowShows = sinkholeWorld() ? 1.0 - smoothstep(0.01, 0.08, dot(light, vec3(0.33))) : 1.0;
+            if (isPlant(hit.material)) colour += plantGlow(hit.material, cell, time) * glowShows;
         }
     }
 
@@ -1120,8 +1128,24 @@ void main() {
     // Thin dark haze so distance reads in the gloom.
     float metres = distT * pc.params.y;
     float haze = 1.0 - exp(-metres * 0.012);
-    colour = mix(colour, horror() ? vec3(0.0008, 0.0006, 0.0006) : vec3(0.004, 0.003, 0.003), haze);
-    if (horror()) {
+    vec3 hazeColour = horror() ? vec3(0.0008, 0.0006, 0.0006) : vec3(0.004, 0.003, 0.003);
+    vec3 sky = mix(vec3(0.55, 0.62, 0.62), vec3(0.30, 0.40, 0.52), sqrt(max(rd.y, 0.0))) * 1.3;
+    float daylight = sinkholeWorld() ? clamp(skyLight(worldPos(ro) * pc.params.y).g / (SKY_LIGHT.g * 0.7), 0.0, 1.0) : 0.0;
+    if (daylight > 0.0) {
+        // Daylight in the hole: a damp jungle haze towards the sky's colour.
+        hazeColour = mix(hazeColour, sky * 0.15, daylight);
+        haze = 1.0 - exp(-metres * 0.006);
+    }
+    colour = mix(colour, hazeColour, haze);
+    if (sinkholeWorld() && !hit.solid && !hit.water && rd.y > -0.25 &&
+        float(win.origin.y + pc.dims.y) * pc.params.y > SK_SURF_Y - 8.0) {
+        // Out of the window over the jungle: an overcast sky.
+        colour = sky;
+        distT = 4000.0;
+    }
+    // In the sinkhole's daylight the dust and motes would read as snow.
+    bool daylit = daylight > 0.0;
+    if (horror() && !daylit) {
         // Bits 3 and 4 leave out the dust and the motes (for measuring).
         if ((pc.misc.y & 8u) == 0u) applyDust(pixel, size, ro, distT, time, colour);
         if ((pc.misc.y & 16u) == 0u) applyMotes(ro, rd, distT, time, pixelAngle, colour);

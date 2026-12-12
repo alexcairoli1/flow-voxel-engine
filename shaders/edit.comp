@@ -169,7 +169,7 @@ void main() {
                     if (imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r == MAT_BEACON) beacon++;
                 }
             }
-            imageStore(lightInit, pL(lc), cellLightSource(float(hot), float(beacon), float(air)));
+            imageStore(lightInit, pL(lc), cellLightSourceAt(lc, float(hot), float(beacon), float(air)));
         }
     }
 

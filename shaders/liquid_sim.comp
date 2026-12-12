@@ -517,6 +517,6 @@ void main() {
     if (gl_LocalInvocationIndex < 8u) {
         uint i = gl_LocalInvocationIndex;
         ivec3 c = (origin >> 2) + ivec3(int(i & 1u), int((i >> 1) & 1u), int(i >> 2));
-        imageStore(lightInit, pL(c), cellLightSource(float(sharedHot[i]), float(sharedBeacon[i]), float(sharedAir[i])));
+        imageStore(lightInit, pL(c), cellLightSourceAt(c, float(sharedHot[i]), float(sharedBeacon[i]), float(sharedAir[i])));
     }
 }
