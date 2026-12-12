@@ -15,6 +15,13 @@
 // The rock fill also writes what occupancy_brick and light_init would work
 // out for solid rock (solid, asleep, dark, closed), so it is one pass.
 //
+// Cost: a workgroup is a 4 x 32 x 4 block of voxels. The cave levels and the
+// hall footprints depend only on a column and its storey, so each workgroup
+// works them out once per column into shared memory; and whether a voxel is
+// open (isAir) is worked out once for the block plus a voxel above and below,
+// so a voxel's floor and ceiling tests read it back instead of redoing it.
+// Tests that reach further (formations, gour lips) fall back to isAir.
+//
 // Water comes from above, not from springs scattered through the caves:
 //   - surface inlets: shafts that drop from under the surface cap (the top
 //     of the volume) into the cave system, each ending in a plunge basin. A
@@ -27,7 +34,10 @@
 // gas vents, closer together: toxic ones in their floors, explosive ones in
 // their ceilings.
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+const int TILE_X = 4;
+const int TILE_Y = 32;
+const int TILE_Z = 4;
+layout(local_size_x = TILE_X, local_size_y = TILE_Y, local_size_z = TILE_Z) in;
 
 layout(binding = 0, r8ui) uniform writeonly uimage3D materialImg;
 layout(binding = 1, r8ui) uniform writeonly uimage3D waterA;
@@ -111,18 +121,36 @@ const float CHAMBER_EDGE = 0.14;      // chamber density above this is air
 const float WORM_WIDTH = 0.055;       // climbing tunnels (was 0.075 before cave levels)
 
 // 0: not a hall or its floor slab; 1: hall air; 2: floor slab (rock).
-int hallAt(vec3 w, vec3 ext) {
+// Hall storey of height y (-1: below the first).
+int hallStorey(float y, vec3 ext) {
     float first = ext.y * 0.2 + HALL_ABOVE_LAVA_M;
-    float rel = (w.y + HALL_SLAB_M - first) / HALL_STOREY_M;
-    if (rel < 0.0) return 0;
-    float storey = floor(rel);
+    float rel = (y + HALL_SLAB_M - first) / HALL_STOREY_M;
+    return rel < 0.0 ? -1 : int(floor(rel));
+}
+
+// A storey's hall footprint at a column: x the footprint noise, y its detail.
+vec2 hallNoise(vec2 xz, int s) {
+    float storey = float(s);
+    vec2 m = xz + storey * vec2(173.0, -91.0);  // storeys do not stack
+    float detail = snoise(vec3(m / 17.0, storey * 3.1 + 50.0));
+    float f = snoise(vec3(m / 64.0, storey * 7.31)) + 0.25 * detail;
+    return vec2(f, detail);
+}
+
+// hallAt with the footprint noise given (fd: hallNoise of w's storey, or a
+// negative y to work it out here).
+int hallShape(vec3 w, vec3 ext, vec2 fd, bool given) {
+    int s = hallStorey(w.y, ext);
+    if (s < 0) return 0;
+    float storey = float(s);
+    float first = ext.y * 0.2 + HALL_ABOVE_LAVA_M;
     float base = first + storey * HALL_STOREY_M;
     if (base + 4.0 > ext.y - CAP_M - 3.0) return 0;  // no room under the cap
     float dy = w.y - base;
     if (dy > 9.0) return 0;  // above the tallest hall of this storey
-    vec2 m = w.xz + storey * vec2(173.0, -91.0);  // storeys do not stack
-    float detail = snoise(vec3(m / 17.0, storey * 3.1 + 50.0));
-    float f = snoise(vec3(m / 64.0, storey * 7.31)) + 0.25 * detail;
+    if (!given) fd = hallNoise(w.xz, s);
+    float f = fd.x;
+    float detail = fd.y;
     if (f < HALL_EDGE) return 0;
     float floorY = 0.45 + 0.4 * detail;  // 0.05..0.85 m over the base: gentle
     if (dy < floorY) return 2;
@@ -130,6 +158,8 @@ int hallAt(vec3 w, vec3 ext) {
     float height = mix(2.2, 8.0, smoothstep(HALL_EDGE, HALL_EDGE + 0.4, f)) + 0.8 * detail;
     return dy < floorY + height ? 1 : 0;
 }
+
+int hallAt(vec3 w, vec3 ext) { return hallShape(w, ext, vec2(0.0), false); }
 
 struct Levels {
     int s;
@@ -233,7 +263,7 @@ bool breakdownAt(vec3 w) {
 // p is a world voxel; lv the cave levels of its column (levelsAt), worked out
 // once for the voxel and its neighbours above and below. The world has solid
 // rock 2 m thick at the bottom and top (the surface cap); sideways it goes on.
-bool isAir(ivec3 p, Levels lv) {
+bool isAirWith(ivec3 p, Levels lv, vec2 hallFd, bool hallGiven) {
     float vs = pc.params.y;
     vec3 w = vec3(p) * vs;
     vec3 ext = vec3(pc.dims.xyz) * vs;
@@ -258,7 +288,7 @@ bool isAir(ivec3 p, Levels lv) {
         if (l0.u < STREAM_SHEATH) return passageAir(l0, w.y);
     }
 
-    int hall = hallAt(w, ext);
+    int hall = hallShape(w, ext, hallFd, hallGiven);
     if (hall == 1) return true;
     if (hall == 2) return inShaft(w, ext);
 
@@ -277,6 +307,7 @@ bool isAir(ivec3 p, Levels lv) {
 
     // Chambers: low-frequency density, squashed vertically so caverns are wide.
     float chambers = fbm(w * vec3(1.0, 1.5, 1.0) / 46.0, 4);
+    if (chambers > CHAMBER_EDGE) return true;
     // Climbing tunnels: where two noise fields are both near zero, a winding
     // tube forms in any direction. Thinner and rarer than before: most passage
     // now runs along the levels.
@@ -284,12 +315,119 @@ bool isAir(ivec3 p, Levels lv) {
     float t2 = snoise(w / 24.0 + vec3(-7.1, 3.3, 5.5));
     bool tunnel = abs(t1) < WORM_WIDTH && abs(t2) < WORM_WIDTH;
 
-    return chambers > CHAMBER_EDGE || tunnel || inShaft(w, ext);
+    return tunnel || inShaft(w, ext);
 }
+
+bool isAir(ivec3 p, Levels lv) { return isAirWith(p, lv, vec2(0.0), false); }
 
 bool isAirAt(ivec3 p) {
     vec3 ext = vec3(pc.dims.xyz) * pc.params.y;
     return isAir(p, levelsAt(vec3(p) * pc.params.y, ext));
+}
+
+// --- Workgroup caches -------------------------------------------------------------
+// The block's columns (TILE_X x TILE_Z), each with the cave levels of three
+// storeys from levelBase and the hall footprints of two from hallBase, and
+// whether each voxel of the block (plus one above and one below) is open.
+const int COLUMNS = TILE_X * TILE_Z;
+const int TILE_H = TILE_Y + 2;
+shared float cLevel[COLUMNS * 3][5];
+shared vec2 cHall[COLUMNS * 2];
+shared uint cAir[COLUMNS * TILE_H];
+ivec3 tileOrigin;  // world voxel of the block's corner
+int levelBase;
+int hallBase;
+
+Level cachedLevel(int i) {
+    Level l;
+    l.u = cLevel[i][0];
+    l.floorY = cLevel[i][1];
+    l.kind = cLevel[i][2];
+    l.depth = cLevel[i][3];
+    l.trunk = cLevel[i][4];
+    return l;
+}
+
+int columnOf(ivec3 p) {
+    ivec3 t = p - tileOrigin;
+    if (t.x < 0 || t.z < 0 || t.x >= TILE_X || t.z >= TILE_Z) return -1;
+    return t.x + TILE_X * t.z;
+}
+
+// levelsAt from the cache when p's column and storeys are in it.
+Levels levelsCached(ivec3 p, vec3 w, vec3 ext) {
+    int col = columnOf(p);
+    int s = storeyBelow(w.y, ext);
+    int k = s - levelBase;
+    if (col < 0 || k < 0 || k > 1) return levelsAt(w, ext);
+    Levels lv;
+    lv.s = s;
+    lv.lo = cachedLevel(col * 3 + k);
+    lv.hi = lv.lo;
+    lv.hi.u = 9.0;
+    if (w.y > storeyBase(lv.s + 1, ext) - 8.4 || lv.lo.u <= 0.8) lv.hi = cachedLevel(col * 3 + k + 1);
+    return lv;
+}
+
+bool isAirCached(ivec3 p) {
+    vec3 ext = vec3(pc.dims.xyz) * pc.params.y;
+    vec3 w = vec3(p) * pc.params.y;
+    int col = columnOf(p);
+    int hs = hallStorey(w.y, ext) - hallBase;
+    bool given = col >= 0 && hs >= 0 && hs <= 1;
+    return isAirWith(p, levelsCached(p, w, ext), given ? cHall[col * 2 + hs] : vec2(0.0), given);
+}
+
+// Is p open? From the block's cache where it holds p.
+bool airAt(ivec3 p, Levels lv) {
+    ivec3 t = p - tileOrigin + ivec3(0, 1, 0);
+    if (all(greaterThanEqual(t, ivec3(0))) && all(lessThan(t, ivec3(TILE_X, TILE_H, TILE_Z)))) {
+        return cAir[t.x + TILE_X * (t.z + TILE_Z * t.y)] != 0u;
+    }
+    return isAir(p, lv);
+}
+
+// airAt for a voxel of another column (its own cave levels).
+bool airAtFree(ivec3 p) {
+    ivec3 t = p - tileOrigin + ivec3(0, 1, 0);
+    if (all(greaterThanEqual(t, ivec3(0))) && all(lessThan(t, ivec3(TILE_X, TILE_H, TILE_Z)))) {
+        return cAir[t.x + TILE_X * (t.z + TILE_Z * t.y)] != 0u;
+    }
+    return isAirAt(p);
+}
+
+void fillCaches(ivec3 origin) {
+    float vs = pc.params.y;
+    vec3 ext = vec3(pc.dims.xyz) * vs;
+    tileOrigin = origin;
+    float lowest = float(origin.y - 1) * vs;
+    levelBase = storeyBelow(lowest, ext);
+    hallBase = max(hallStorey(lowest, ext), 0);
+    uint i = gl_LocalInvocationIndex;
+    if (i < uint(COLUMNS * 3)) {
+        int col = int(i) / 3;
+        vec2 xz = vec2(origin.xz + ivec2(col % TILE_X, col / TILE_X)) * vs;
+        Level l = levelAt(xz, levelBase + int(i) % 3, ext);
+        cLevel[i][0] = l.u;
+        cLevel[i][1] = l.floorY;
+        cLevel[i][2] = l.kind;
+        cLevel[i][3] = l.depth;
+        cLevel[i][4] = l.trunk;
+    } else if (i < uint(COLUMNS * 5)) {
+        int j = int(i) - COLUMNS * 3;
+        int col = j / 2;
+        vec2 xz = vec2(origin.xz + ivec2(col % TILE_X, col / TILE_X)) * vs;
+        cHall[j] = hallNoise(xz, hallBase + j % 2);
+    }
+    memoryBarrierShared();
+    barrier();
+    const uint threads = uint(TILE_X * TILE_Y * TILE_Z);
+    for (uint k = i; k < uint(COLUMNS * TILE_H); k += threads) {
+        ivec3 t = ivec3(int(k) % TILE_X, int(k) / COLUMNS, (int(k) / TILE_X) % TILE_Z);
+        cAir[k] = isAirCached(origin + t - ivec3(0, 1, 0)) ? 1u : 0u;
+    }
+    memoryBarrierShared();
+    barrier();
 }
 
 // --- Stream level water -------------------------------------------------------
@@ -302,7 +440,7 @@ bool streamWaterAt(ivec3 p, vec3 w, vec3 ext, Levels lv) {
     Level l = lv.s == 0 ? lv.lo : lv.hi;
     if (lv.s > 0 || lv.s < -1 || !passageAir(l, w.y)) return false;
     float vs = pc.params.y;
-    if (!isAir(p - ivec3(0, 1, 0), lv)) return true;
+    if (!airAt(p - ivec3(0, 1, 0), lv)) return true;
     return passageAir(l, w.y - vs);
 }
 
@@ -334,11 +472,11 @@ bool formationAt(ivec3 p, vec3 w, vec3 ext, Levels lv) {
     float vs = pc.params.y;
     int up = 0;
     for (int k = 1; k <= 7 && up == 0; ++k) {
-        if (!isAir(p + ivec3(0, k, 0), lv)) up = k;
+        if (!airAt(p + ivec3(0, k, 0), lv)) up = k;
     }
     int down = 0;
     for (int k = 1; k <= 5 && down == 0; ++k) {
-        if (!isAir(p - ivec3(0, k, 0), lv)) down = k;
+        if (!airAt(p - ivec3(0, k, 0), lv)) down = k;
     }
     float du = (float(up) - 0.5) * vs;    // metres under the ceiling
     float dd = (float(down) - 0.5) * vs;  // metres over the floor
@@ -354,11 +492,11 @@ bool formationAt(ivec3 p, vec3 w, vec3 ext, Levels lv) {
 
 bool gourLipAt(ivec3 p, vec3 w, vec3 ext, Levels lv) {
     if (w.y < ext.y * FORMATION_FROM || wetAt(w) <= WET_ZONE) return false;
-    if (isAir(p - ivec3(0, 1, 0), lv)) return false;  // not on a floor
+    if (airAt(p - ivec3(0, 1, 0), lv)) return false;  // not on a floor
     const ivec3 SIDES[4] = ivec3[4](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
     for (int i = 0; i < 4; ++i) {
         ivec3 n = p + SIDES[i];
-        if (isAirAt(n) && isAirAt(n - ivec3(0, 1, 0))) return true;  // the floor steps down there
+        if (airAtFree(n) && airAtFree(n - ivec3(0, 1, 0))) return true;  // the floor steps down there
     }
     return false;
 }
@@ -372,10 +510,13 @@ bool outletColumn(ivec3 p, int period, int cx, int cz) {
 
 void main() {
     ivec3 local = ivec3(gl_GlobalInvocationID);
+    ivec3 q = ivec3(pc.camPos.xyz) + local;  // window voxel
+    // The whole workgroup fills the caches (shared memory, barriers) before
+    // any of it leaves.
+    if (pc.misc.x != 1u) fillCaches(worldVoxel(ivec3(pc.camPos.xyz) + ivec3(gl_WorkGroupID * gl_WorkGroupSize)));
     if (any(greaterThanEqual(local, ivec3(pc.camFwd.xyz)))) {
         return;
     }
-    ivec3 q = ivec3(pc.camPos.xyz) + local;  // window voxel
     if (!inVolume(q)) {
         return;
     }
@@ -415,10 +556,10 @@ void main() {
     // rest instead of all flowing at once.
     float lavaLevel = ext.y * 0.2;
 
-    Levels lv = levelsAt(w, ext);
+    Levels lv = levelsCached(p, w, ext);
     uint mat = MAT_AIR;
     uint fluid = 0u;
-    bool air = isAir(p, lv);
+    bool air = airAt(p, lv);
     // Formations and gour lips are rock grown into the open space.
     if (air && w.y > lavaLevel + 1.0 && (formationAt(p, w, ext, lv) || gourLipAt(p, w, ext, lv))) air = false;
     if (air) {
@@ -442,8 +583,8 @@ void main() {
         } else if (w.y < ext.y * 0.32 + 4.0 * snoise(w / 18.0)) {
             mat = MAT_BASALT;
         }
-        bool ceiling = isAir(p - ivec3(0, 1, 0), lv);
-        bool floor_ = isAir(p + ivec3(0, 1, 0), lv) && w.y > lavaLevel + 1.0;
+        bool ceiling = airAt(p - ivec3(0, 1, 0), lv);
+        bool floor_ = airAt(p + ivec3(0, 1, 0), lv) && w.y > lavaLevel + 1.0;
         // Water: surface inlets over the shafts, seeps from the aquifer band.
         if (ceiling && inletPatch(w, ext)) {
             mat = MAT_SPRING;
