@@ -22,7 +22,9 @@ Miner and drill vehicle: you start on foot with physics (walking, jumping, swimm
 
 First map: `fve --world sinkhole` is the jungle sinkhole, a sunlit garden at the bottom of a 64 m hole with a waterfall, then drowned galleries, dry caves and halls, a hot zone and a lava floor to dig down through, inside an unbreakable granite edge. The window now also moves up and down, so the world can be deeper than the window. See [docs/first-map.md](docs/first-map.md).
 
-March prepass: rays at the corners of each 8x8 pixel block find how far the view is open, and every pixel's ray starts there; the image is unchanged (F6 or `--no-prepass` to compare). On foot, the eye height glides over voxel steps. See [docs/march-prepass.md](docs/march-prepass.md).
+March prepass: rays at the corners of each 8x8 pixel block find how far the view is open, and every pixel's ray starts there; the image is unchanged. Off by default (slower on the RTX 3070); F6 or `--prepass` turns it on. On foot, the eye height glides over voxel steps. See [docs/march-prepass.md](docs/march-prepass.md).
+
+Voxel models: characters, creatures and props made of voxels on bones, from MagicaVoxel `.vox` files or the engine's own `.fvm`, walking with a procedural gait. `fve --creatures` (or K in game) places a test miner, hound and glowing fungus. See [docs/voxel-models.md](docs/voxel-models.md).
 
 Loading screen: the window opens straight onto a looping flyover of the sinkhole (rendered by the engine itself) with a progress bar, what is loading now (memory, shaders, world, light) and a tip, then fades into the game once the light has settled. See [docs/loading-screen.md](docs/loading-screen.md).
 

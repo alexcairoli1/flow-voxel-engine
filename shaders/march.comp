@@ -36,6 +36,9 @@
 // its front shows what lies behind the rock (caves, water, lava, gas) from
 // the sonar map and the gas volume, like an x-ray sweeping outward.
 //
+// Voxel models (characters, creatures, props): rigid per-bone voxel grids,
+// ray-traced after the terrain like the vehicle (models.glsl).
+//
 // Tools: the centre pixel records what it looks at (pickPos, pickNormal) for
 // the pickaxe, drill and charges; placed charges are drawn as small spheres
 // with a blinking light; a crosshair marks the centre.
@@ -382,6 +385,15 @@ shared Spot spotCache[MAX_SPOTS];
 vec3 caveLight(vec3 l) { return horror() ? l * l / (l + vec3(1.0)) : l; }
 
 // Light no lamp or lava reaches: just enough to make out shapes.
+// Light for the dust and motes. In the sinkhole the light volume also holds
+// daylight (white), which spread through the air there would be a white fog:
+// the dust only takes the coloured part (lava's red, a beacon's blue).
+vec3 dustLight(vec3 p) {
+    vec3 l = texture(lightTex, lightUvw(p)).rgb;
+    if (sinkholeWorld()) l -= vec3(min(l.r, min(l.g, l.b)));
+    return caveLight(l);
+}
+
 vec3 ambientFloor() { return horror() ? vec3(0.0012, 0.0011, 0.0013) : vec3(0.004); }
 
 vec3 sampleLightRaw(vec3 pos, vec3 n) {
@@ -554,7 +566,7 @@ void applyDust(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout 
         // Slow-drifting clouds of dust: thick here, thin there.
         float cloud = 0.55 + 0.6 * dustNoise(m * 0.35 + vec3(0.05, -0.03, 0.04) * time);
         float density = DUST_DENSITY * clamp(cloud, 0.1, 1.3);
-        vec3 lava = caveLight(texture(lightTex, lightUvw(p)).rgb);
+        vec3 lava = dustLight(p);
         acc += density * dtM * (spotScatter(p, rd) * 0.8 + lava * 0.3);
     }
     dustPart[li] = vec4(acc, 0.0);
@@ -590,7 +602,7 @@ bool motesLit(vec3 ro, vec3 rd, float distT) {
             float dist = length(l);
             if (dist < s.range && dot(l, s.dir) > s.cosOuter * dist) return true;
         }
-        vec3 lava = caveLight(texture(lightTex, lightUvw(p)).rgb);
+        vec3 lava = dustLight(p);
         if (lava.r + lava.g + lava.b > 0.03) return true;
     }
     return false;
@@ -631,7 +643,7 @@ void applyMotes(vec3 ro, vec3 rd, float distT, float time, float pixelAngle, ino
                 float rad = max(size, tc * pixelAngle * 0.7);
                 float w = exp(-d2 / (rad * rad)) * (size * size) / (rad * rad);
                 if (w > 0.002) {
-                    vec3 lit = spotScatter(q, rd) + caveLight(texture(lightTex, lightUvw(q)).rgb) * 0.5;
+                    vec3 lit = spotScatter(q, rd) + dustLight(q) * 0.5;
                     float glint = 0.6 + 0.4 * sin(time * 3.0 + ph * 5.0);
                     sum += lit * w * glint * 3.0;
                 }
@@ -840,6 +852,8 @@ void applyVehicle(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout 
     distT = best;
     surfaceNormal = wn;
 }
+
+#include "models.glsl"
 
 vec3 tonemap(vec3 x) {
     // ACES fitted (Narkowicz), then gamma 2.2.
@@ -1133,6 +1147,7 @@ void main() {
     }
     applyCharges(ro, rd, distT, colour, surfaceNormal);
     applyVehicle(ro, rd, distT, colour, surfaceNormal);
+    applyModels(ro, rd, distT, colour, surfaceNormal);
 
     if ((pc.misc.y & 1u) != 0u) {
         applyGas(ro, rd, distT, time, colour);
@@ -1143,11 +1158,12 @@ void main() {
     float haze = 1.0 - exp(-metres * 0.012);
     vec3 hazeColour = horror() ? vec3(0.0008, 0.0006, 0.0006) : vec3(0.004, 0.003, 0.003);
     vec3 sky = mix(vec3(0.55, 0.62, 0.62), vec3(0.30, 0.40, 0.52), sqrt(max(rd.y, 0.0))) * 1.3;
-    float daylight = sinkholeWorld() ? clamp(skyLight(worldPos(ro) * pc.params.y).g / (SKY_LIGHT.g * 0.7), 0.0, 1.0) : 0.0;
+    // Same for every pixel (it depends on the camera only).
+    float daylight = daylightAt(worldPos(ro) * pc.params.y);
     if (daylight > 0.0) {
         // Daylight in the hole: a damp jungle haze towards the sky's colour.
         hazeColour = mix(hazeColour, sky * 0.15, daylight);
-        haze = 1.0 - exp(-metres * 0.006);
+        haze = mix(haze, 1.0 - exp(-metres * 0.006), min(daylight * 4.0, 1.0));
     }
     colour = mix(colour, hazeColour, haze);
     if (sinkholeWorld() && !hit.solid && !hit.water && rd.y > -0.25 &&
@@ -1157,11 +1173,14 @@ void main() {
         distT = 4000.0;
     }
     // In the sinkhole's daylight the dust and motes would read as snow.
-    bool daylit = daylight > 0.0;
-    if (horror() && !daylit) {
+    // They fade out as the camera walks into daylight, rather than switch.
+    float daylit = min(daylight * 4.0, 1.0);
+    if (horror() && daylit < 1.0) {
+        vec3 clean = colour;
         // Bits 3 and 4 leave out the dust and the motes (for measuring).
         if ((pc.misc.y & 8u) == 0u) applyDust(pixel, size, ro, distT, time, colour);
         if ((pc.misc.y & 16u) == 0u) applyMotes(ro, rd, distT, time, pixelAngle, colour);
+        colour = mix(colour, clean, daylit);
     }
 
     float sonarRadius = pc.sonar.w;
