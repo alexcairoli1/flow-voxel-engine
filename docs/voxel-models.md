@@ -81,7 +81,7 @@ them.
   there's a groove on the cell edges and a small per-cell tint (the
   micro-voxel look), a little sheen, and glow from emissive palette entries.
 - Limits: 16 models, 32 instances on screen, 512 parts, 4 MB of voxels
-  (binding 28).
+  (binding 30).
 - Not yet: models don't cast shadows in the spot light shadow maps, don't
   block the tools' crosshair, and don't show in the sonar's thermal view.
 
@@ -97,7 +97,7 @@ Standing still, the model breathes, its head turns and its tail wags.
 
 On llvmpipe (the CPU renderer, cloud test machine) at 960x540, with the three
 test models filling much of the view, the march went from 114.8 to 129.6 ms
-(+13%). It costs nothing with no model on screen, because the instance box
+(+13%); after merging the march prepass, 116.6 to 124.0 ms (+6%). It costs nothing with no model on screen, because the instance box
 test fails first. RTX 3070 numbers still to measure.
 
 ## Next

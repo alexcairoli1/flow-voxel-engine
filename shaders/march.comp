@@ -54,6 +54,10 @@ layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 25, r8ui) uniform readonly uimage3D sonarMap;
 layout(binding = 27, r32f) uniform readonly image2D spotShadow;
+// Prepass (march_pre.comp): how far rays at the corners of each 8x8 pixel
+// block can go before they near anything. Used when pc.misc.y bit 5 is set.
+layout(binding = 29, r32f) uniform readonly image2D marchStart;
+const int KBLOCK = 8;
 
 const int MAX_STEPS = 768;
 const uint WATER_VISIBLE = 24u;
@@ -276,7 +280,7 @@ void trace(vec3 ro, vec3 rd, float tStart, inout Hit hit) {
     }
 }
 
-Hit traceScene(vec3 ro, vec3 rd) {
+Hit traceScene(vec3 ro, vec3 rd, float tFirst) {
     Hit hit;
     hit.solid = false;
     hit.water = false;
@@ -288,7 +292,7 @@ Hit traceScene(vec3 ro, vec3 rd) {
     vec3 invDir = 1.0 / rd;
     ivec3 stepDir = ivec3(sign(rd));
     float microRadius = float(pc.dims.w);
-    float tStart = 0.0;
+    float tStart = tFirst;
     // Near voxels are re-traced as sub-voxels. A voxel eroded all the way
     // through on this ray's path lets the march carry on behind it; after a
     // few of those the next voxel is taken as a plain cube.
@@ -1046,7 +1050,16 @@ void main() {
     barrier();
 
     rd = safeDirection(rd);
-    Hit hit = traceScene(ro, rd);
+    // Nothing lies nearer than the prepass's nearest corner of this block
+    // (see march_pre.comp), so the walk starts there.
+    float tFirst = 0.0;
+    if ((pc.misc.y & 32u) != 0u) {
+        ivec2 c = pixel / KBLOCK;
+        tFirst = min(min(imageLoad(marchStart, c).r, imageLoad(marchStart, c + ivec2(1, 0)).r),
+                     min(imageLoad(marchStart, c + ivec2(0, 1)).r, imageLoad(marchStart, c + ivec2(1, 1)).r));
+        tFirst = max(tFirst - 0.25, 0.0);
+    }
+    Hit hit = traceScene(ro, rd, tFirst);
     float time = pc.params.x;
     vec3 colour = vec3(0.0);
     float distT = 4000.0;

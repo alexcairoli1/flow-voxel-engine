@@ -29,7 +29,7 @@ struct ModelPart {
     uvec4 info;  // x: size (x | y << 10 | z << 20); y: first voxel word; z: tint seed
 };
 
-layout(binding = 28, std430) readonly buffer Models {
+layout(binding = 30, std430) readonly buffer Models {
     uvec4 modelCount;  // x: instances
     ModelInstance modelInstances[MAX_MODEL_INSTANCES];
     ModelPart modelParts[MAX_MODEL_PARTS];

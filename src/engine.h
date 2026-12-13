@@ -83,6 +83,9 @@ struct CameraState {
     // air that shows the lamp beams, drifting motes (see march.comp).
     bool horror;
     bool noDust = false, noMotes = false;  // leave parts of it out, for measuring
+    // Start camera rays where a low-res brick walk says nothing is nearer
+    // (march_pre.comp). The image is the same either way; F6 toggles it.
+    bool prepass = true;
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
@@ -377,6 +380,8 @@ private:
         NearbyCopy,
         SpotShadow,
         Plants,
+        OccNear,
+        MarchPre,
         PassCount
     };
 
@@ -492,6 +497,8 @@ private:
     // Sonar map of chunks outside the window (8^3 cells each, compressed).
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
+    GpuImage brickNear_;   // r8ui per brick: it or a neighbour holds something (march prepass)
+    GpuImage marchStart_;  // r32f per prepass block corner: where camera rays may start
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
     GpuBuffer nearbyBuffer_;
     float nearbyCentre_[3] = {};
@@ -499,7 +506,7 @@ private:
     bool nearbyRecorded_[kFramesInFlight]{};
     Nearby nearby_;
     VehicleView vehicle_;
-    // Voxel models (binding 28, shaders/models.glsl).
+    // Voxel models (binding 30, shaders/models.glsl).
     struct ModelPartGpu {
         uint32_t sizePacked = 0;  // x | y << 10 | z << 20
         uint32_t firstWord = 0;   // into the voxel words

@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// For the march prepass (march_pre.comp): marks every brick that holds
+// anything a camera ray stops at or records (rock, water, plants) or touches
+// such a brick, its 26 neighbours included. One invocation per brick, a
+// 4x4x4 group of bricks reads a 6x6x6 tile once into shared memory.
+// Run each frame before the prepass, after everything that writes brickOcc.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
+layout(binding = 28, r8ui) uniform writeonly uimage3D brickNear;
+
+shared uint tile[6 * 6 * 6];
+
+void main() {
+    ivec3 bd = brickDims();
+    ivec3 base = ivec3(gl_WorkGroupID) * 4 - 1;
+    for (uint i = gl_LocalInvocationIndex; i < 216u; i += 64u) {
+        ivec3 o = ivec3(int(i % 6u), int((i / 6u) % 6u), int(i / 36u));
+        ivec3 b = base + o;
+        bool inside = all(greaterThanEqual(b, ivec3(0))) && all(lessThan(b, bd));
+        tile[i] = inside ? (imageLoad(brickOcc, pB(b)).r & (OCC_SOLID | OCC_WATER | OCC_PLANT)) : 0u;
+    }
+    barrier();
+    ivec3 l = ivec3(gl_LocalInvocationID) + 1;
+    uint near = 0u;
+    for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                ivec3 q = l + ivec3(x, y, z);
+                near |= tile[q.x + q.y * 6 + q.z * 36];
+            }
+    ivec3 b = ivec3(gl_GlobalInvocationID);
+    if (all(lessThan(b, bd))) imageStore(brickNear, pB(b), uvec4(near != 0u ? 1u : 0u));
+}
