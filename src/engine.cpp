@@ -44,13 +44,14 @@ enum Binding : uint32_t {
     BindSpotShadow = 27,
     BindBrickNear = 28,
     BindMarchStart = 29,
-    BindingCount = 30,
+    BindModels = 30,
+    BindingCount = 31,
 };
 
 bool isBufferBinding(uint32_t b) {
     return b == BindChanged || b == BindActiveList || b == BindOverlay || b == BindGasChanged ||
            b == BindGasActiveList || b == BindEdits || b == BindAudioGrid || b == BindAudioProbe ||
-           b == BindChunkIO || b == BindDirty || b == BindNearby;
+           b == BindChunkIO || b == BindDirty || b == BindNearby || b == BindModels;
 }
 bool isUniformBinding(uint32_t b) { return b == BindWindow; }
 bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
@@ -123,6 +124,19 @@ constexpr VkDeviceSize kSpotsOffset = kVehicleOffset + 32;  // uvec4 count, then
 constexpr uint32_t kMaxSpots = 3;                            // MAX_SPOTS in common.glsl
 constexpr uint32_t kSpotShadowRes = 256;                     // SPOT_SHADOW_RES
 constexpr VkDeviceSize kEditBufferBytes = kSpotsOffset + 16 + kMaxSpots * 48;
+
+// The model buffer (binding 30), laid out as in shaders/models.glsl: count,
+// instances (48 bytes), parts (64 bytes), palettes (16 bytes an entry), then
+// the voxel words.
+constexpr uint32_t kMaxModelInstances = 32;
+constexpr uint32_t kMaxModelParts = 512;
+constexpr uint32_t kMaxModels = 16;
+constexpr VkDeviceSize kModelInstancesOffset = 16;
+constexpr VkDeviceSize kModelPartsOffset = kModelInstancesOffset + kMaxModelInstances * 48;
+constexpr VkDeviceSize kModelPaletteOffset = kModelPartsOffset + kMaxModelParts * 64;
+constexpr VkDeviceSize kModelVoxelsOffset = kModelPaletteOffset + kMaxModels * 256 * 16;
+constexpr VkDeviceSize kModelVoxelBytes = 4u << 20;
+constexpr VkDeviceSize kModelBufferBytes = kModelVoxelsOffset + kModelVoxelBytes;
 
 // Per frame slot: the liquid active list header (count, 1, 1, material
 // changes), the gas active list header (count, 1, 1, fire tiles), the gas
@@ -234,6 +248,7 @@ Engine::~Engine() {
     gpu_.destroyBuffer(chunkIo_);
     gpu_.destroyBuffer(dirty_);
     gpu_.destroyBuffer(nearbyBuffer_);
+    gpu_.destroyBuffer(models_);
 }
 
 uint64_t Engine::gpuBytes() const {
@@ -244,7 +259,7 @@ uint64_t Engine::gpuBytes() const {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
-           audioGrid_.size + audioProbe_.size + dirty_.size;
+           audioGrid_.size + audioProbe_.size + dirty_.size + models_.size;
 }
 
 void Engine::createResources() {
@@ -298,6 +313,8 @@ void Engine::createResources() {
                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                     false);
     readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    models_ = gpu_.createBuffer(kModelBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                false);
     windowUbo_ = gpu_.createBuffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     nearbyBuffer_ = gpu_.createBuffer(kNearbyWords * kFramesInFlight * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     dirty_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
@@ -405,7 +422,7 @@ void Engine::createPipelines() {
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16 * 2},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * 2},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
     };
@@ -486,6 +503,7 @@ void Engine::writeDescriptors() {
     storageImage(BindSpotShadow, spotShadow_);
     storageImage(BindBrickNear, brickNear_);
     storageImage(BindMarchStart, marchStart_);
+    storageBuffer(BindModels, models_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSets_[0];
@@ -1275,6 +1293,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
                                   vehicle_.drillPitch, vehicle_.drillSpin, vehicle_.visible ? 1.0f : 0.0f,
                                   vehicle_.lights ? 1.0f : 0.0f};
         vkCmdUpdateBuffer(cmd, edits_.buffer, kVehicleOffset, sizeof(vehicle), vehicle);
+        uploadModels(cmd);
         // Spot lights, in window voxels.
         struct GpuSpots {
             uint32_t count[4];
@@ -1893,4 +1912,135 @@ bool Engine::loadWorld(const std::string& path, std::vector<uint8_t>& extra, std
     pendingEdits_.clear();
     generateWorld();
     return true;
+}
+
+// --- Voxel models ------------------------------------------------------------
+
+int Engine::addModel(const VoxelModel& model, std::string& error) {
+    if (modelParts_.size() >= kMaxModels) {
+        error = "too many models (at most " + std::to_string(kMaxModels) + ")";
+        return -1;
+    }
+    std::vector<ModelPartGpu> parts;
+    std::vector<uint32_t> words;
+    for (const ModelPart& p : model.parts) {
+        for (int k = 0; k < 3; ++k) {
+            if (p.size[k] < 1 || p.size[k] > 1023) {
+                error = model.name + ": part " + p.name + " has a bad size";
+                return -1;
+            }
+        }
+        ModelPartGpu g;
+        g.sizePacked = uint32_t(p.size[0]) | uint32_t(p.size[1]) << 10 | uint32_t(p.size[2]) << 20;
+        g.firstWord = uint32_t(modelVoxelWords_.size() + words.size());
+        for (int k = 0; k < 3; ++k) {
+            g.origin[k] = p.origin[k];
+            g.lo[k] = float(p.origin[k]);
+            g.hi[k] = float(p.origin[k] + p.size[k]);
+        }
+        const size_t n = p.voxels.size();
+        for (size_t i = 0; i < n; i += 4) {
+            uint32_t w = 0;
+            for (size_t j = 0; j < 4 && i + j < n; ++j) w |= uint32_t(p.voxels[i + j]) << (8 * j);
+            words.push_back(w);
+        }
+        parts.push_back(g);
+    }
+    if ((modelVoxelWords_.size() + words.size()) * 4 > kModelVoxelBytes) {
+        error = model.name + ": not enough room for its voxels (4 MB for all models)";
+        return -1;
+    }
+    modelVoxelWords_.insert(modelVoxelWords_.end(), words.begin(), words.end());
+    for (const PaletteEntry& e : model.palette) {
+        // sRGB to linear (close enough for albedo).
+        modelPalette_.push_back(std::pow(float(e.r) / 255.0f, 2.2f));
+        modelPalette_.push_back(std::pow(float(e.g) / 255.0f, 2.2f));
+        modelPalette_.push_back(std::pow(float(e.b) / 255.0f, 2.2f));
+        modelPalette_.push_back(float(e.emissive) / 255.0f);
+    }
+    modelParts_.push_back(std::move(parts));
+    return int(modelParts_.size()) - 1;
+}
+
+void Engine::uploadModels(VkCommandBuffer cmd) {
+    // New palettes and voxels (once per model), in pieces vkCmdUpdateBuffer takes.
+    auto upload = [&](VkDeviceSize offset, const void* data, size_t bytes) {
+        const auto* b = static_cast<const uint8_t*>(data);
+        for (size_t done = 0; done < bytes;) {
+            const size_t n = std::min<size_t>(bytes - done, 65536);
+            vkCmdUpdateBuffer(cmd, models_.buffer, offset + done, n, b + done);
+            done += n;
+        }
+    };
+    if (modelUploadedPalettes_ < modelParts_.size()) {
+        const size_t first = modelUploadedPalettes_ * 256 * 4;
+        upload(kModelPaletteOffset + first * 4, modelPalette_.data() + first, (modelPalette_.size() - first) * 4);
+        modelUploadedPalettes_ = modelParts_.size();
+    }
+    if (modelUploadedWords_ < modelVoxelWords_.size()) {
+        upload(kModelVoxelsOffset + modelUploadedWords_ * 4, modelVoxelWords_.data() + modelUploadedWords_,
+               (modelVoxelWords_.size() - modelUploadedWords_) * 4);
+        modelUploadedWords_ = modelVoxelWords_.size();
+    }
+
+    // This frame's instances: per part the window-voxel to grid-cell transform,
+    // per instance the box round its parts.
+    struct GpuInstance {
+        float lo[4], hi[4];
+        uint32_t info[4];
+    };
+    struct GpuPart {
+        float rows[12];
+        uint32_t info[4];
+    };
+    static_assert(sizeof(GpuInstance) == 48 && sizeof(GpuPart) == 64);
+    std::vector<GpuInstance> instances;
+    std::vector<GpuPart> parts;
+    for (const ModelInstanceView& view : modelInstances_) {
+        if (view.model < 0 || size_t(view.model) >= modelParts_.size()) continue;
+        const auto& mp = modelParts_[size_t(view.model)];
+        if (instances.size() >= kMaxModelInstances || parts.size() + mp.size() > kMaxModelParts) break;
+        GpuInstance inst{};
+        for (int k = 0; k < 3; ++k) {
+            inst.lo[k] = 1e30f;
+            inst.hi[k] = -1e30f;
+        }
+        inst.info[0] = uint32_t(parts.size());
+        inst.info[1] = uint32_t(mp.size());
+        inst.info[2] = uint32_t(view.model) * 256u;
+        for (size_t i = 0; i < mp.size() && i < view.parts.size(); ++i) {
+            const ModelPartGpu& g = mp[i];
+            // Grid cells -> window voxels, then inverted.
+            const Mat34 gridToWindow = Mat34::translation(-float(origin_[0]), -float(origin_[1]), -float(origin_[2])) *
+                                       view.parts[i] *
+                                       Mat34::translation(float(g.origin[0]), float(g.origin[1]), float(g.origin[2]));
+            const Mat34 inv = gridToWindow.inverse();
+            GpuPart gp{};
+            std::memcpy(gp.rows, inv.m, sizeof(gp.rows));
+            gp.info[0] = g.sizePacked;
+            gp.info[1] = g.firstWord;
+            gp.info[2] = uint32_t(i * 7919u + size_t(view.model) * 104729u);
+            parts.push_back(gp);
+            // Bounds: the grid box's eight corners.
+            const float sz[3] = {g.hi[0] - g.lo[0], g.hi[1] - g.lo[1], g.hi[2] - g.lo[2]};
+            for (int c = 0; c < 8; ++c) {
+                const float corner[3] = {(c & 1) ? sz[0] : 0.0f, (c & 2) ? sz[1] : 0.0f, (c & 4) ? sz[2] : 0.0f};
+                float w[3];
+                gridToWindow.apply(corner, w);
+                for (int k = 0; k < 3; ++k) {
+                    inst.lo[k] = std::min(inst.lo[k], w[k]);
+                    inst.hi[k] = std::max(inst.hi[k], w[k]);
+                }
+            }
+        }
+        inst.info[1] = uint32_t(parts.size()) - inst.info[0];
+        instances.push_back(inst);
+    }
+    const uint32_t count[4] = {uint32_t(instances.size()), 0, 0, 0};
+    vkCmdUpdateBuffer(cmd, models_.buffer, 0, sizeof(count), count);
+    if (!instances.empty()) {
+        vkCmdUpdateBuffer(cmd, models_.buffer, kModelInstancesOffset, instances.size() * sizeof(GpuInstance),
+                          instances.data());
+        upload(kModelPartsOffset, parts.data(), parts.size() * sizeof(GpuPart));
+    }
 }

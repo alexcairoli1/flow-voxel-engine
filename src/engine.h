@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu.h"
+#include "voxel_model.h"
 
 #include <array>
 #include <cstdint>
@@ -171,6 +172,14 @@ struct VehicleView {
     bool lights = true;
 };
 
+// A voxel model in the world (see voxel_model.h): which model (from
+// Engine::addModel) and, per part, its model-voxel to world-voxel transform
+// (partTransforms).
+struct ModelInstanceView {
+    int model = 0;
+    std::vector<Mat34> parts;
+};
+
 // A change to the terrain, carried out on the GPU at the start of the next
 // flow tick. Positions and sizes are in voxels.
 struct EditRequest {
@@ -336,6 +345,14 @@ public:
     }
     const Nearby& nearby() const { return nearby_; }
     void setVehicle(const VehicleView& v) { vehicle_ = v; }
+    // Voxel models: addModel uploads one (palette and voxels) and returns its
+    // id, or -1 with a message when there is no room (16 models, 4 MB of
+    // voxels, 512 parts on screen). Instances are drawn from the next frame
+    // on (at most 32; more are left out).
+    int addModel(const VoxelModel& model, std::string& error);
+    void setModelInstances(const std::vector<ModelInstanceView>& instances) { modelInstances_ = instances; }
+    int modelCount() const { return int(modelParts_.size()); }
+
     // Up to three spot lights for the next frames (more are ignored).
     void setSpots(const std::vector<SpotLight>& spots) { spots_ = spots; }
 
@@ -490,6 +507,21 @@ private:
     bool nearbyRecorded_[kFramesInFlight]{};
     Nearby nearby_;
     VehicleView vehicle_;
+    // Voxel models (binding 30, shaders/models.glsl).
+    struct ModelPartGpu {
+        uint32_t sizePacked = 0;  // x | y << 10 | z << 20
+        uint32_t firstWord = 0;   // into the voxel words
+        int origin[3] = {};       // model voxel of the grid's first cell
+        float lo[3] = {}, hi[3] = {};  // the grid's box in model voxels
+    };
+    GpuBuffer models_;
+    std::vector<std::vector<ModelPartGpu>> modelParts_;
+    std::vector<float> modelPalette_;      // 4 floats per entry, 256 per model
+    std::vector<uint32_t> modelVoxelWords_;
+    size_t modelUploadedWords_ = 0;        // voxel words already on the GPU
+    size_t modelUploadedPalettes_ = 0;     // models whose palette is on the GPU
+    std::vector<ModelInstanceView> modelInstances_;
+    void uploadModels(VkCommandBuffer cmd);
     std::vector<SpotLight> spots_;
     MapViewState mapView_;
     float scanRadius_ = 0.0f;  // how far the current pulse has mapped (voxels)

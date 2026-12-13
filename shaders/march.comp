@@ -36,6 +36,9 @@
 // its front shows what lies behind the rock (caves, water, lava, gas) from
 // the sonar map and the gas volume, like an x-ray sweeping outward.
 //
+// Voxel models (characters, creatures, props): rigid per-bone voxel grids,
+// ray-traced after the terrain like the vehicle (models.glsl).
+//
 // Tools: the centre pixel records what it looks at (pickPos, pickNormal) for
 // the pickaxe, drill and charges; placed charges are drawn as small spheres
 // with a blinking light; a crosshair marks the centre.
@@ -850,6 +853,8 @@ void applyVehicle(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout 
     surfaceNormal = wn;
 }
 
+#include "models.glsl"
+
 vec3 tonemap(vec3 x) {
     // ACES fitted (Narkowicz), then gamma 2.2.
     x *= pc.camUp.w;
@@ -1142,6 +1147,7 @@ void main() {
     }
     applyCharges(ro, rd, distT, colour, surfaceNormal);
     applyVehicle(ro, rd, distT, colour, surfaceNormal);
+    applyModels(ro, rd, distT, colour, surfaceNormal);
 
     if ((pc.misc.y & 1u) != 0u) {
         applyGas(ro, rd, distT, time, colour);
