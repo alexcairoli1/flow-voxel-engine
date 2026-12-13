@@ -85,6 +85,9 @@ struct CameraState {
     // A/B testing: draw with march.comp's variant B (built with AB_B defined;
     // for now the march without traced shadows), to compare frame times.
     bool abVariantB = false;
+    // Start camera rays where a low-res brick walk says nothing is nearer
+    // (march_pre.comp). The image is the same either way; F6 toggles it.
+    bool prepass = true;
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
@@ -366,6 +369,8 @@ private:
         BeaconList,
         MarchB,
         SunShadow,
+        OccNear,
+        MarchPre,
         PassCount
     };
 
@@ -482,6 +487,8 @@ private:
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
     GpuImage sunShadow_;   // r32f, the sun's shadow map over the sinkhole (shaders/sun.glsl)
+    GpuImage brickNear_;   // r8ui per brick: it or a neighbour holds something (march prepass)
+    GpuImage marchStart_;  // r32f per prepass block corner: where camera rays may start
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
     GpuBuffer nearbyBuffer_;
     float nearbyCentre_[3] = {};
