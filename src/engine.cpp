@@ -42,7 +42,8 @@ enum Binding : uint32_t {
     BindSonarMap = 25,
     BindNearby = 26,
     BindSpotShadow = 27,
-    BindingCount = 28,
+    BindSoundField = 28,
+    BindingCount = 29,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -137,9 +138,17 @@ constexpr uint32_t kAudioRays = 128;
 constexpr uint32_t kAudioQueries = 16;
 constexpr uint32_t kAudioMaxEmitters = 512;
 constexpr uint32_t kAudioWindow = 13;
+constexpr uint32_t kAudioBounces = AudioView::kBounces;
+// The sound field: 80^3 light cells round the listener (FIELD_HALF in
+// audio_probe.comp), updated this many times a frame (each run carries it
+// at least one cell, 80 cm, further).
+constexpr uint32_t kSoundFieldCells = 80 * 80 * 80;
+constexpr int kSoundFieldRuns = 2;
 constexpr VkDeviceSize kProbeQueriesOffset = 16 + kAudioRays * 16;
-constexpr VkDeviceSize kProbeEmittersOffset = kProbeQueriesOffset + kAudioQueries * 16;
-constexpr VkDeviceSize kProbeBytes = kProbeEmittersOffset + kAudioMaxEmitters * 48;
+constexpr VkDeviceSize kProbeQueryPathsOffset = kProbeQueriesOffset + kAudioQueries * 16;
+constexpr VkDeviceSize kProbeEmittersOffset = kProbeQueryPathsOffset + kAudioQueries * 16;
+constexpr VkDeviceSize kProbeBouncesOffset = kProbeEmittersOffset + kAudioMaxEmitters * 48;
+constexpr VkDeviceSize kProbeBytes = kProbeBouncesOffset + kAudioRays * kAudioBounces * 32;
 constexpr uint32_t kReadbackBytes = kReadbackAudio + uint32_t(kProbeBytes);
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
@@ -153,7 +162,8 @@ enum Query : uint32_t {
     QueryLight = 3,
     QueryMarch = 4,
     QueryStream = 5,
-    QueryCount = 6
+    QueryAudio = 6,
+    QueryCount = 7
 };
 
 } // namespace
@@ -213,7 +223,7 @@ Engine::~Engine() {
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
+                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &soundField_}) {
         gpu_.destroyImage(*img);
     }
     gpu_.destroyBuffer(gasChanged_);
@@ -235,7 +245,7 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
+          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &soundField_}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -266,6 +276,8 @@ void Engine::createResources() {
     gasB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable);
     gasEmit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, light, clearable);
     sonarMap_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, light, storage);
+    // Sound (audio_probe.comp): how far sound travels through open cells to the listener.
+    soundField_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_SFLOAT, light, clearable);
     spotShadow_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, {kSpotShadowRes, kSpotShadowRes * kMaxSpots, 1},
                                    storage);
     gasChanged_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * 2 * sizeof(uint32_t),
@@ -318,11 +330,20 @@ void Engine::createResources() {
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
         for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
+                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &soundField_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         }
+        VkClearColorValue far{};
+        far.float32[0] = 10000.0f;
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, soundField_.image, VK_IMAGE_LAYOUT_GENERAL, &far, 1, &range);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
     });
 
     resizeOutput(config_.renderWidth, config_.renderHeight);
@@ -390,7 +411,7 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 14 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 15 * 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 2},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
@@ -470,6 +491,7 @@ void Engine::writeDescriptors() {
     storageImage(BindSonarMap, sonarMap_);
     storageBuffer(BindNearby, nearbyBuffer_);
     storageImage(BindSpotShadow, spotShadow_);
+    storageImage(BindSoundField, soundField_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSets_[0];
@@ -1061,9 +1083,21 @@ void Engine::recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const Came
     computeBarrier(cmd);
     PushConstants probe = pc;
     for (int i = 0; i < 3; ++i) probe.camPos[i] = camera.position[i];
-    const uint32_t threads = kAudioRays + kAudioQueries + kAudioWindow * kAudioWindow * kAudioWindow;
-    dispatch(cmd, AudioProbe, probe, groups(threads, 64), 1, 1);
-    computeBarrier(cmd);
+    // Step 3 (first, a few runs): the sound field spreads from the listener.
+    // Step 0: the reverb rays bounce; 1: which bounces the listener sees, and
+    // the sounding cells; 2: ways round corners (see audio_probe.comp).
+    probe.misc[0] = 3;
+    for (int i = 0; i < kSoundFieldRuns; ++i) {
+        dispatch(cmd, AudioProbe, probe, groups(kSoundFieldCells, 64), 1, 1);
+        computeBarrier(cmd);
+    }
+    const uint32_t steps[3] = {kAudioRays, kAudioRays * kAudioBounces + kAudioWindow * kAudioWindow * kAudioWindow,
+                               kAudioMaxEmitters + kAudioQueries};
+    for (uint32_t s = 0; s < 3; ++s) {
+        probe.misc[0] = s;
+        dispatch(cmd, AudioProbe, probe, groups(steps[s], 64), 1, 1);
+        computeBarrier(cmd);
+    }
     VkBufferCopy copy{0, VkDeviceSize(slot) * kReadbackBytes + kReadbackAudio, kProbeBytes};
     vkCmdCopyBuffer(cmd, audioProbe_.buffer, readback_.buffer, 1, &copy);
     computeBarrier(cmd);
@@ -1089,11 +1123,25 @@ void Engine::readAudio(uint32_t slot) {
         a.rays[i].material = uint32_t(r[1] + 0.5f);
         a.rays[i].water = r[2] > 0.5f;
     }
+    auto unpackPath = [](const uint32_t w[2]) {
+        AudioPath p;
+        std::memcpy(&p.length, &w[0], sizeof(float));
+        for (int k = 0; k < 3; ++k) p.dir[k] = float((w[1] >> (6 * k)) & 63u) / 63.0f * 2.0f - 1.0f;
+        p.turns = int((w[1] >> 18) & 15u);
+        p.legRock = float(w[1] >> 22) / 10.0f;
+        return p;
+    };
     a.queries.clear();
     for (size_t i = 0; i < probedAudio_[slot].size(); ++i) {
         float q[4];
+        uint32_t qp[2];
         std::memcpy(q, back + kProbeQueriesOffset + i * 16, sizeof(q));
-        a.queries.push_back({probedAudio_[slot][i], q[3]});
+        std::memcpy(qp, back + kProbeQueryPathsOffset + i * 16, sizeof(qp));
+        AudioQueryResult r;
+        r.id = probedAudio_[slot][i];
+        r.rock = q[3];
+        r.path = unpackPath(qp);
+        a.queries.push_back(r);
     }
     a.emitters.clear();
     const uint32_t n = std::min(header[0], kAudioMaxEmitters);
@@ -1107,7 +1155,20 @@ void Engine::readAudio(uint32_t slot) {
         for (int k = 0; k < 3; ++k) em.position[k] = pos[k] + float(slotOrigin_[slot][k]);
         em.rock = pos[3];
         for (int k = 0; k < AudioEmitter::kChannels; ++k) em.amount[k] = float(counts[k]);
+        em.path = unpackPath(&counts[6]);
         a.emitters.push_back(em);
+    }
+    a.bounces.resize(kAudioRays * kAudioBounces);
+    for (uint32_t i = 0; i < kAudioRays * kAudioBounces; ++i) {
+        float b[8];
+        std::memcpy(b, back + kProbeBouncesOffset + i * 32, sizeof(b));
+        AudioBounce& o = a.bounces[i];
+        o.used = b[7] > 0.5f;
+        for (int k = 0; k < 3; ++k) o.at[k] = b[k];
+        o.path = b[3];
+        o.energy = b[4];
+        o.material = uint32_t(b[5] + 0.5f);
+        o.back = b[6];
     }
 }
 
@@ -1320,6 +1381,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     }
 
     recordAudioProbe(cmd, pc, camera, slot);
+    if (timed) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryAudio);
 
     // The voxels around the player for the CPU's collision.
     {
@@ -1504,7 +1566,8 @@ void Engine::collectStats(uint32_t slot) {
         stats_.gasMs = ms(ts[QuerySim], ts[QueryGas]);
         stats_.simMs = ms(ts[QueryStream], ts[QueryGas]) / ticks - stats_.gasMs;
     }
-    stats_.lightMs = ms(ts[QueryGas], ts[QueryLight]);
+    stats_.audioMs = ms(ts[QueryGas], ts[QueryAudio]);
+    stats_.lightMs = ms(ts[QueryAudio], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
     stats_.streamMs = ms(ts[QueryStart], ts[QueryStream]);

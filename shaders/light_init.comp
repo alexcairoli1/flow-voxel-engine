@@ -4,7 +4,7 @@
 
 // One invocation per light cell (4x4x4 voxels) of a freshly generated box. Stores how much lava or magma the cell
 // holds, and any beacon (emission) and how open it is (fraction of air), which the light
-// propagation pass uses as source and blocker. Also clears the light volumes.
+// propagation pass uses as source and blocker. Also clears the light volumes and the sound field.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -12,6 +12,7 @@ layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
 layout(binding = 5, rgba16f) uniform writeonly image3D lightA;
 layout(binding = 6, rgba16f) uniform writeonly image3D lightB;
 layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
+layout(binding = 28, r32f) uniform writeonly image3D soundField;  // audio_probe.comp: starts unreached
 
 void main() {
     ivec3 c = ivec3(pc.camPos.xyz) / 4 + ivec3(gl_GlobalInvocationID);
@@ -37,4 +38,5 @@ void main() {
     imageStore(lightInit, pL(c), cellLightSourceAt(c, float(lava), float(beacon), float(air)));
     imageStore(lightA, pL(c), vec4(0.0));
     imageStore(lightB, pL(c), vec4(0.0));
+    imageStore(soundField, pL(c), vec4(10000.0));
 }

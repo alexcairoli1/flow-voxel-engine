@@ -3,100 +3,140 @@
 #include "common.glsl"
 #include "audio.glsl"
 
-// What the listener hears, gathered once a frame for src/soundscape.cpp:
-//   - AUDIO_RAYS rays from the listener (pc.camPos) to the first surface,
-//     up to 60 m: distance and what was hit. Their spread gives the size and
-//     shape of the space, so the reverb fits it.
-//   - The audio grid cells in a window around the listener that made sound
-//     last tick, with where in the cell and how much rock lies in between.
-//   - How much rock lies between the listener and each point the CPU asked
-//     about (one-shot sounds: blasts, tools, drips), so they muffle too.
-// One invocation per ray, query or window cell.
+// What the listener hears, gathered once a frame for src/soundscape.cpp, in
+// three dispatches (pc.misc.x is the step):
+//
+//   Step 0, one invocation per reverb ray (AUDIO_RAYS): the ray leaves the
+//     listener (pc.camPos) and bounces off up to AUDIO_BOUNCES surfaces,
+//     losing energy to each by its material (rough rock scatters, water
+//     reflects, moss soaks it up). Every surface it visits is recorded with
+//     the length of the path so far: the CPU builds the room's echo and
+//     decay from when that energy comes back. The first hit also goes in
+//     rays[] (drips and creaks are placed there).
+//   Step 1: for every bounce, whether the listener can see it straight
+//     (those are the echoes you hear, from that direction); and the audio
+//     grid cells around the listener that made sound last tick, with how
+//     much matter lies on the straight line (the mass law: denser and
+//     thicker muffles more).
+//   Step 2: for each sound behind rock (window cells and the points the CPU
+//     asked about), the shortest way round through air, read off the sound
+//     field: walking downhill from the sound to the listener gives the
+//     route, its length, how many corners it turns and the direction it
+//     reaches the listener from.
+//   Step 3 (run a few times before the others): the sound field, one value
+//     per light cell (4^3 voxels) around the listener: how far sound has to
+//     go through open cells (30% air or more) to reach the
+//     listener. Each run every cell takes its lowest neighbour plus one, so
+//     the field follows the listener and any tunnel that is dug or blasted.
 
 layout(local_size_x = 64) in;
 
 layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
 layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
 layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
+layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
+layout(binding = 28, r32f) uniform coherent image3D soundField;
 
 struct AudioEmitter {
-    vec4 pos;    // xyz: voxels; w: rock between it and the listener (voxels)
+    vec4 pos;    // xyz: voxels; w: matter between it and the listener (voxels of rock)
     uvec4 a;     // AUD_WATER_FLOW, AUD_WATER_FALL, AUD_LAVA, AUD_BOIL
-    uvec4 b;     // AUD_VENT, AUD_FIRE, 0, 0
+    uvec4 b;     // AUD_VENT, AUD_FIRE, path length (float bits, 0: none), path (see packPath)
+};
+
+struct Bounce {
+    vec4 at;    // xyz: point in air just off the surface, relative to the listener (voxels); w: path length to it
+    vec4 info;  // x: energy arriving (1 at the start); y: material (255 escaped, 254 water);
+                // z: straight distance back to the listener if open, else -1; w: 1 if used
 };
 
 layout(binding = 21, std430) buffer AudioProbe {
     uvec4 header;  // x: emitters written
     vec4 rays[AUDIO_RAYS];        // x: distance (voxels); y: material hit, 255 none; z: 1 if water
-    vec4 queries[AUDIO_QUERIES];  // in: xyz voxels, w < 0 unused; out: w rock between (voxels)
+    vec4 queries[AUDIO_QUERIES];  // in: xyz voxels, w < 0 unused; out: w matter between (voxels of rock)
+    uvec4 queryPaths[AUDIO_QUERIES];  // x: path length (float bits, 0: none); y: path (packPath)
     AudioEmitter emitters[AUDIO_MAX_EMITTERS];
+    Bounce bounces[AUDIO_RAYS * AUDIO_BOUNCES];
 };
 
 const float RAY_MAX = 300.0;      // voxels (60 m)
-const float SOLID_CAP = 60.0;     // stop counting rock past this (12 m)
+const float MASS_CAP = 60.0;      // stop counting matter past this (12 m of rock)
 const uint RAY_FREE = 255u;
+const uint HIT_WATER = 254u;
+const uint NB = AUDIO_RAYS * AUDIO_BOUNCES;
 
-bool solidAt(ivec3 v) {
-    if (!inVolume(v)) return true;
-    uint m = imageLoad(materialImg, pV(v)).r;
-    return m != MAT_AIR;
+// How much a voxel muffles sound going through it, in voxels of rock: mass
+// per area, as the mass law has it.
+float massOf(uint m) {
+    switch (m) {
+    case MAT_AIR: return 0.0;
+    case MAT_BASALT: return 1.15;
+    case MAT_MAGMA: return 1.1;
+    case MAT_GRANITE: return 1.1;
+    case MAT_BEACON: return 0.6;
+    case MAT_MOSS: return 0.8;
+    case MAT_FUNGUS: return 0.05;
+    case MAT_VINE: return 0.03;
+    case MAT_DEAD_VINE: return 0.02;
+    default: return 1.0;  // rock, lava, vents, springs, seeps
+    }
 }
 
-// Walks voxels from a towards b. mode 0: counts solid voxels on the way
-// (stops 2 voxels short of b, so a source inside lava or rock is not
-// blocked by its own cell). mode 1: stops at the first surface; returns its
-// distance and writes what it is.
-float walk(vec3 a, vec3 dir, float maxT, int mode, out uint hitMat, out bool hitWater) {
-    hitMat = RAY_FREE;
-    hitWater = false;
-    vec3 d = dir;
-    d = vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+// Share of the energy a surface sends back (1 - absorption). Same numbers as
+// reflectance() in src/soundscape.cpp.
+float reflectanceOf(uint m) {
+    switch (m) {
+    case HIT_WATER: return 0.97;
+    case MAT_BASALT: return 0.90;
+    case MAT_GRANITE: return 0.95;
+    case MAT_LAVA: return 0.75;
+    case MAT_MOSS: return 0.55;
+    case MAT_BEACON: return 0.90;
+    default: return 0.85;  // rough rock, magma, vents
+    }
+}
+
+vec3 safeDir(vec3 d) {
+    return vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+}
+
+// Matter between a and b, in voxels of rock (stops 2 voxels short of b, so
+// a source inside lava or rock is not blocked by its own cell). Water counts
+// by how full the cell is.
+float massBetween(vec3 a, vec3 b, float cap) {
+    vec3 delta = b - a;
+    float maxT = length(delta);
+    if (maxT < 1.0) return 0.0;
+    vec3 d = safeDir(delta / maxT);
     vec3 inv = 1.0 / d;
     ivec3 v = ivec3(floor(a));
     ivec3 stepDir = ivec3(sign(d));
     vec3 tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
     vec3 tDelta = abs(inv);
     float t = 0.0;
-    float solid = 0.0;
-    for (int i = 0; i < 600 && t < maxT; ++i) {
-        // Skip empty bricks quickly.
-        if (inVolume(v)) {
-            ivec3 b = v >> 3;
-            uint occ = imageLoad(brickOcc, pB(b)).r;
-            if ((occ & (OCC_SOLID | OCC_WATER)) == 0u) {
-                vec3 lo = vec3(b * 8), hi = lo + 8.0;
-                vec3 t0 = (lo - a) * inv, t1 = (hi - a) * inv;
-                float exitT = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-                if (exitT > t + 1.0) {
-                    t = exitT + 1e-3;
-                    vec3 p = a + d * t;
-                    v = ivec3(floor(p));
-                    tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
-                    continue;
-                }
+    float mass = 0.0;
+    for (int i = 0; i < 700 && t < maxT - 2.0; ++i) {
+        if (!inVolume(v)) break;
+        ivec3 bk = v >> 3;
+        uint occ = imageLoad(brickOcc, pB(bk)).r;
+        if ((occ & (OCC_SOLID | OCC_WATER | OCC_PLANT)) == 0u) {
+            // Empty brick: jump to where the line leaves it.
+            vec3 lo = vec3(bk * 8), hi = lo + 8.0;
+            vec3 t0 = (lo - a) * inv, t1 = (hi - a) * inv;
+            float exitT = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+            if (exitT > t + 1.0) {
+                t = exitT + 1e-3;
+                v = ivec3(floor(a + d * t));
+                tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
+                continue;
             }
-        } else {
-            if (mode == 1) {
-                hitMat = MAT_ROCK;
-                return t;
-            }
-            break;
         }
         uint m = imageLoad(materialImg, pV(v)).r;
-        if (mode == 1) {
-            if (m != MAT_AIR) {
-                hitMat = m;
-                return t;
-            }
-            if (imageLoad(waterA, pV(v)).r >= 128u) {
-                hitMat = MAT_AIR;
-                hitWater = true;
-                return t;
-            }
-        } else if (m != MAT_AIR && t < maxT - 2.0) {
-            solid += 1.0;
-            if (solid >= SOLID_CAP) return SOLID_CAP;
+        if (m != MAT_AIR) {
+            mass += massOf(m);
+        } else if ((occ & OCC_WATER) != 0u) {
+            mass += 0.38 * float(imageLoad(waterA, pV(v)).r) / 255.0;
         }
+        if (mass >= cap) return cap;
         if (tMax.x < tMax.y && tMax.x < tMax.z) {
             t = tMax.x;
             tMax.x += tDelta.x;
@@ -111,62 +151,329 @@ float walk(vec3 a, vec3 dir, float maxT, int mode, out uint hitMat, out bool hit
             v.z += stepDir.z;
         }
     }
-    return mode == 1 ? RAY_MAX : solid;
+    return mass;
 }
 
-float rockBetween(vec3 from, vec3 to) {
-    vec3 delta = to - from;
-    float len = length(delta);
-    if (len < 1.0) return 0.0;
-    uint m;
-    bool w;
-    return walk(from, delta / len, len, 0, m, w);
+// From a along dir to the first surface sound bounces off (solid, or a
+// water surface; thin plants let it through). Returns its distance; mat is
+// what it is (RAY_FREE if nothing within maxT or the line leaves the
+// window), axis the axis of the face it came through (-1: a starts inside).
+float traceSurface(vec3 a, vec3 dir, float maxT, out uint mat, out int axis) {
+    mat = RAY_FREE;
+    axis = -1;
+    vec3 d = safeDir(dir);
+    vec3 inv = 1.0 / d;
+    ivec3 v = ivec3(floor(a));
+    ivec3 stepDir = ivec3(sign(d));
+    vec3 tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
+    vec3 tDelta = abs(inv);
+    float t = 0.0;
+    for (int i = 0; i < 700 && t < maxT; ++i) {
+        if (!inVolume(v)) return t;  // beyond the window: more cave, counted as escaping
+        ivec3 bk = v >> 3;
+        uint occ = imageLoad(brickOcc, pB(bk)).r;
+        if ((occ & (OCC_SOLID | OCC_WATER)) == 0u) {
+            vec3 lo = vec3(bk * 8), hi = lo + 8.0;
+            vec3 t0 = (lo - a) * inv, t1 = (hi - a) * inv;
+            float exitT = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+            if (exitT > t + 1.0) {
+                // Which face it leaves through is the axis of the next step.
+                t = exitT + 1e-3;
+                v = ivec3(floor(a + d * t));
+                tMax = (vec3(v) + max(vec3(stepDir), vec3(0.0)) - a) * inv;
+                vec3 tPrev = tMax - tDelta;
+                axis = (tPrev.x > tPrev.y && tPrev.x > tPrev.z) ? 0 : (tPrev.y > tPrev.z ? 1 : 2);
+                continue;
+            }
+        }
+        uint m = imageLoad(materialImg, pV(v)).r;
+        if (m != MAT_AIR && !isThinPlant(m)) {
+            mat = m;
+            return t;
+        }
+        if ((occ & OCC_WATER) != 0u && m == MAT_AIR && imageLoad(waterA, pV(v)).r >= 128u) {
+            mat = HIT_WATER;
+            return t;
+        }
+        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+            t = tMax.x;
+            tMax.x += tDelta.x;
+            v.x += stepDir.x;
+            axis = 0;
+        } else if (tMax.y < tMax.z) {
+            t = tMax.y;
+            tMax.y += tDelta.y;
+            v.y += stepDir.y;
+            axis = 1;
+        } else {
+            t = tMax.z;
+            tMax.z += tDelta.z;
+            v.z += stepDir.z;
+            axis = 2;
+        }
+    }
+    return maxT;
+}
+
+float rnd(uint a, uint b, uint c) { return float(hash3(uvec3(a, b, c)) & 0xffffffu) / 16777216.0; }
+
+// Fibonacci sphere: evenly spread directions (same as src/soundscape.cpp).
+vec3 rayDirection(uint id) {
+    float k = float(id) + 0.5;
+    float y = 1.0 - 2.0 * k / float(AUDIO_RAYS);
+    float r = sqrt(max(0.0, 1.0 - y * y));
+    float phi = k * 2.39996323;
+    return vec3(cos(phi) * r, y, sin(phi) * r);
+}
+
+void traceRay(uint id) {
+    vec3 ear = pc.camPos.xyz;
+    vec3 o = ear;
+    vec3 dir = rayDirection(id);
+    float path = 0.0;
+    float energy = 1.0;
+    uint k = 0u;
+    for (; k < AUDIO_BOUNCES; ++k) {
+        uint mat;
+        int axis;
+        float t = traceSurface(o, dir, RAY_MAX, mat, axis);
+        uint slot = id * AUDIO_BOUNCES + k;
+        if (k == 0u) {
+            rays[id] = vec4(mat == RAY_FREE ? RAY_MAX : t, float(mat == HIT_WATER ? MAT_AIR : mat),
+                            mat == HIT_WATER ? 1.0 : 0.0, 0.0);
+        }
+        if (mat == RAY_FREE) {
+            // Off into more cave (or out of the window): the path ends here.
+            float len = min(t, RAY_MAX);
+            bounces[slot].at = vec4(o + dir * len - ear, path + len);
+            bounces[slot].info = vec4(energy, float(RAY_FREE), -1.0, 1.0);
+            ++k;
+            break;
+        }
+        if (axis < 0) {
+            // Started inside rock (the listener in a wall): nothing to trace.
+            bounces[slot].at = vec4(o - ear, path);
+            bounces[slot].info = vec4(energy, float(mat), k == 0u ? 0.0 : -1.0, 1.0);
+            ++k;
+            break;
+        }
+        vec3 n = vec3(0.0);
+        n[axis] = -sign(dir[axis]);
+        vec3 p = o + dir * t + n * 0.3;  // in the air cell just in front of the face
+        path += t;
+        bounces[slot].at = vec4(p - ear, path);
+        bounces[slot].info = vec4(energy, float(mat), k == 0u ? length(p - ear) : -1.0, 1.0);
+        energy *= reflectanceOf(mat);
+        // Rough surfaces scatter most of it (cosine lobe round the normal);
+        // water and smooth basalt mirror more of it.
+        float scatter = mat == HIT_WATER ? 0.2 : (mat == MAT_BASALT || mat == MAT_GRANITE ? 0.5 : 0.75);
+        vec3 spec = reflect(dir, n);
+        float u1 = rnd(id, k, 811u), u2 = rnd(id, k, 1693u);
+        float r = sqrt(u1), phi = 6.2831853 * u2;
+        vec3 tA = normalize(abs(n.x) > 0.5 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+        vec3 tB = cross(n, tA);
+        vec3 diffuse = tA * (r * cos(phi)) + tB * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1));
+        dir = rnd(id, k, 2971u) < scatter ? diffuse : spec;
+        if (dot(dir, n) < 0.05) dir = normalize(dir + n * 0.2);
+        o = p;
+    }
+    for (; k < AUDIO_BOUNCES; ++k) {
+        bounces[id * AUDIO_BOUNCES + k].info = vec4(0.0);
+    }
+}
+
+// --- Steps 2 and 3: the sound field and ways round corners -----------------
+const float FIELD_FAR = 10000.0;  // cells: not reached
+const int FIELD_HALF = 40;        // cells either side of the listener updated each run (64 m across)
+const float ARRIVE_CELLS = 8.0;   // the way reaches you from where it is this close (6.4 m)
+
+float fieldAt(ivec3 c) {
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, lightDims()))) return FIELD_FAR;
+    return imageLoad(soundField, pL(c)).r;
+}
+
+bool cellOpen(ivec3 c) { return imageLoad(lightInit, pL(c)).a >= 0.3; }
+
+ivec3 fieldOrigin(vec3 ear) {
+    ivec3 lo = ivec3(floor(ear / 4.0)) - FIELD_HALF;
+    return clamp(lo, ivec3(0), max(lightDims() - 2 * FIELD_HALF, ivec3(0)));
+}
+
+void updateField(uint id, vec3 ear) {
+    const int n = 2 * FIELD_HALF;
+    ivec3 c = fieldOrigin(ear) + ivec3(int(id) % n, (int(id) / n) % n, int(id) / (n * n));
+    if (any(greaterThanEqual(c, lightDims()))) return;
+    float d;
+    ivec3 earCell = ivec3(floor(ear / 4.0));
+    if (c == earCell) {
+        d = length(ear - (vec3(c) * 4.0 + 2.0)) / 4.0;
+    } else if (!cellOpen(c)) {
+        if (imageLoad(soundField, pL(c)).r >= FIELD_FAR) return;  // rock stays unreached
+        d = FIELD_FAR;
+    } else {
+        float m = min(min(fieldAt(c + ivec3(1, 0, 0)), fieldAt(c - ivec3(1, 0, 0))),
+                      min(min(fieldAt(c + ivec3(0, 1, 0)), fieldAt(c - ivec3(0, 1, 0))),
+                          min(fieldAt(c + ivec3(0, 0, 1)), fieldAt(c - ivec3(0, 0, 1)))));
+        d = min(m + 1.0, FIELD_FAR);
+    }
+    imageStore(soundField, pL(c), vec4(d));
+}
+
+uint packPath(vec3 dir, uint turns, float legMass) {
+    vec3 n = normalize(dir) * 0.5 + 0.5;
+    uvec3 q = uvec3(clamp(n * 63.0 + 0.5, 0.0, 63.0));
+    return q.x | (q.y << 6) | (q.z << 12) | (min(turns, 15u) << 18) | (uint(clamp(legMass * 10.0, 0.0, 255.0)) << 22);
+}
+
+// The shortest way from the listener to target (relative to the listener)
+// through open cells. Returns its length in voxels (0: none) and writes the
+// packed direction it arrives from, its corners and the matter on the
+// short leg from the sound to the first open cell.
+float findPath(vec3 ear, vec3 target, out uint packed) {
+    packed = 0u;
+    vec3 at = ear + target;
+    ivec3 tc = ivec3(floor(at / 4.0));
+    // Start from the best open cell next to the sound (it may sit in rock,
+    // lava or a pool): the cells round it, then a ring further out.
+    ivec3 start = tc;
+    float best = FIELD_FAR;
+    for (int r = 1; r <= 2 && best >= FIELD_FAR * 0.5; ++r) {
+        for (int z = -r; z <= r; ++z) {
+            for (int y = -r; y <= r; ++y) {
+                for (int x = -r; x <= r; ++x) {
+                    if (r == 2 && max(max(abs(x), abs(y)), abs(z)) < 2) continue;
+                    ivec3 c = tc + ivec3(x, y, z);
+                    float v = fieldAt(c) + length(vec3(x, y, z));
+                    if (v < best) {
+                        best = v;
+                        start = c;
+                    }
+                }
+            }
+        }
+    }
+    if (best >= FIELD_FAR * 0.5) return 0.0;
+    vec3 startP = vec3(start) * 4.0 + 2.0;
+    float legMass = massBetween(startP, at, 10.0);
+    // Downhill to the listener, straightening the staircase into legs.
+    float len = length(at - startP);
+    vec3 legStart = startP, legEnd = startP;
+    vec3 arrive = startP;
+    bool arrived = fieldAt(start) <= ARRIVE_CELLS;
+    uint turns = 0u;
+    ivec3 c = start;
+    // The last three points: the way's direction lately, against the
+    // direction of the leg up to them (a slanting staircase keeps both
+    // about the same; a corner swings the recent one round).
+    vec3 recent[3] = vec3[3](startP, startP, startP);
+    for (int i = 0; i < 200; ++i) {
+        float d = fieldAt(c);
+        if (d < 1.5) break;
+        ivec3 next = c;
+        float lo = d;
+        const ivec3 nb[6] = ivec3[6](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0), ivec3(0, -1, 0),
+                                     ivec3(0, 0, 1), ivec3(0, 0, -1));
+        for (int k = 0; k < 6; ++k) {
+            float v = fieldAt(c + nb[k]);
+            if (v < lo) {
+                lo = v;
+                next = c + nb[k];
+            }
+        }
+        if (next == c) break;  // the field is still settling here
+        c = next;
+        vec3 p = vec3(c) * 4.0 + 2.0;
+        if (!arrived && lo <= ARRIVE_CELLS) {
+            arrived = true;
+            arrive = p;
+        }
+        vec3 back3 = recent[i % 3];  // three points ago
+        vec3 leg = back3 - legStart, now = p - back3;
+        if (dot(leg, leg) >= 256.0 && dot(normalize(leg), normalize(now)) < 0.5) {
+            len += length(leg);
+            ++turns;
+            legStart = back3;
+        }
+        recent[i % 3] = p;
+        legEnd = p;
+    }
+    len += length(legEnd - legStart) + length(ear - legEnd);
+    // A sound behind rock turns at least one corner to reach you.
+    turns = max(turns, 1u);
+    vec3 dir = arrive - ear;
+    if (dot(dir, dir) < 1e-4) dir = target;
+    packed = packPath(dir, turns, legMass);
+    return len;
 }
 
 void main() {
     uint id = gl_GlobalInvocationID.x;
     vec3 ear = pc.camPos.xyz;
+    uint step = pc.misc.x;
 
-    if (id < AUDIO_RAYS) {
-        // Fibonacci sphere: evenly spread directions.
-        float k = float(id) + 0.5;
-        float y = 1.0 - 2.0 * k / float(AUDIO_RAYS);
-        float r = sqrt(max(0.0, 1.0 - y * y));
-        float phi = k * 2.39996323;
-        vec3 dir = vec3(cos(phi) * r, y, sin(phi) * r);
-        uint m;
-        bool water;
-        float dist = walk(ear, dir, RAY_MAX, 1, m, water);
-        rays[id] = vec4(dist, float(m), water ? 1.0 : 0.0, 0.0);
+    if (step == 0u) {
+        if (id < AUDIO_RAYS) traceRay(id);
         return;
     }
-    id -= AUDIO_RAYS;
+    if (step == 3u) {
+        updateField(id, ear);
+        return;
+    }
 
+    if (step == 1u) {
+        if (id < NB) {
+            // Can the listener hear this bounce straight? (The first ones it
+            // sees by definition.)
+            Bounce b = bounces[id];
+            if (b.info.w > 0.5 && id % AUDIO_BOUNCES != 0u && b.info.y != float(RAY_FREE)) {
+                float m = massBetween(ear, ear + b.at.xyz, 1.0);
+                bounces[id].info.z = m < 0.5 ? length(b.at.xyz) : -1.0;
+            }
+            return;
+        }
+        id -= NB;
+        const uint windowCells = uint(AUDIO_WINDOW * AUDIO_WINDOW * AUDIO_WINDOW);
+        if (id >= windowCells) return;
+        ivec3 local = ivec3(int(id) % AUDIO_WINDOW, (int(id) / AUDIO_WINDOW) % AUDIO_WINDOW,
+                            int(id) / (AUDIO_WINDOW * AUDIO_WINDOW));
+        ivec3 cell = (ivec3(floor(ear)) >> 5) + local - AUDIO_WINDOW / 2;
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, pc.dims.xyz / 32))) return;
+        uint base = audioCell(cell);
+        uint weight = audioGrid[base + AUD_WEIGHT];
+        if (weight == 0u) return;
+        uint slot = atomicAdd(header.x, 1u);
+        if (slot >= AUDIO_MAX_EMITTERS) return;
+        vec3 at = vec3(cell * 32) +
+                  vec3(audioGrid[base + AUD_SUM_X], audioGrid[base + AUD_SUM_X + 1u], audioGrid[base + AUD_SUM_X + 2u]) /
+                      float(weight);
+        emitters[slot].pos = vec4(at, massBetween(ear, at, MASS_CAP));
+        emitters[slot].a = uvec4(audioGrid[base + AUD_WATER_FLOW], audioGrid[base + AUD_WATER_FALL],
+                                 audioGrid[base + AUD_LAVA], audioGrid[base + AUD_BOIL]);
+        emitters[slot].b = uvec4(audioGrid[base + AUD_VENT], audioGrid[base + AUD_FIRE], 0u, 0u);
+        return;
+    }
+
+    // Step 2.
+    uint count = min(header.x, AUDIO_MAX_EMITTERS);
+    if (id < AUDIO_MAX_EMITTERS) {
+        if (id >= count) return;
+        vec4 e = emitters[id].pos;
+        if (e.w < 1.0) return;  // nothing much in the way: the straight line will do
+        uint packed;
+        float len = findPath(ear, e.xyz - ear, packed);
+        emitters[id].b.zw = uvec2(floatBitsToUint(len), packed);
+        return;
+    }
+    id -= AUDIO_MAX_EMITTERS;
     if (id < AUDIO_QUERIES) {
         vec4 q = queries[id];
-        if (q.w >= 0.0) {
-            queries[id].w = rockBetween(ear, q.xyz);
-        }
-        return;
+        if (q.w < 0.0) return;
+        queryPaths[id] = uvec4(0u);
+        float m = massBetween(ear, q.xyz, MASS_CAP);
+        queries[id].w = m;
+        if (m < 1.0) return;
+        uint packed;
+        float len = findPath(ear, q.xyz - ear, packed);
+        queryPaths[id] = uvec4(floatBitsToUint(len), packed, 0u, 0u);
     }
-    id -= AUDIO_QUERIES;
-
-    const uint windowCells = uint(AUDIO_WINDOW * AUDIO_WINDOW * AUDIO_WINDOW);
-    if (id >= windowCells) return;
-    ivec3 local = ivec3(int(id) % AUDIO_WINDOW, (int(id) / AUDIO_WINDOW) % AUDIO_WINDOW,
-                        int(id) / (AUDIO_WINDOW * AUDIO_WINDOW));
-    ivec3 cell = (ivec3(floor(ear)) >> 5) + local - AUDIO_WINDOW / 2;
-    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, pc.dims.xyz / 32))) return;
-    uint base = audioCell(cell);
-    uint weight = audioGrid[base + AUD_WEIGHT];
-    if (weight == 0u) return;
-    uint slot = atomicAdd(header.x, 1u);
-    if (slot >= AUDIO_MAX_EMITTERS) return;
-    vec3 at = vec3(cell * 32) +
-              vec3(audioGrid[base + AUD_SUM_X], audioGrid[base + AUD_SUM_X + 1u], audioGrid[base + AUD_SUM_X + 2u]) /
-                  float(weight);
-    emitters[slot].pos = vec4(at, rockBetween(ear, at));
-    emitters[slot].a = uvec4(audioGrid[base + AUD_WATER_FLOW], audioGrid[base + AUD_WATER_FALL],
-                             audioGrid[base + AUD_LAVA], audioGrid[base + AUD_BOIL]);
-    emitters[slot].b = uvec4(audioGrid[base + AUD_VENT], audioGrid[base + AUD_FIRE], 0u, 0u);
 }

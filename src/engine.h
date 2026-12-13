@@ -100,6 +100,7 @@ struct FrameStats {
     double simMs = 0.0;   // liquids (water and lava), per tick
     double gasMs = 0.0;   // gases, per tick
     double lightMs = 0.0;
+    double audioMs = 0.0;  // the sound probe (rays, bounces, paths round corners)
     double marchMs = 0.0;
     double gpuTotalMs = 0.0;
     double streamCpuMs = 0.0;
@@ -200,29 +201,54 @@ struct PickResult {
 
 // What the sound system needs from the world, read back every frame (a frame
 // or two late). Positions and distances are in voxels.
+// A way for sound round corners: from the listener along a reverb ray's
+// path, then straight to the sound.
+struct AudioPath {
+    float length = 0.0f;   // voxels; 0: none found
+    float dir[3] = {};     // the direction it arrives from
+    int turns = 0;         // corners on the way
+    float legRock = 0.0f;  // matter on the last straight leg, voxels of rock
+};
 struct AudioEmitter {
     // Channels, in order: water flowing sideways, water falling, lava
     // moving, water boiling, gas vents, explosive gas burning.
     static constexpr int kChannels = 6;
     float position[3] = {};
-    float rock = 0.0f;  // solid voxels between it and the listener
+    float rock = 0.0f;  // matter on the straight line to the listener, in voxels of rock (mass law)
     float amount[kChannels] = {};
+    AudioPath path;     // the way round through air, when rock is in the way
 };
 struct AudioRay {
     float distance = 0.0f;  // to the first surface; 300 (60 m at 20 cm) if none
     uint32_t material = 0;  // what it hit (255: nothing in reach)
     bool water = false;     // hit a water surface
 };
+// One surface a reverb ray bounced off (shaders/audio_probe.comp).
+struct AudioBounce {
+    bool used = false;
+    float at[3] = {};       // relative to the listener, voxels
+    float path = 0.0f;      // length of the ray's path to here, voxels
+    float energy = 0.0f;    // arriving here (1 at the listener)
+    uint32_t material = 0;  // 255: escaped (no surface; path ends), 254: water
+    float back = -1.0f;     // straight distance back to the listener if open, else -1 (voxels)
+};
 struct AudioQuery {
     int id = 0;
     float position[3] = {};  // voxels
+};
+struct AudioQueryResult {
+    int id = 0;
+    float rock = 0.0f;  // matter on the straight line, voxels of rock
+    AudioPath path;
 };
 struct AudioView {
     bool valid = false;
     float listener[3] = {};
     std::vector<AudioRay> rays;                   // fixed directions, see audio_probe.comp
+    std::vector<AudioBounce> bounces;             // kBounces per ray, ray after ray
     std::vector<AudioEmitter> emitters;           // flows near the listener
-    std::vector<std::pair<int, float>> queries;   // id, solid voxels between it and the listener
+    std::vector<AudioQueryResult> queries;
+    static constexpr int kBounces = 4;
 };
 
 // Owns the voxel world on the GPU and records every compute pass:
@@ -476,6 +502,7 @@ private:
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
+    GpuImage soundField_;  // r32f on the light grid: how far sound travels to the listener (audio_probe.comp)
     GpuBuffer nearbyBuffer_;
     float nearbyCentre_[3] = {};
     int nearbyOrigin_[kFramesInFlight][3] = {};

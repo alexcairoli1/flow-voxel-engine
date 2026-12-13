@@ -9,26 +9,30 @@ using audio::Shot;
 namespace {
 
 constexpr float kSpeedOfSound = 343.0f;
+constexpr uint32_t kEscaped = 255;
+constexpr uint32_t kWater = 254;
+constexpr float kAirAbsorbPerM = 0.0012f;  // about 0.005 dB a metre (mid frequencies)
 
 float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
-// How much a surface reflects (1 - absorption), and how much it absorbs.
-float absorption(uint32_t material, bool water) {
-    if (water) return 0.03f;
+// Share of the energy a surface sends back (1 - absorption): the same numbers
+// as reflectanceOf() in shaders/audio_probe.comp.
+float reflectance(uint32_t material) {
     switch (material) {
-    case 255: return 0.6f;  // nothing within reach: the sound goes off into more cave
-    case 2: return 0.10f;   // basalt
-    case 3: return 0.25f;   // lava
-    case 5: return 0.15f;   // magma
-    default: return 0.15f;  // rough rock, vents
+    case kWater: return 0.97f;
+    case kEscaped: return 0.4f;  // nothing within reach: the sound goes off into more cave
+    case 2: return 0.90f;        // basalt
+    case 15: return 0.95f;       // granite
+    case 3: return 0.75f;        // lava
+    case 11: return 0.55f;       // moss
+    case 10: return 0.90f;       // beacon
+    default: return 0.85f;       // rough rock, magma, vents
     }
 }
 
-// Left/right gains for a direction: equal power, never fully one-sided.
-void pan(float p, float& l, float& r) {
-    p = std::clamp(p, -1.0f, 1.0f) * 0.85f;
-    l = std::sqrt(0.5f * (1.0f - p));
-    r = std::sqrt(0.5f * (1.0f + p));
+float occlusion(float matterM, float halfM) {
+    const float k = 1.0f + std::max(0.0f, matterM) / halfM;
+    return 1.0f / (k * k);
 }
 
 }  // namespace
@@ -47,29 +51,70 @@ Soundscape::Soundscape(audio::AudioMixer& mixer, float voxelSize) : mixer_(mixer
     }
 }
 
-audio::ShotParams Soundscape::place(Shot kind, const float pos[3], const Listener& l, float base, float rockM) const {
-    audio::ShotParams s;
-    s.kind = kind;
+void Soundscape::toLocal(const float w[3], const Listener& l, float out[3]) const {
+    out[0] = dot3(w, l.right);
+    out[1] = dot3(w, l.up);
+    out[2] = dot3(w, l.forward);
+}
+
+Soundscape::Placement Soundscape::placeAt(const float pos[3], const Listener& l, float rockM, const AudioPath* path,
+                                          bool closeSpread) const {
+    const audio::Layout layout = mixer_.layout();
+    Placement out;
     float rel[3] = {pos[0] - l.position[0], pos[1] - l.position[1], pos[2] - l.position[2]};
     const float d = std::sqrt(dot3(rel, rel));
-    float p = 0.0f;
-    bool behind = false;
-    if (d > 0.3f) {
-        for (float& v : rel) v /= d;
-        p = dot3(rel, l.right);
-        behind = dot3(rel, l.forward) < -0.3f;
-    }
-    float gl, gr;
-    pan(p, gl, gr);
+    out.distance = d;
+    float dir[3];
+    toLocal(rel, l, dir);
+    // Close sources spread over the speakers around you.
+    const float spread = d < 0.3f ? 1.0f : (closeSpread ? std::clamp(1.0f - d / 3.0f, 0.0f, 1.0f) : 0.0f);
+    const audio::Gains panD = audio::panGains(layout, dir, spread);
+    // Straight through: the matter in between (in metres of rock) quietens it
+    // and, by the mass law, takes the highs off first (cutoff falls as 1/mass).
     const float rock = std::max(0.0f, rockM);
-    const float occl = 1.0f / ((1.0f + rock / tuning.rockHalfM) * (1.0f + rock / tuning.rockHalfM));
-    const float g = base / (1.0f + d / tuning.referenceM);
-    s.gainL = g * occl * gl;
-    s.gainR = g * occl * gr;
-    s.cutoff = (300.0f + 17000.0f * std::pow(occl, 0.6f) / (1.0f + d / 40.0f)) * (behind ? 0.75f : 1.0f);
+    const float occl = occlusion(rock, tuning.rockHalfM);
+    const float gD = occl / (1.0f + d / tuning.referenceM);
+    float cutD = (300.0f + 17000.0f / (1.0f + rock / 0.05f)) / (1.0f + d / 40.0f);
+    // Stereo has nothing behind you: a darker tone stands in for it.
+    if (layout == audio::Layout::Stereo && d > 0.3f && dir[2] < -0.3f * d) cutD *= 0.75f;
+    float energy[audio::kSpeakers];
+    for (int c = 0; c < audio::kSpeakers; ++c) energy[c] = gD * gD * panD[c] * panD[c];
+    float wsum = gD * gD, cut = cutD * gD * gD;
+    out.visible = occl;
+    out.delay = d / kSpeedOfSound;
+    // Round through the air, from where that way reaches you.
+    if (path && path->length > 0.0f && rock >= 0.2f) {
+        const float len = path->length * voxelSize_;
+        const int turns = std::max(1, path->turns);
+        const float corner = tuning.cornerGain * std::pow(tuning.cornerLoss, float(turns - 1));
+        const float legOccl = occlusion(path->legRock * voxelSize_, tuning.rockHalfM);
+        const float gP = legOccl * corner / (1.0f + len / tuning.referenceM);
+        const float cutP = (300.0f + 17000.0f * std::pow(tuning.cornerDull, float(turns))) / (1.0f + len / 40.0f);
+        float arrive[3];
+        toLocal(path->dir, l, arrive);
+        const audio::Gains panP = audio::panGains(layout, arrive, 0.25f);
+        for (int c = 0; c < audio::kSpeakers; ++c) energy[c] += gP * gP * panP[c] * panP[c];
+        wsum += gP * gP;
+        cut += cutP * gP * gP;
+        out.visible = std::max(out.visible, legOccl * corner);
+        if (gP > gD) out.delay = len / kSpeedOfSound;
+    }
+    for (int c = 0; c < audio::kSpeakers; ++c) out.gain[c] = std::sqrt(energy[c]);
+    out.level = std::sqrt(wsum);
+    out.cutoff = wsum > 1e-12f ? cut / wsum : cutD;
+    return out;
+}
+
+audio::ShotParams Soundscape::place(Shot kind, const float pos[3], const Listener& l, float base, float rockM,
+                                    const AudioPath* path) const {
+    audio::ShotParams s;
+    s.kind = kind;
+    const Placement p = placeAt(pos, l, rockM, path, false);
+    for (int c = 0; c < audio::kSpeakers; ++c) s.gain[c] = base * p.gain[c];
+    s.cutoff = p.cutoff;
     // The reverb hears it even round a corner, if more faintly.
-    s.send = base * (0.2f + 0.8f * occl) / (1.0f + d / 12.0f) * 0.5f;
-    s.delay = d / kSpeedOfSound;
+    s.send = base * (0.2f + 0.8f * p.visible) / (1.0f + p.distance / 12.0f) * 0.5f;
+    s.delay = p.delay;
     s.variant = const_cast<Soundscape*>(this)->rand01();
     return s;
 }
@@ -86,73 +131,164 @@ void Soundscape::queue(Shot kind, const float pos[3], float base, float size, bo
 }
 
 void Soundscape::updateRoom(const AudioView& view, const Listener& l, float dt) {
-    if (view.rays.empty()) return;
+    const int kb = AudioView::kBounces;
+    const int nr = int(view.rays.size());
+    if (nr == 0 || int(view.bounces.size()) < nr * kb) return;
+    const audio::Layout layout = mixer_.layout();
     const float vs = voxelSize_;
-    double d2 = 0.0, d3 = 0.0, absorbArea = 0.0;
-    int escaped = 0;
-    struct Hit {
-        float d;
-        float gain;
+
+    // Each ray's energy, as a function of how far its sound has travelled:
+    // after each surface it carries what that surface sent back; after the
+    // last one it goes on losing the same share per average leg (or, if it
+    // escaped, it fades into more cave).
+    struct Decay {
+        float L[AudioView::kBounces + 1];  // path length (m) at each surface
+        float E[AudioView::kBounces + 1];  // energy arriving there
+        int n = 0;
+        float tailE = 0.0f, tailFrom = 0.0f, tailRefl = 0.4f, tailLeg = 60.0f;
     };
-    std::vector<Hit> left, right;
-    for (size_t i = 0; i < view.rays.size(); ++i) {
-        const AudioRay& r = view.rays[i];
-        const float d = std::max(0.3f, r.distance * vs);
-        d2 += double(d) * d;
-        d3 += double(d) * d * d;
-        absorbArea += double(d) * d * absorption(r.material, r.water);
-        if (r.material == 255) {
-            ++escaped;
-            continue;
+    std::vector<Decay> rays(static_cast<size_t>(nr));
+    double legSum = 0.0, mossHits = 0.0, hits = 0.0;
+    int legCount = 0, escapedFirst = 0;
+    for (int r = 0; r < nr; ++r) {
+        Decay& dc = rays[size_t(r)];
+        float reflSum = 0.0f;
+        int reflN = 0;
+        float last = 0.0f;
+        for (int k = 0; k < kb; ++k) {
+            const AudioBounce& b = view.bounces[size_t(r * kb + k)];
+            if (!b.used) break;
+            dc.L[dc.n] = b.path * vs;
+            dc.E[dc.n] = b.energy;
+            ++dc.n;
+            if (b.material == kEscaped) {
+                if (k == 0) ++escapedFirst;
+                dc.tailE = b.energy;
+                dc.tailFrom = b.path * vs;
+                dc.tailRefl = reflectance(kEscaped);
+                dc.tailLeg = 60.0f;
+                break;
+            }
+            const float leg = b.path * vs - last;
+            last = b.path * vs;
+            legSum += leg;
+            ++legCount;
+            reflSum += reflectance(b.material);
+            ++reflN;
+            hits += 1.0;
+            if (b.material == 11) mossHits += 1.0;
+            dc.tailE = b.energy * reflectance(b.material);
+            dc.tailFrom = b.path * vs;
+            dc.tailRefl = reflSum / float(reflN);
+            dc.tailLeg = std::max(0.5f, last / float(reflN));
         }
-        const float* dir = &rayDir_[i * 3];
-        const float side = dot3(dir, l.right);
-        const float g = (1.0f - absorption(r.material, r.water)) * 0.55f / (1.0f + d / 3.0f);
-        if (side > 0.2f) {
-            right.push_back({d, g});
-        } else if (side < -0.2f) {
-            left.push_back({d, g});
-        } else {
-            left.push_back({d, g * 0.6f});
-            right.push_back({d, g * 0.6f});
+        if (dc.n == 0) {
+            dc.tailE = 1.0f;
+            dc.tailFrom = 0.0f;
         }
     }
-    const float n = float(view.rays.size());
-    // Star-shaped room seen from the listener: volume and surface from the
-    // ray lengths; mean free path 4V/S; Sabine decay time.
-    const float mfp = float((4.0 / 3.0) * d3 / std::max(1e-6, d2));
-    const float alpha = float(absorbArea / std::max(1e-6, d2));
-    const float open = float(escaped) / n;
-    // (Sabine's 0.161 V / S a, with V / S = mfp / 4, gives 0.04; caves
-    // scatter more than smooth rooms, so a little shorter.)
-    const float rt60 = std::clamp(0.03f * mfp / std::max(0.05f, alpha), 0.3f, 4.0f);
+    // Energy still travelling after x metres, as a share of what left.
+    auto energyAt = [&](float x) {
+        double sum = 0.0;
+        for (const Decay& dc : rays) {
+            int k = 0;
+            while (k < dc.n && dc.L[k] < x) ++k;
+            float e;
+            if (k < dc.n) {
+                e = dc.E[k];
+            } else {
+                e = dc.tailE * std::pow(dc.tailRefl, std::max(0.0f, x - dc.tailFrom) / dc.tailLeg);
+            }
+            sum += double(e);
+        }
+        return float(sum / double(rays.size())) * std::exp(-kAirAbsorbPerM * x);
+    };
+    // The decay time from the slope between -5 and -25 dB (as T20 does).
+    const float xMax = 7.0f * kSpeedOfSound;
+    auto findLevel = [&](float level) {
+        if (energyAt(xMax) > level) return xMax;
+        float lo = 0.0f, hi = xMax;
+        for (int i = 0; i < 22; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (energyAt(mid) > level) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return 0.5f * (lo + hi);
+    };
+    const float x5 = findLevel(std::pow(10.0f, -0.5f));
+    const float x25 = findLevel(std::pow(10.0f, -2.5f));
+    const float rt60 = std::clamp(3.0f * (x25 - x5) / kSpeedOfSound, 0.25f, 7.0f);
+    const float mfp = legCount > 0 ? float(legSum / double(legCount)) : 25.0f;
+    const float open = float(escapedFirst) / float(nr);
+    const float moss = hits > 0.0 ? float(mossHits / hits) : 0.0f;
+
     audio::RoomParams target;
     target.rt60 = rt60;
     target.size = std::clamp(mfp, 1.5f, 25.0f);
-    target.damping = 9000.0f / (1.0f + mfp / 12.0f) + 1200.0f;
-    target.wet = std::clamp(0.12f + 0.1f * rt60, 0.1f, 0.6f) * (1.0f - 0.5f * open);
+    // Bigger spaces get a darker tail; moss soaks up the highs.
+    target.damping = (9000.0f / (1.0f + mfp / 12.0f) + 1200.0f) * (1.0f - 0.5f * moss);
+    target.wet = std::clamp(0.12f + 0.08f * rt60, 0.1f, 0.6f) * (1.0f - 0.5f * open);
     target.openness = open;
-    auto taps = [&](std::vector<Hit>& hits, std::array<float, audio::RoomParams::kTaps>& delay,
-                    std::array<float, audio::RoomParams::kTaps>& gain) {
-        std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.d < b.d; });
-        // Skip near-duplicates (neighbouring rays on the same wall).
-        int k = 0;
-        float last = -1.0f;
-        for (const Hit& h : hits) {
-            if (k >= audio::RoomParams::kTaps) break;
-            if (h.d - last < 0.25f) continue;
-            delay[k] = 2.0f * h.d / kSpeedOfSound;
-            gain[k] = h.gain;
-            last = h.d;
-            ++k;
-        }
-        for (; k < audio::RoomParams::kTaps; ++k) {
-            delay[k] = 0.05f + 0.02f * float(k);
-            gain[k] = 0.0f;
-        }
+
+    // Echoes: every surface the listener can see that a ray reached,
+    // arriving after the path there and straight back, from its direction.
+    struct Echo {
+        float delay;
+        float amp;
+        float dir[3];
     };
-    taps(left, target.tapDelayL, target.tapGainL);
-    taps(right, target.tapDelayR, target.tapGainR);
+    std::vector<Echo> echoes;
+    float late[audio::kSpeakers] = {};
+    for (int i = 0; i < nr * kb; ++i) {
+        const AudioBounce& b = view.bounces[size_t(i)];
+        if (!b.used || b.material == kEscaped || b.back < 0.0f) continue;
+        const float total = (b.path + b.back) * vs;
+        const float e = b.energy * reflectance(b.material);
+        Echo ec;
+        ec.delay = total / kSpeedOfSound;
+        ec.amp = e * 0.55f / (1.0f + total / 6.0f);
+        toLocal(b.at, l, ec.dir);
+        echoes.push_back(ec);
+        // Where the late tail comes from: what comes back after a bounce or
+        // more counts fully, first reflections half.
+        const audio::Gains g = audio::panGains(layout, ec.dir, 0.0f);
+        const float w = (i % kb == 0 ? 0.5f : 1.0f) * e;
+        for (int c = 0; c < audio::kSpeakers; ++c) late[c] += w * g[c] * g[c];
+    }
+    std::sort(echoes.begin(), echoes.end(), [](const Echo& a, const Echo& b) { return a.amp > b.amp; });
+    std::vector<Echo> chosen;
+    for (const Echo& ec : echoes) {
+        if (int(chosen.size()) >= audio::RoomParams::kTaps) break;
+        bool near = false;
+        for (Echo& c : chosen) {
+            if (std::fabs(c.delay - ec.delay) < 0.0007f) {
+                near = true;  // neighbouring rays on the same wall
+                break;
+            }
+        }
+        if (!near) chosen.push_back(ec);
+    }
+    std::sort(chosen.begin(), chosen.end(), [](const Echo& a, const Echo& b) { return a.delay < b.delay; });
+    for (int k = 0; k < audio::RoomParams::kTaps; ++k) {
+        if (k < int(chosen.size())) {
+            target.tapDelay[k] = chosen[size_t(k)].delay;
+            const audio::Gains g = audio::panGains(layout, chosen[size_t(k)].dir, 0.15f);
+            for (int c = 0; c < audio::kSpeakers; ++c) target.tapGain[k][c] = chosen[size_t(k)].amp * g[c];
+        } else {
+            target.tapDelay[k] = 0.05f + 0.02f * float(k);
+            target.tapGain[k] = audio::Gains{};
+        }
+    }
+    const int nSpk = layout == audio::Layout::Surround51 ? audio::kSpeakers : 2;
+    float lateSum = 0.0f;
+    for (int c = 0; c < nSpk; ++c) lateSum += late[c];
+    for (int c = 0; c < audio::kSpeakers; ++c) {
+        const float dirShare = lateSum > 1e-9f ? late[c] / lateSum : 1.0f / float(nSpk);
+        target.lateShare[c] = c < nSpk ? 0.6f * dirShare + 0.4f / float(nSpk) : 0.0f;
+    }
 
     audio::RoomParams& room = params_.room;
     const float k = roomInit_ ? 1.0f - std::exp(-dt / 0.3f) : 1.0f;
@@ -162,10 +298,9 @@ void Soundscape::updateRoom(const AudioView& view, const Listener& l, float dt) 
     room.damping += (target.damping - room.damping) * k;
     room.wet += (target.wet - room.wet) * k;
     room.openness += (target.openness - room.openness) * k;
-    room.tapDelayL = target.tapDelayL;
-    room.tapDelayR = target.tapDelayR;
-    room.tapGainL = target.tapGainL;
-    room.tapGainR = target.tapGainR;
+    for (int c = 0; c < audio::kSpeakers; ++c) room.lateShare[c] += (target.lateShare[c] - room.lateShare[c]) * k;
+    room.tapDelay = target.tapDelay;
+    room.tapGain = target.tapGain;
 }
 
 void Soundscape::updateBeds(const AudioView& view, const Listener& l, Tools& tools, float dt) {
@@ -173,37 +308,30 @@ void Soundscape::updateBeds(const AudioView& view, const Listener& l, Tools& too
     // Bed index for each emitter channel (same order).
     static const Bed kChannelBed[AudioEmitter::kChannels] = {Bed::WaterFlow, Bed::WaterFall, Bed::Lava,
                                                              Bed::Boil,      Bed::Vent,      Bed::Fire};
-    float eL[audio::kBeds] = {}, eR[audio::kBeds] = {}, eS[audio::kBeds] = {}, cut[audio::kBeds] = {},
-          wsum[audio::kBeds] = {}, inten[audio::kBeds] = {};
+    float eG[audio::kBeds][audio::kSpeakers] = {};
+    float eS[audio::kBeds] = {}, cut[audio::kBeds] = {}, wsum[audio::kBeds] = {}, inten[audio::kBeds] = {};
     emitters_ = int(view.emitters.size());
+    hidden_ = paths_ = turnSum_ = 0;
     for (const AudioEmitter& e : view.emitters) {
-        float pos[3] = {e.position[0] * vs, e.position[1] * vs, e.position[2] * vs};
-        float rel[3] = {pos[0] - l.position[0], pos[1] - l.position[1], pos[2] - l.position[2]};
-        const float d = std::sqrt(dot3(rel, rel));
-        float p = 0.0f;
-        bool behind = false;
-        if (d > 0.3f) {
-            for (float& v : rel) v /= d;
-            // Close sources spread over both ears.
-            p = dot3(rel, l.right) * std::min(1.0f, d / 3.0f);
-            behind = dot3(rel, l.forward) < -0.3f;
+        if (e.rock >= 1.0f) {
+            ++hidden_;
+            if (e.path.length > 0.0f) {
+                ++paths_;
+                turnSum_ += e.path.turns;
+            }
         }
-        float gl, gr;
-        pan(p, gl, gr);
-        const float rock = e.rock * vs;
-        const float occl = 1.0f / ((1.0f + rock / tuning.rockHalfM) * (1.0f + rock / tuning.rockHalfM));
-        const float g = 1.0f / (1.0f + d / tuning.referenceM);
-        const float cutoff = (300.0f + 17000.0f * std::pow(occl, 0.6f) / (1.0f + d / 40.0f)) * (behind ? 0.75f : 1.0f);
-        const float sendG = (0.15f + 0.85f * occl) / (1.0f + d / 10.0f);
+        const float pos[3] = {e.position[0] * vs, e.position[1] * vs, e.position[2] * vs};
+        const Placement p = placeAt(pos, l, e.rock * vs, &e.path, true);
+        const float g = 1.0f / (1.0f + p.distance / tuning.referenceM);
+        const float sendG = (0.15f + 0.85f * p.visible) / (1.0f + p.distance / 10.0f);
         for (int c = 0; c < AudioEmitter::kChannels; ++c) {
             if (e.amount[c] <= 0.0f) continue;
             const float loud = (1.0f - std::exp(-e.amount[c] / tuning.scale[c])) * tuning.level[c];
-            const float a = loud * g * occl;
+            const float a = loud * p.level;
             const int b = int(kChannelBed[c]);
-            eL[b] += a * a * gl * gl;
-            eR[b] += a * a * gr * gr;
+            for (int s = 0; s < audio::kSpeakers; ++s) eG[b][s] += loud * loud * p.gain[s] * p.gain[s];
             eS[b] += loud * loud * sendG * sendG;
-            cut[b] += cutoff * a * a;
+            cut[b] += p.cutoff * a * a;
             wsum[b] += a * a;
             inten[b] += loud * g;
         }
@@ -213,10 +341,11 @@ void Soundscape::updateBeds(const AudioView& view, const Listener& l, Tools& too
         audio::BedParams& bp = params_.beds[b];
         // Many sources add up, but a cave full of water should not deafen:
         // squash the total loudness of each bed toward 1.
-        const float total = std::sqrt(eL[b] + eR[b]);
+        float sum = 0.0f;
+        for (int s = 0; s < audio::kSpeakers; ++s) sum += eG[b][s];
+        const float total = std::sqrt(sum);
         const float squash = total > 1e-6f ? (total / std::sqrt(1.0f + total * total)) / total : 1.0f;
-        bp.gainL = std::sqrt(eL[b]) * squash;
-        bp.gainR = std::sqrt(eR[b]) * squash;
+        for (int s = 0; s < audio::kSpeakers; ++s) bp.gain[s] = std::sqrt(eG[b][s]) * squash;
         const float send = std::sqrt(eS[b]);
         bp.send = send / std::sqrt(1.0f + send * send) * 0.3f;
         bp.cutoff = wsum[b] > 1e-9f ? cut[b] / wsum[b] : 2000.0f;
@@ -225,7 +354,7 @@ void Soundscape::updateBeds(const AudioView& view, const Listener& l, Tools& too
     // The drill is in the player's hands.
     biteLevel_ *= std::exp(-dt / 0.12f);
     audio::BedParams& drill = params_.beds[int(Bed::Drill)];
-    drill.gainL = drill.gainR = 0.45f;
+    drill.gain = audio::centredGains(mixer_.layout(), 0.45f);
     drill.cutoff = 16000.0f;
     drill.send = 0.15f;
     drill.intensity = std::min(1.0f, biteLevel_);
@@ -250,7 +379,7 @@ void Soundscape::update(Engine& engine, Tools& tools, const Listener& l, float d
         case Tools::SoundEvent::Detonator: {
             audio::ShotParams s;
             s.kind = Shot::Detonator;
-            s.gainL = s.gainR = 0.5f;
+            s.gain = audio::centredGains(mixer_.layout(), 0.5f);
             s.send = 0.05f;
             mixer_.trigger(s);
             break;
@@ -274,7 +403,7 @@ void Soundscape::update(Engine& engine, Tools& tools, const Listener& l, float d
     if (sonarPing) {
         audio::ShotParams s;
         s.kind = Shot::Sonar;
-        s.gainL = s.gainR = 0.35f;
+        s.gain = audio::centredGains(mixer_.layout(), 0.35f);
         s.send = 0.9f;
         mixer_.trigger(s);
     }
@@ -320,22 +449,22 @@ void Soundscape::update(Engine& engine, Tools& tools, const Listener& l, float d
     for (size_t i = 0; i < pending_.size();) {
         Pending& p = pending_[i];
         float rock = -1.0f;
-        for (const auto& [id, r] : view.queries) {
-            if (id == p.id) rock = r * voxelSize_;
+        const AudioPath* path = nullptr;
+        for (const AudioQueryResult& q : view.queries) {
+            if (q.id == p.id) {
+                rock = q.rock * voxelSize_;
+                path = &q.path;
+            }
         }
         if (rock < 0.0f && ++p.frames < 6) {
             ++i;
             continue;
         }
-        audio::ShotParams s = place(p.shot.kind, p.position, l, p.base * p.shot.size, rock);
-        s.size = p.shot.size;
+        audio::ShotParams s = place(p.shot.kind, p.position, l, p.base * p.shot.size, rock, path);
         mixer_.trigger(s);
         if (p.deafens) {
-            float rel[3] = {p.position[0] - l.position[0], p.position[1] - l.position[1], p.position[2] - l.position[2]};
-            const float d = std::sqrt(dot3(rel, rel));
-            const float r = std::max(0.0f, rock);
-            const float occl = 1.0f / ((1.0f + r / tuning.rockHalfM) * (1.0f + r / tuning.rockHalfM));
-            const float amount = std::clamp((1.0f - d / tuning.deafenWithinM) * occl, 0.0f, 1.0f);
+            const Placement pl = placeAt(p.position, l, rock, path, false);
+            const float amount = std::clamp((1.0f - pl.distance / tuning.deafenWithinM) * pl.visible, 0.0f, 1.0f);
             if (amount > 0.05f) mixer_.deafen(amount);
         }
         pending_.erase(pending_.begin() + ptrdiff_t(i));
