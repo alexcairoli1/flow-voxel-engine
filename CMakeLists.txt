@@ -27,6 +27,8 @@ add_executable(fve
     src/soundscape.cpp
     src/crash_report.cpp
     src/physics.cpp
+    src/voxel_model.cpp
+    src/creatures.cpp
 )
 
 target_include_directories(fve PRIVATE src)
@@ -69,3 +71,6 @@ add_dependencies(fve fve_shaders)
 # copy the compiled shaders next to it.
 add_custom_command(TARGET fve POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/shaders" "$<TARGET_FILE_DIR:fve>/shaders")
+# Test voxel models (tools/make_test_models.py) next to the exe too.
+add_custom_command(TARGET fve POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets" "$<TARGET_FILE_DIR:fve>/assets")

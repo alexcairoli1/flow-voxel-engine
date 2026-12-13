@@ -27,10 +27,10 @@ layout(binding = 4, r32ui) uniform readonly uimage3D coarseOcc;
 layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
 layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
-layout(binding = 30, rgba16f) uniform image3D bounce0;
-layout(binding = 31, rgba16f) uniform readonly image3D bounce1;
-layout(binding = 32, rgba16f) uniform readonly image3D bounce2;
-layout(binding = 33, rgba16f) uniform readonly image3D bounce3;
+layout(binding = 31, rgba16f) uniform image3D bounce0;
+layout(binding = 32, rgba16f) uniform readonly image3D bounce1;
+layout(binding = 33, rgba16f) uniform readonly image3D bounce2;
+layout(binding = 34, rgba16f) uniform readonly image3D bounce3;
 
 const float RAY_RANGE = 320.0;  // voxels (64 m at 20 cm)
 const vec3 FIRE_GLOW = vec3(3.0, 1.2, 0.3) * 0.5;

@@ -14,7 +14,7 @@ layout(binding = 5, rgba16f) uniform writeonly image3D lightA;
 layout(binding = 6, rgba16f) uniform writeonly image3D lightB;
 layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
 // Level 0 of the bounce light cache (bounce.glsl): new ground starts with no samples.
-layout(binding = 30, rgba16f) uniform writeonly image3D bounce0;
+layout(binding = 31, rgba16f) uniform writeonly image3D bounce0;
 
 void main() {
     ivec3 c = ivec3(pc.camPos.xyz) / 4 + ivec3(gl_GlobalInvocationID);
