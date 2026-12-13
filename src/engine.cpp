@@ -42,7 +42,9 @@ enum Binding : uint32_t {
     BindSonarMap = 25,
     BindNearby = 26,
     BindSpotShadow = 27,
-    BindingCount = 28,
+    BindBrickNear = 28,
+    BindMarchStart = 29,
+    BindingCount = 30,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -61,6 +63,7 @@ const char* kShaderFiles[] = {
     "gas_seed.comp.spv",
     "nearby.comp.spv",          "spot_shadow.comp.spv",
     "plants.comp.spv",
+    "occupancy_near.comp.spv",  "march_pre.comp.spv",
 };
 constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
 
@@ -143,6 +146,8 @@ constexpr VkDeviceSize kProbeBytes = kProbeEmittersOffset + kAudioMaxEmitters * 
 constexpr uint32_t kReadbackBytes = kReadbackAudio + uint32_t(kProbeBytes);
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
+// Pixels per side of a march prepass block (KBLOCK in march.comp and march_pre.comp).
+constexpr uint32_t kMarchBlock = 8;
 // cave_gen.comp's workgroup: a 4 x 32 x 4 block of voxels.
 constexpr uint32_t kGenGroup[3] = {4, 32, 4};
 
@@ -213,7 +218,7 @@ Engine::~Engine() {
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
+                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_}) {
         gpu_.destroyImage(*img);
     }
     gpu_.destroyBuffer(gasChanged_);
@@ -235,7 +240,7 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
+          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -253,6 +258,7 @@ void Engine::createResources() {
     waterA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     waterB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, voxels, storage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     brickOcc_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, bricks, storage);
+    brickNear_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, bricks, storage);
     coarseOcc_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, coarse, storage);
     lightA_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, light,
                                storage | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -318,7 +324,7 @@ void Engine::createResources() {
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
         for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_}) {
+                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -347,11 +353,19 @@ void Engine::resizeOutput(uint32_t width, uint32_t height) {
     config_.renderHeight = height;
     output_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {width, height, 1},
                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    // The march prepass: one distance per corner of each kMarchBlock-pixel block.
+    gpu_.destroyImage(marchStart_);
+    marchStart_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT,
+                                   {groups(width, kMarchBlock) + 1, groups(height, kMarchBlock) + 1, 1},
+                                   VK_IMAGE_USAGE_STORAGE_BIT);
     // Keep the output in TRANSFER_SRC between frames; recordFrame moves it to GENERAL.
     gpu_.immediate([&](VkCommandBuffer cmd) {
         imageLayoutBarrier(cmd, output_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_ACCESS_TRANSFER_READ_BIT);
+        imageLayoutBarrier(cmd, marchStart_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     });
     if (descriptorSets_[0] != VK_NULL_HANDLE) {
         writeDescriptors();
@@ -390,7 +404,7 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 14 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16 * 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 2},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
@@ -470,6 +484,8 @@ void Engine::writeDescriptors() {
     storageImage(BindSonarMap, sonarMap_);
     storageBuffer(BindNearby, nearbyBuffer_);
     storageImage(BindSpotShadow, spotShadow_);
+    storageImage(BindBrickNear, brickNear_);
+    storageImage(BindMarchStart, marchStart_);
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSets_[0];
@@ -1389,7 +1405,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
     pc.misc[0] = uint32_t(std::max(0.0f, camera.sonarRange));
     pc.misc[1] = (camera.gasFog ? 1u : 0u) | (camera.sonarXray ? 2u : 0u) | (camera.horror ? 4u : 0u) |
-                 (camera.noDust ? 8u : 0u) | (camera.noMotes ? 16u : 0u);
+                 (camera.noDust ? 8u : 0u) | (camera.noMotes ? 16u : 0u) | (camera.prepass ? 32u : 0u);
     pc.dims[3] = int32_t(std::max(0.0f, camera.microRadius));
     for (int i = 0; i < 3; ++i) {
         pc.sonar[i] = camera.sonarOrigin[i];
@@ -1418,6 +1434,19 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             // Shadow maps for the spot lights, then the march.
             dispatch(cmd, SpotShadow, pc, kSpotShadowRes / 8, kSpotShadowRes / 8,
                      uint32_t(std::min<size_t>(spots_.size(), kMaxSpots)));
+            computeBarrier(cmd);
+        }
+        if (camera.prepass) {
+            // Where each block of rays can start (march_pre.comp): bricks near
+            // anything, then one brick walk per block corner.
+            dispatch(cmd, OccNear, pc, groups(uint32_t(dims_[0] / 8), 4), groups(uint32_t(dims_[1] / 8), 4),
+                     groups(uint32_t(dims_[2] / 8), 4));
+            computeBarrier(cmd);
+            PushConstants pre = pc;
+            pre.misc[2] = config_.renderWidth;
+            pre.misc[3] = config_.renderHeight;
+            dispatch(cmd, MarchPre, pre, groups(groups(config_.renderWidth, kMarchBlock) + 1, 8),
+                     groups(groups(config_.renderHeight, kMarchBlock) + 1, 8), 1);
             computeBarrier(cmd);
         }
         dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);

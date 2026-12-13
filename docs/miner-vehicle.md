@@ -32,6 +32,10 @@ and calls the vehicle again.
   7.5, swim 2.6, jump 6.2 m/s against gravity 20 m/s². In water deeper than
   40% of the body it is buoyant: sinks slowly, Space swims up, C dives. Lava
   slows to 40% (no damage yet).
+- **Eye height on foot**: the camera follows the feet through a critically
+  damped spring (`Avatar::placeCamera`, smoothing time 0.12 s, never more
+  than 0.45 m behind), so climbing or dropping a 20 cm step glides instead of
+  snapping up or down a whole voxel in one frame.
 - **Vehicle**: collision box 1.5 m square, 1.6 m tall, steps of 0.65 m.
   5 m/s top speed, 1.4 m/s while drilling, 2 m/s in reverse, steers at
   1.1 rad/s. Blocked by rock, the tracks slip and the speed drops.
