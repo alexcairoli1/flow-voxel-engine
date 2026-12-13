@@ -82,9 +82,10 @@ struct CameraState {
     // air that shows the lamp beams, drifting motes (see march.comp).
     bool horror;
     bool noDust = false, noMotes = false;  // leave parts of it out, for measuring
-    // Start camera rays where a low-res brick walk says nothing is nearer
+    // Start camera rays where a low-res walk says nothing is nearer
     // (march_pre.comp). The image is the same either way; F6 toggles it.
-    bool prepass = true;
+    // Off by default: on the RTX 3070 it cost more than it saved.
+    bool prepass = false;
     // Bounce light (shaders/bounce.glsl): a hierarchical irradiance cache
     // that carries lava, beacon and sky light across big caverns, bouncing
     // off the rock. F8 toggles it.
