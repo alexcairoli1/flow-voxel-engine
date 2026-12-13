@@ -5,9 +5,14 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// Steps of starting up, reported to EngineConfig::onLoadProgress for the
+// loading screen.
+enum class LoadStep { Memory, Shaders, World };
 
 struct EngineConfig {
     float voxelSize = 0.2f;   // metres per voxel
@@ -54,6 +59,10 @@ struct EngineConfig {
     int plantSpeed = 1;
     float lightDecay = 0.996f;
     float exposure = 1.2f;
+    // Called while the engine starts up and while generateWorld runs, on the
+    // thread that called them: step, done, total. The loading screen draws a
+    // frame from here, so the window never sits black. May be empty.
+    std::function<void(LoadStep, int, int)> onLoadProgress;
 };
 
 // Every position the engine takes or gives is in world voxels (metres divided
@@ -249,6 +258,8 @@ public:
     // Fills the whole window: generated, with the chunks the world keeps
     // (changed by the player or the flows) put back.
     void generateWorld();
+    // Replaces EngineConfig::onLoadProgress (empty: no more reports).
+    void setLoadProgress(std::function<void(LoadStep, int, int)> fn) { config_.onLoadProgress = std::move(fn); }
     // World voxel at the window's corner.
     const int* windowOrigin() const { return origin_; }
 

@@ -4,6 +4,10 @@
 #include "profile.h"
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -199,7 +203,9 @@ Engine::Engine(Gpu& gpu, const EngineConfig& config) : gpu_(gpu), config_(config
                        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
                        "gas volume (rgba8 storage + linear filtering)");
 
+    if (config_.onLoadProgress) config_.onLoadProgress(LoadStep::Memory, 0, 1);
     createResources();
+    if (config_.onLoadProgress) config_.onLoadProgress(LoadStep::Memory, 1, 1);
     createPipelines();
     writeDescriptors();
 }
@@ -422,17 +428,54 @@ void Engine::createPipelines() {
     allocInfo.pSetLayouts = layouts;
     VK_CHECK(vkAllocateDescriptorSets(dev, &allocInfo, descriptorSets_));
 
-    for (int pass = 0; pass < PassCount; ++pass) {
-        VkShaderModule module = gpu_.loadShader(config_.shaderDir + "/" + kShaderFiles[pass]);
-        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        info.stage.module = module;
-        info.stage.pName = "main";
-        info.layout = pipelineLayout_;
-        VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &info, nullptr, &pipelines_[pass]));
-        vkDestroyShaderModule(dev, module, nullptr);
+    // Compile the passes on worker threads (the driver's compile is most of
+    // a cold start) while this thread reports progress, so the loading
+    // screen keeps moving.
+    std::atomic<int> nextPass{0}, donePasses{0};
+    std::atomic<bool> stop{false};
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    auto worker = [&]() {
+        for (int pass = nextPass++; pass < PassCount && !stop; pass = nextPass++) {
+            try {
+                VkShaderModule module = gpu_.loadShader(config_.shaderDir + "/" + kShaderFiles[pass]);
+                VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                info.stage.module = module;
+                info.stage.pName = "main";
+                info.layout = pipelineLayout_;
+                const VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &info, nullptr, &pipelines_[pass]);
+                vkDestroyShaderModule(dev, module, nullptr);
+                VK_CHECK(r);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(errorMutex);
+                if (!error) error = std::current_exception();
+                stop = true;
+            }
+            ++donePasses;
+        }
+    };
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < threads; ++i) pool.emplace_back(worker);
+    try {
+        while (true) {
+            const int done = std::min<int>(donePasses, PassCount);
+            // Every few milliseconds, not only when a pass is done: the
+            // loading screen's video plays on while one long pass compiles.
+            if (config_.onLoadProgress) config_.onLoadProgress(LoadStep::Shaders, done, PassCount);
+            if (done >= PassCount || stop) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.onLoadProgress ? 8 : 1));
+        }
+    } catch (...) {
+        // The window was closed while loading: let the workers finish first.
+        stop = true;
+        for (std::thread& t : pool) t.join();
+        throw;
     }
+    for (std::thread& t : pool) t.join();
+    if (error) std::rethrow_exception(error);
 }
 
 void Engine::writeDescriptors() {
@@ -930,12 +973,15 @@ void Engine::generateWorld() {
             pending_.push_back(b);
         }
     }
+    const int totalBoxes = int(pending_.size());
+    if (config_.onLoadProgress) config_.onLoadProgress(LoadStep::World, 0, totalBoxes);
     while (!pending_.empty()) {
         gpu_.immediate([&](VkCommandBuffer cmd) {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0,
                                     nullptr);
             generatePending(cmd, 0, true);
         });
+        if (config_.onLoadProgress) config_.onLoadProgress(LoadStep::World, totalBoxes - int(pending_.size()), totalBoxes);
     }
     lightJobs_.clear();
     parity_ = 0;

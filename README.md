@@ -24,6 +24,8 @@ First map: `fve --world sinkhole` is the jungle sinkhole, a sunlit garden at the
 
 March prepass: rays at the corners of each 8x8 pixel block find how far the view is open, and every pixel's ray starts there; the image is unchanged (F6 or `--no-prepass` to compare). On foot, the eye height glides over voxel steps. See [docs/march-prepass.md](docs/march-prepass.md).
 
+Loading screen: the window opens straight onto a looping flyover of the sinkhole (rendered by the engine itself) with a progress bar, what is loading now (memory, shaders, world, light) and a tip, then fades into the game once the light has settled. See [docs/loading-screen.md](docs/loading-screen.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)
