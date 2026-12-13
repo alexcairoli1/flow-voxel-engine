@@ -167,12 +167,9 @@ void printUsage() {
         "  --model-check PATH  load a model, print its parts and bones, check it saves and loads as .fvm, exit\n"
         "  --model-save PATH   with --model-check: also save the model as .fvm\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
-        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off),
-"
-        "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you,
-"
-        "          K place a test model (miner, hound, fungus in turn) in front of you
-"
+        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off),\n"
+        "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you,\n"
+        "          K place a test model (miner, hound, fungus in turn) in front of you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
         "          M micro-voxels on/off, G gas fog on/off, F3 horror lighting on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
