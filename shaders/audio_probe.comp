@@ -35,7 +35,7 @@ layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
 layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
 layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
 layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
-layout(binding = 28, r32f) uniform coherent image3D soundField;
+layout(binding = 30, r32f) uniform coherent image3D soundField;
 
 struct AudioEmitter {
     vec4 pos;    // xyz: voxels; w: matter between it and the listener (voxels of rock)
