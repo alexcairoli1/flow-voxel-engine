@@ -17,6 +17,7 @@
 #include "crash_report.h"
 #include "engine.h"
 #include "frame_timer.h"
+#include "creatures.h"
 #include "physics.h"
 #include "gpu.h"
 #include "profile.h"
@@ -88,6 +89,16 @@ struct Options {
     int snapEvery = 0;            // headless: also save every Nth frame
     std::string audioWav;         // headless: write the sound to this .wav
     bool mute = false;
+    // Voxel models to place: path, and where (metres) and facing (degrees) if given.
+    struct ModelSpawn {
+        std::string path;
+        bool placed = false;
+        float at[4] = {};  // x, y, z, yaw
+    };
+    std::vector<ModelSpawn> models;
+    bool creatures = false;      // place the bundled test models in front of the camera
+    std::string modelCheck;      // load a model, print it, check the .fvm round trip, exit
+    std::string modelSave;       // with --model-check: also save it as .fvm here
 };
 
 void printUsage() {
@@ -148,9 +159,15 @@ void printUsage() {
         "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge or beacon,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
+        "  --model PATH[@x,y,z[,yaw]]   place a voxel model (.vox from MagicaVoxel, or .fvm) at x,y,z metres\n"
+        "                      facing yaw degrees; without a place, in front of the camera (repeatable)\n"
+        "  --creatures         place the test models (miner, hound, glowing fungus) in front of the camera\n"
+        "  --model-check PATH  load a model, print its parts and bones, check it saves and loads as .fvm, exit\n"
+        "  --model-save PATH   with --model-check: also save the model as .fvm\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
         "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height),\n"
-        "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you\n"
+        "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you,\n"
+        "          K place a test model (miner, hound, fungus in turn) in front of you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
         "          M micro-voxels on/off, G gas fog on/off, F3 horror lighting on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
@@ -317,6 +334,32 @@ Options parseOptions(int argc, char** argv) {
             ev.kind = ScriptEvent::Detonate;
             ev.frame = std::atoi(next());
             o.script.push_back(ev);
+        } else if (a == "--model") {
+            Options::ModelSpawn m;
+            std::string v = next();
+            const size_t at = v.rfind('@');
+            if (at != std::string::npos) {
+                float c[5] = {0, 0, 0, 0, 0};
+                std::string place = v.substr(at + 1);
+                const int commas = int(std::count(place.begin(), place.end(), ','));
+                if (commas == 2) place += ",0";
+                place += ",0";
+                if (!parseCamera(place, c)) {
+                    std::fprintf(stderr, "--model: expected PATH@x,y,z[,yaw]\n");
+                    std::exit(2);
+                }
+                m.placed = true;
+                for (int k = 0; k < 4; ++k) m.at[k] = c[k];
+                v = v.substr(0, at);
+            }
+            m.path = v;
+            o.models.push_back(m);
+        } else if (a == "--creatures") {
+            o.creatures = true;
+        } else if (a == "--model-check") {
+            o.modelCheck = next();
+        } else if (a == "--model-save") {
+            o.modelSave = next();
         } else if (a == "--help" || a == "-h") {
             printUsage();
             std::exit(0);
@@ -542,6 +585,82 @@ std::string shaderDirectory() {
     return std::string(base != nullptr ? base : "./") + "shaders";
 }
 
+std::string assetDirectory() {
+    const char* base = SDL_GetBasePath();
+    return std::string(base != nullptr ? base : "./") + "assets";
+}
+
+const char* const kTestModels[] = {"miner.fvm", "hound.fvm", "fungus.fvm"};
+
+// Loads the models asked for on the command line and places them; models
+// without a place go in a row in front of the camera.
+void placeModels(Creatures& creatures, Engine& engine, const Options& o, const FlyCamera& cam) {
+    std::vector<Options::ModelSpawn> list = o.models;
+    if (o.creatures) {
+        for (const char* name : kTestModels) list.push_back({assetDirectory() + "/models/" + name, false, {}});
+    }
+    int row = 0;
+    for (const Options::ModelSpawn& m : list) {
+        std::string error;
+        const int id = creatures.load(engine, m.path, error);
+        if (id < 0) {
+            std::fprintf(stderr, "Model %s: %s\n", m.path.c_str(), error.c_str());
+            continue;
+        }
+        const VoxelModel& vm = creatures.model(id);
+        std::printf("Model %s: %zu parts, %zu voxels\n", vm.name.c_str(), vm.parts.size(), vm.solidCount());
+        if (m.placed) {
+            creatures.spawn(id, m.at, m.at[3] * 3.14159265f / 180.0f);
+            continue;
+        }
+        // In a row 3 m ahead, 1.6 m apart, facing the camera.
+        const float side = (float(row) - float(list.size() - 1) * 0.5f) * 1.6f;
+        const float fx = std::sin(cam.yaw), fz = std::cos(cam.yaw);
+        const float at[3] = {cam.x + fx * 3.0f + fz * side, cam.y - 1.65f, cam.z + fz * 3.0f - fx * side};
+        creatures.spawn(id, at, cam.yaw + 3.14159265f);
+        ++row;
+    }
+}
+
+// --model-check: load, print, save as .fvm and load again, compare.
+int checkModel(const Options& o) {
+    VoxelModel m;
+    std::string error;
+    if (!loadModel(o.modelCheck, m, error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
+    float lo[3], hi[3];
+    m.bounds(lo, hi);
+    std::printf("%s: %zu parts, %zu voxels, %.2f x %.2f x %.2f m (%.1f cm voxels)%s\n", m.name.c_str(), m.parts.size(),
+                m.solidCount(), (hi[0] - lo[0]) * m.voxelMetres, (hi[1] - lo[1]) * m.voxelMetres,
+                (hi[2] - lo[2]) * m.voxelMetres, m.voxelMetres * 100.0f, m.fourLegged() ? ", four-legged" : "");
+    for (const ModelPart& p : m.parts) {
+        std::printf("  %-14s parent %-14s size %3d %3d %3d  pivot %6.1f %6.1f %6.1f  %zu voxels\n", p.name.c_str(),
+                    p.parent >= 0 ? m.parts[size_t(p.parent)].name.c_str() : "-", p.size[0], p.size[1], p.size[2],
+                    p.pivot[0], p.pivot[1], p.pivot[2], p.solidCount());
+    }
+    const std::string out = o.modelSave.empty() ? o.modelCheck + ".check.fvm" : o.modelSave;
+    VoxelModel back;
+    if (!saveFvm(out, m, error) || !loadFvm(out, back, error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
+    bool same = back.parts.size() == m.parts.size() && back.name == m.name && back.voxelMetres == m.voxelMetres;
+    for (size_t i = 0; same && i < m.parts.size(); ++i) {
+        const ModelPart &a = m.parts[i], &b = back.parts[i];
+        same = a.name == b.name && a.parent == b.parent && a.voxels == b.voxels &&
+               std::equal(a.size, a.size + 3, b.size) && std::equal(a.origin, a.origin + 3, b.origin) &&
+               std::equal(a.pivot, a.pivot + 3, b.pivot);
+    }
+    for (int i = 0; same && i < 256; ++i) {
+        same = m.palette[size_t(i)].r == back.palette[size_t(i)].r && m.palette[size_t(i)].emissive == back.palette[size_t(i)].emissive;
+    }
+    if (o.modelSave.empty()) std::remove(out.c_str());
+    std::printf(".fvm round trip: %s\n", same ? "same" : "DIFFERENT");
+    return same ? 0 : 1;
+}
+
 void printWorld(const Gpu& gpu, const Engine& engine, const Options& o) {
     std::printf("GPU: %s\n", gpu.deviceName());
     std::printf("Window: %d x %d x %d voxels (%.0f cm, %.0f x %.0f x %.0f m), %.1f M voxels, %.0f MB of GPU volumes\n",
@@ -710,6 +829,8 @@ int runHeadless(const Options& o) {
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
+    Creatures creatures;
+    placeModels(creatures, engine, o, cam);
     Avatar avatar;
     if (o.startDriving) {
         avatar.bringVehicle(cam, 0.0f);
@@ -846,6 +967,8 @@ int runHeadless(const Options& o) {
             avatar.nearbyCentre(cam, vs, centre);
             engine.setNearbyCentre(centre);
             engine.setVehicle(avatar.view(vs, true));
+            const float camPos[3] = {cam.x, cam.y, cam.z};
+            creatures.update(engine, dt, time, camPos);
             if (avatar.mode != Avatar::Mode::Fly && frame % 30 == 0) {
                 const Body& b = avatar.mode == Avatar::Mode::Drive ? avatar.vehicle.body : avatar.player;
                 std::printf("frame %4d | %s at %.2f %.2f %.2f m  %s%s%s\n", frame,
@@ -1207,6 +1330,10 @@ int runWindowed(const Options& o) {
     // collision box around the player has arrived.
     Avatar avatar;
     avatar.startWalking(cam);
+    Creatures creatures;
+    placeModels(creatures, *engine, o, cam);
+    int nextTestModel = 0;
+    bool placeModelPressed = false;
     bool placeVehicle = true;
     bool enterPressed = false, bringPressed = false, flyPressed = false;
     float drillAim = 0.0f;  // mouse Y while driving, radians
@@ -1278,6 +1405,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_F9) loadRequested = true;
                 if (e.key.key == SDLK_E) enterPressed = true;
                 if (e.key.key == SDLK_V) bringPressed = true;
+                if (e.key.key == SDLK_K) placeModelPressed = true;
                 if (e.key.key == SDLK_F) flyPressed = true;
                 if (e.key.key == SDLK_F1) {
                     showStats = !showStats;
@@ -1368,6 +1496,26 @@ int runWindowed(const Options& o) {
             avatar.nearbyCentre(cam, vs, centre);
             engine->setNearbyCentre(centre);
             engine->setVehicle(avatar.view(vs, true));
+            if (placeModelPressed) {
+                // The test models in turn, 2.5 m ahead, facing the player.
+                placeModelPressed = false;
+                const std::string name = kTestModels[nextTestModel % 3];
+                int id = -1;
+                for (int i = 0; i < creatures.modelCount(); ++i) {
+                    if (creatures.model(i).name + ".fvm" == name) id = i;
+                }
+                std::string error;
+                if (id < 0) id = creatures.load(*engine, assetDirectory() + "/models/" + name, error);
+                if (id >= 0) {
+                    const float at[3] = {cam.x + std::sin(cam.yaw) * 2.5f, cam.y - 1.65f, cam.z + std::cos(cam.yaw) * 2.5f};
+                    creatures.spawn(id, at, cam.yaw + 3.14159265f);
+                    ++nextTestModel;
+                } else {
+                    std::fprintf(stderr, "%s\n", error.c_str());
+                }
+            }
+            const float camPos[3] = {cam.x, cam.y, cam.z};
+            creatures.update(*engine, float(dt), float(double(now - start) / double(freq)), camPos);
         }
         if (fx.sonarRadius > 0.0f) {
             fx.sonarRadius += kSonarSpeed * float(dt);
@@ -1580,6 +1728,7 @@ int runWindowed(const Options& o) {
 int main(int argc, char** argv) {
     installCrashReporter();
     const Options options = parseOptions(argc, argv);
+    if (!options.modelCheck.empty()) return checkModel(options);
     if (!SDL_Init(options.headless ? 0 : SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;

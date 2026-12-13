@@ -22,6 +22,8 @@ Miner and drill vehicle: you start on foot with physics (walking, jumping, swimm
 
 First map: `fve --world sinkhole` is the jungle sinkhole, a sunlit garden at the bottom of a 64 m hole with a waterfall, then drowned galleries, dry caves and halls, a hot zone and a lava floor to dig down through, inside an unbreakable granite edge. The window now also moves up and down, so the world can be deeper than the window. See [docs/first-map.md](docs/first-map.md).
 
+Voxel models: characters, creatures and props made of voxels on bones, from MagicaVoxel `.vox` files or the engine's own `.fvm`, walking with a procedural gait. `fve --creatures` (or K in game) places a test miner, hound and glowing fungus. See [docs/voxel-models.md](docs/voxel-models.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)
