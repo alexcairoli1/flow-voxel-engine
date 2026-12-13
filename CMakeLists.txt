@@ -62,6 +62,18 @@ foreach(SHADER ${SHADER_SOURCES})
         VERBATIM)
     list(APPEND SHADER_OUTPUTS ${OUT})
 endforeach()
+# The ray march's A/B variant (F4 flips between the two): the same source with
+# AB_B defined; see the top of shaders/march.comp.
+set(MARCH_B_OUT "${CMAKE_BINARY_DIR}/shaders/march_b.comp.spv")
+add_custom_command(
+    OUTPUT ${MARCH_B_OUT}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
+    COMMAND ${GLSLC} -O --target-env=vulkan1.3 -DAB_B -I "${CMAKE_SOURCE_DIR}/shaders"
+            "${CMAKE_SOURCE_DIR}/shaders/march.comp" -o ${MARCH_B_OUT}
+    DEPENDS "${CMAKE_SOURCE_DIR}/shaders/march.comp" ${SHADER_INCLUDES}
+    COMMENT "Compiling shader march.comp (A/B variant B)"
+    VERBATIM)
+list(APPEND SHADER_OUTPUTS ${MARCH_B_OUT})
 add_custom_target(fve_shaders DEPENDS ${SHADER_OUTPUTS})
 add_dependencies(fve fve_shaders)
 

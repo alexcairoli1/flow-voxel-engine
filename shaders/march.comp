@@ -4,6 +4,16 @@
 #include "noise.glsl"
 #include "edits.glsl"
 #include "spots.glsl"
+#include "sun.glsl"
+
+// A/B testing (F4 in the window, --ab b headless): march.comp is built twice,
+// and march_b.comp.spv has AB_B defined. Wrap a change in #ifndef AB_B (or
+// put the old code under #ifdef AB_B) and F4 flips between the two builds
+// live, so their frame times can be compared on the same view. For now B
+// leaves out the traced shadows (beacons and sun), so A vs B is their cost.
+#ifndef AB_B
+#define TRACED_SHADOWS 1
+#endif
 
 // Primary visibility by hierarchical ray marching, one invocation per pixel.
 // Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
@@ -11,6 +21,12 @@
 // Lava (and the player's blue beacons) light the world through the light
 // volume; the helmet lamp and the vehicle's headlights are spot lights with
 // shadow maps (spots.glsl, spot_shadow.comp).
+// Traced shadows (TRACED_SHADOWS): the light volume is soft and coarse (one
+// cell per 80 cm), so on its own a beacon's light has no shadows and seeps
+// through thin rock. Where a surface gets beacon light, rays to the nearest
+// beacons (beacon_list.comp) find which are blocked, and their share of the
+// volume's light is taken away. In the sinkhole a ray toward the sun gives
+// hard sunlight and shadows, and shafts of sun show in the haze.
 //
 // Horror lighting (pc.misc.y bit 2): the light volume's glow is steepened so
 // lava lights the rock near it and the rest of a cave falls to black, and the
@@ -51,6 +67,7 @@ layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 25, r8ui) uniform readonly uimage3D sonarMap;
 layout(binding = 27, r32f) uniform readonly image2D spotShadow;
+layout(binding = 28, r32f) uniform readonly image2D sunShadow;
 
 const int MAX_STEPS = 768;
 const uint WATER_VISIBLE = 24u;
@@ -185,6 +202,8 @@ vec2 boxIntersect(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
     vec3 tFar = max(t0, t1);
     return vec2(max(max(tNear.x, tNear.y), tNear.z), min(min(tFar.x, tFar.y), tFar.z));
 }
+
+#include "shadow_ray.glsl"
 
 // Walks the ray from tStart to the first solid voxel, gathering water on the
 // way (water already in hit is kept). rd must have gone through safeDirection.
@@ -451,6 +470,106 @@ vec3 spotScatter(vec3 pos, vec3 rd) {
     return sum;
 }
 
+#ifdef TRACED_SHADOWS
+// --- Traced shadows -------------------------------------------------------------
+// Beacons: the light volume holds lava, beacon and (in the sinkhole) sky
+// light added up. Their hues are far enough apart to split a sample back into
+// the three (inverse of the matrix whose columns are the LAVA_LIGHT,
+// BEACON_LIGHT and SKY_LIGHT hues); this is the beacon row.
+const vec3 BEACON_HUE = vec3(0.10, 0.42, 1.0);  // BEACON_LIGHT / 5
+float beaconAmount(vec3 l) { return max(dot(l, vec3(0.79655401, -2.88933068, 2.13386349)), 0.0); }
+// Share of a blocked beacon's light that stays, as if bounced off the rock.
+const float BEACON_FILL = 0.12;
+
+// The light volume's raw sample at a surface (pos just off it, normal n)
+// with the beacon light that rock blocks taken out. Each listed beacon is
+// weighted by distance and how the surface faces it; the two that matter
+// most here get a shadow ray, the rest count as unblocked.
+vec3 beaconShadowedLight(vec3 raw, vec3 pos, vec3 n) {
+    float a = beaconAmount(raw);
+    uint count = min(beaconInfo.x, MAX_BEACONS);
+    if (a < 0.003 || count == 0u) return raw;
+    float vs = pc.params.y;
+    float wSum = 0.0, lit = 0.0;
+    float w0 = 0.0, w1 = 0.0;
+    vec4 b0 = vec4(0.0), b1 = vec4(0.0);  // xyz direction, w distance (voxels)
+    for (uint i = 0u; i < count; ++i) {
+        vec3 l = beacons[i].xyz - pos;
+        float dist = max(length(l), 1e-3);
+        float m = dist * vs;
+        float w = (1.0 - smoothstep(BEACON_LIST_M * 0.75, BEACON_LIST_M, m)) / (1.0 + 0.16 * m * m);
+        vec3 d = l / dist;
+        // Gentle facing term: the volume's light already wraps, and low
+        // posts light the floor around them at a grazing angle.
+        float wf = w * clamp(0.75 + 0.5 * dot(n, d), 0.25, 1.25);
+        wSum += w;
+        lit += wf;
+        if (wf > w0) {
+            w1 = w0;
+            b1 = b0;
+            w0 = wf;
+            b0 = vec4(d, dist);
+        } else if (wf > w1) {
+            w1 = wf;
+            b1 = vec4(d, dist);
+        }
+    }
+    if (wSum < 1e-5) return raw;
+    float exitT;
+    // The ray stops short of the beacon's post (up to 3 voxels long, b is its middle).
+    if (w0 > 0.0 && b0.w > 2.5 && shadowRayDistance(pos, b0.xyz, 1.0, b0.w - 2.0, 160, exitT) < b0.w - 2.0) lit -= w0;
+    if (w1 > 0.0 && b1.w > 2.5 && shadowRayDistance(pos, b1.xyz, 1.0, b1.w - 2.0, 160, exitT) < b1.w - 2.0) lit -= w1;
+    float keep = BEACON_FILL + (1.0 - BEACON_FILL) * clamp(lit / wSum, 0.0, 1.25);
+    vec3 part = min(a * BEACON_HUE, raw);
+    return max(raw + part * (keep - 1.0), vec3(0.0));
+}
+
+// Whether sunlight reaches pos (window voxels, just off a surface with
+// normal n): a ray toward the sun through the window, then, where it leaves
+// the window, the hole's shape (as skyLight knows it) up to the jungle.
+float sunVisibility(vec3 pos, vec3 n) {
+    if (!sinkholeWorld() || dot(n, SUN_DIR) <= 0.0) return 0.0;
+    float vs = pc.params.y;
+    if (skMap(worldPos(pos) * vs).z < SK_FLOOR - 6.0) return 0.0;
+    // Nothing stands higher than the jungle's trees: past them the sun is clear.
+    float tClear = max((SUN_CLEAR_Y / vs - float(win.origin.y) - pos.y) / SUN_DIR.y, 0.0);
+    float exitT;
+    float d = shadowRayDistance(pos, SUN_DIR, 1.0, tClear, 384, exitT);
+    if (d < tClear || exitT < 0.0) return 0.0;
+    return exitT > 1e29 || sunOpenAbove(worldPos(pos + SUN_DIR * exitT) * vs) ? 1.0 : 0.0;
+}
+
+// Whether sunlight reaches a point in the air (window voxels), from the sun
+// shadow map. Off the map: no.
+float sunMapLit(vec3 p) {
+    vec3 q = worldPos(p) * pc.params.y - sunMapCentre();
+    vec2 uv = vec2(dot(q, SUN_RIGHT), dot(q, SUN_UP)) / SUN_MAP_HALF_M * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return 0.0;
+    float sHit = imageLoad(sunShadow, ivec2(uv * float(SUN_MAP_RES))).r;
+    return dot(q, SUN_DIR) > sHit + 0.3 ? 1.0 : 0.0;
+}
+#endif
+
+// Light on a lit (not glowing) surface from the light volume and the sun:
+// the volume's glow (with blocked beacon light taken out) through
+// caveLight, plus direct sunlight.
+vec3 volumeLight(vec3 raw, vec3 pos, vec3 n, float sunShare) {
+#ifdef TRACED_SHADOWS
+    vec3 p = pos + n * 0.05;
+    vec3 r = beaconShadowedLight(raw, p, n);
+    if (sinkholeWorld()) {
+        // The sky row of the same split as beaconAmount.
+        float sky = max(dot(r, vec3(-0.97680583, 3.2935719, -1.28561962)), 0.0);
+        r -= min(vec3(0.80, 0.90, 0.92) * sky, r) * (1.0 - SKY_KEEP);
+    }
+    vec3 l = caveLight(r);
+    if (sinkholeWorld()) l += SUN_LIGHT * (sunShare * max(dot(n, SUN_DIR), 0.0) * sunVisibility(p, n));
+    return l;
+#else
+    return caveLight(raw);
+#endif
+}
+
 uint waterAt(ivec3 v) {
     return (inVolume(v) && imageLoad(materialImg, pV(v)).r == MAT_AIR) ? imageLoad(waterA, pV(v)).r : 0u;
 }
@@ -564,6 +683,59 @@ void applyDust(ivec2 pixel, ivec2 size, vec3 ro, float distT, float time, inout 
     }
     colour += sum;
 }
+
+#ifdef TRACED_SHADOWS
+// Shafts of sun in the sinkhole's haze. Like the dust, each 2x2 quad shares
+// one ray (24 samples, 6 per invocation, closer together near the camera,
+// out to SHAFT_RANGE_M); where the sun shadow map (sun_shadow.comp) says a
+// sample is in sunlight, the haze there scatters it toward the camera.
+const float SHAFT_RANGE_M = 90.0;
+const float SHAFT_DENSITY = 0.012;  // per metre
+
+// Called by every invocation of the workgroup (it has barriers).
+void applySunShafts(ivec2 pixel, ivec2 size, vec3 ro, float distT, inout vec3 colour) {
+    uint li = gl_LocalInvocationIndex;
+    uvec2 lp = gl_LocalInvocationID.xy;
+    uint q0 = (lp.x & ~1u) + 8u * (lp.y & ~1u);
+    uint lane = (lp.x & 1u) + 2u * (lp.y & 1u);
+    float vs = pc.params.y;
+    float tEnd = SHAFT_RANGE_M / vs;
+
+    vec2 centre = vec2(pixel & ~1) + 1.0;
+    vec2 ndc = centre / vec2(size) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * pc.camFwd.w * pc.camRight.w +
+                        pc.camUp.xyz * ndc.y * pc.camFwd.w);
+    float jitter = pixelJitter(pixel >> 1);
+    // Forward scattering: the haze glows toward the sun.
+    const float g = 0.45;
+    float c = dot(rd, SUN_DIR);
+    float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5) * 0.25;
+    vec3 acc = vec3(0.0);
+    const int N = 6;
+    for (int i = 0; i < N; ++i) {
+        float u = (float(lane) + (float(i) + jitter) / float(N)) / 4.0;
+        float t = tEnd * u * u;
+        float dtM = tEnd * vs * 2.0 * u / float(4 * N);
+        vec3 p = ro + rd * t;
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(pc.dims.xyz)))) continue;
+        vec3 m = worldPos(p) * vs;
+        // Only in the open hole, not in the caves around it or the sky above.
+        if (m.y > SK_SURF_Y + 1.0 || skyLight(m).g <= 0.0) continue;
+        acc += SHAFT_DENSITY * dtM * sunMapLit(p) * phase * SUN_LIGHT;
+    }
+    dustPart[li] = vec4(acc, 0.0);
+    barrier();
+    float uMe = sqrt(clamp(distT / tEnd, 0.0, 1.0));
+    vec3 sum = vec3(0.0);
+    for (uint k = 0u; k < 4u; ++k) {
+        float share = clamp(uMe * 4.0 - float(k), 0.0, 1.0);
+        sum += dustPart[q0 + (k & 1u) + 8u * (k >> 1u)].rgb * share;
+    }
+    barrier();  // dustPart is shared with the dust
+    colour += sum;
+}
+#endif
 
 // Dust motes drifting through the light: a few specks per cubic metre near
 // the camera (out to MOTE_RANGE_M), each a tiny bright point lit by the spots
@@ -1075,7 +1247,6 @@ void main() {
         }
         vec3 rawLight = sampleLightRaw(pos, hit.normal);
         temperature = 1.0 - exp(-lightHeat(rawLight) * 2.0);
-        vec3 lavaLight = caveLight(rawLight);
         if (isHot(hit.material)) {
             vec3 e = detail > 0.0 ? mix(lavaEmission(lookVoxel, time), lavaEmission(cell, time), detail)
                                   : lavaEmission(lookVoxel, time);
@@ -1086,7 +1257,8 @@ void main() {
             temperature = 0.3;
         } else {
             vec3 albedo = materialColour(hit.material, lookVoxel) * cellTint;
-            vec3 light = lavaLight + spotLights(pos + hit.normal * 0.05, hit.normal) + ambientFloor();
+            vec3 light = volumeLight(rawLight, pos, hit.normal, 1.0) + spotLights(pos + hit.normal * 0.05, hit.normal) +
+                         ambientFloor();
             colour = albedo * light * groove * cavity;
             // Plants' glow shows in the dark (in daylight it read as noise).
             float glowShows = sinkholeWorld() ? 1.0 - smoothstep(0.01, 0.08, dot(light, vec3(0.33))) : 1.0;
@@ -1096,7 +1268,8 @@ void main() {
 
     if (hit.water) {
         vec3 wpos = ro + rd * hit.waterT;
-        vec3 light = sampleLight(wpos, hit.waterNormal) + spotLights(wpos, hit.waterNormal) + ambientFloor();
+        vec3 light = volumeLight(sampleLightRaw(wpos, hit.waterNormal), wpos, hit.waterNormal, 0.35) +
+                     spotLights(wpos, hit.waterNormal) + ambientFloor();
         float depth = hit.waterDepth * pc.params.y;
         vec3 absorb = exp(-vec3(0.45, 0.12, 0.08) * depth * 5.0);
         float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, hit.waterNormal), 0.0), 5.0);
@@ -1145,6 +1318,9 @@ void main() {
     }
     // In the sinkhole's daylight the dust and motes would read as snow.
     bool daylit = daylight > 0.0;
+#ifdef TRACED_SHADOWS
+    if (daylit) applySunShafts(pixel, size, ro, distT, colour);
+#endif
     if (horror() && !daylit) {
         // Bits 3 and 4 leave out the dust and the motes (for measuring).
         if ((pc.misc.y & 8u) == 0u) applyDust(pixel, size, ro, distT, time, colour);

@@ -82,6 +82,9 @@ struct CameraState {
     // air that shows the lamp beams, drifting motes (see march.comp).
     bool horror;
     bool noDust = false, noMotes = false;  // leave parts of it out, for measuring
+    // A/B testing: draw with march.comp's variant B (built with AB_B defined;
+    // for now the march without traced shadows), to compare frame times.
+    bool abVariantB = false;
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
@@ -360,6 +363,9 @@ private:
         NearbyCopy,
         SpotShadow,
         Plants,
+        BeaconList,
+        MarchB,
+        SunShadow,
         PassCount
     };
 
@@ -475,6 +481,7 @@ private:
     // Sonar map of chunks outside the window (8^3 cells each, compressed).
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
+    GpuImage sunShadow_;   // r32f, the sun's shadow map over the sinkhole (shaders/sun.glsl)
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
     GpuBuffer nearbyBuffer_;
     float nearbyCentre_[3] = {};
