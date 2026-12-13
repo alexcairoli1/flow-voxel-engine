@@ -1,0 +1,151 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// March prepass ("beam" optimisation). One ray per corner of every
+// KBLOCK x KBLOCK pixel block walks a fattened world and records how far it
+// got. march.comp starts each pixel's ray at the nearest of its block's four
+// corner distances, so most of the open air in front of the camera is
+// walked by 1/64 of the rays.
+//
+// Why no pixel can start past its surface: a pixel ray lies inside the cone
+// of its four corner rays, so at distance t its point is at most
+// d(t) = t * KBLOCK * 0.71 * pixelAngle from the nearest corner ray's point
+// at the same t.
+//  - Near (d <= 1 voxel, up to tVoxel): a corner stops in the first voxel
+//    that is, or touches (26 neighbours), something a camera ray stops at
+//    or records (anything not air, visible water). A pixel meeting such a
+//    voxel at t has its corner within one voxel of it at t: that corner
+//    stopped at or before t.
+//  - Farther (d <= 8 voxels, up to tBrick): the same with whole bricks,
+//    brickNear marking bricks that hold something or touch one that does.
+//  - Past tBrick, or where a corner leaves the window, it stops: a pixel
+//    near it meets nothing before that.
+// So the image is exactly the same as without the prepass (--no-prepass).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
+layout(binding = 28, r8ui) uniform readonly uimage3D brickNear;
+layout(binding = 29, r32f) uniform writeonly image2D marchStart;
+
+const int KBLOCK = 8;             // pixels per block side: also in march.comp and engine.cpp
+const uint WATER_VISIBLE = 24u;   // as march.comp
+
+// Voxel p stops or marks a camera ray (out of the window counts as empty:
+// nothing is drawn there).
+bool stops(ivec3 p) {
+    if (!inVolume(p)) return false;
+    ivec3 s = pV(p);
+    return imageLoad(materialImg, s).r != MAT_AIR || imageLoad(waterA, s).r >= WATER_VISIBLE;
+}
+
+float boxExit(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
+    vec3 tFar = max((boxMin - ro) * invDir, (boxMax - ro) * invDir);
+    return min(min(tFar.x, tFar.y), tFar.z);
+}
+
+bool fatFull(ivec3 v) {
+    for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x)
+                if (stops(v + ivec3(x, y, z))) return true;
+    return false;
+}
+
+// After a step along axis a (direction sgn) into v: only the 3x3 layer on
+// the far side is new to v's neighbourhood.
+bool fatLayer(ivec3 v, int a, int sgn) {
+    int b = (a + 1) % 3, c = (a + 2) % 3;
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i) {
+            ivec3 p = v;
+            p[a] += sgn;
+            p[b] += i;
+            p[c] += j;
+            if (stops(p)) return true;
+        }
+    return false;
+}
+
+void main() {
+    ivec2 grid = imageSize(marchStart);
+    ivec2 corner = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(corner, grid))) return;
+    // Render size (the last row and column of corners lie on or past its edge).
+    ivec2 size = ivec2(pc.misc.zw);
+    vec2 ndc = vec2(corner * KBLOCK) / vec2(size) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    float tanHalf = pc.camFwd.w;
+    float aspect = pc.camRight.w;
+    vec3 rd = normalize(pc.camFwd.xyz + pc.camRight.xyz * ndc.x * tanHalf * aspect + pc.camUp.xyz * ndc.y * tanHalf);
+    vec3 sgn = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(rd, vec3(0.0)));
+    rd = sgn * max(abs(rd), vec3(1e-6));
+    vec3 ro = pc.camPos.xyz;
+    vec3 invDir = 1.0 / rd;
+    ivec3 stepDir = ivec3(sgn);
+
+    // Largest angle between a pixel ray and its nearest corner ray (the
+    // angle a pixel spans is largest at the centre of the view).
+    float spread = float(KBLOCK) * 0.7072 * 2.0 * tanHalf / float(size.y);
+    float tVoxel = 0.95 / spread;
+    float tBrick = 0.95 * 8.0 / spread;
+
+    vec3 dims = vec3(pc.dims.xyz);
+    vec3 t0 = -ro * invDir;
+    vec3 t1 = (dims - ro) * invDir;
+    float tIn = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+    float tOut = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+    float result = 0.0;
+    if (tOut > max(tIn, 0.0)) {
+        float tEnd = min(tOut, tBrick);
+        result = tEnd;
+        float t = max(tIn, 0.0) + 1e-3;
+        for (int i = 0; i < 1024 && t < tEnd; ++i) {
+            ivec3 v = clamp(ivec3(floor(ro + rd * t)), ivec3(0), pc.dims.xyz - 1);
+            ivec3 b = v >> 3;
+            vec3 bMin = vec3(b * 8);
+            float bExit = max(boxExit(ro, invDir, bMin, bMin + 8.0), t + 0.01);
+            if (imageLoad(brickNear, pB(b)).r == 0u) {
+                t = bExit + 1e-3;
+                continue;
+            }
+            if (t >= tVoxel) {  // past the voxel rule: stop at a marked brick
+                result = t;
+                break;
+            }
+            // Voxel walk through this brick, stopping in a fat voxel.
+            vec3 tMax = (vec3(v) + max(vec3(stepDir), 0.0) - ro) * invDir;
+            vec3 tDelta = abs(invDir);
+            float tv = t;
+            bool fat = fatFull(v);
+            ivec3 lo = b * 8, hi = lo + 7;
+            bool done = false;
+            for (int s = 0; s < 24; ++s) {
+                if (tv >= tVoxel) {
+                    // Every pixel near here meets nothing before tVoxel.
+                    result = min(tVoxel, tEnd);
+                    done = true;
+                    break;
+                }
+                if (fat) {
+                    result = tv;
+                    done = true;
+                    break;
+                }
+                int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
+                tv = tMax[axis];
+                v[axis] += stepDir[axis];
+                tMax[axis] += tDelta[axis];
+                if (v[axis] < lo[axis] || v[axis] > hi[axis]) break;
+                fat = fatLayer(v, axis, stepDir[axis]);
+            }
+            if (done) break;
+            t = max(tv, t + 0.01) + 1e-3;
+        }
+        result = min(result, tEnd);
+    }
+    imageStore(marchStart, corner, vec4(result));
+}
+

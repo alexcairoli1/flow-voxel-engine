@@ -75,6 +75,7 @@ struct Options {
     bool noXray = false;
     bool classic = false;  // old lighting: no horror darkness or dust
     bool noDust = false, noMotes = false;
+    bool noPrepass = false;  // march every ray from the camera (for comparing)
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -138,6 +139,7 @@ void printUsage() {
         "  --no-xray           the sonar wave does not show what is behind the rock\n"
         "  --classic           the old lighting: lava glow carries far, no dust in the air (F3 toggles)\n"
         "  --no-dust, --no-motes   horror lighting without the dust in the air or the motes (for measuring)\n"
+        "  --no-prepass            no march prepass: every ray walks from the camera (same image; F6 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
@@ -149,7 +151,7 @@ void printUsage() {
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
-        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height),\n"
+        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off,\n"
         "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
@@ -213,6 +215,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--classic") o.classic = true;
         else if (a == "--no-dust") o.noDust = true;
         else if (a == "--no-motes") o.noMotes = true;
+        else if (a == "--no-prepass") o.noPrepass = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -344,6 +347,7 @@ struct ViewEffects {
     bool sonarXray = true;
     bool horror = true;  // dark caves, dust in the beams (F3)
     bool noDust = false, noMotes = false;
+    bool prepass = true;  // F6
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -368,9 +372,16 @@ struct Avatar {
     bool vehiclePlaced = false;
     float viewYaw = 0.0f;  // driving: the camera's turn around the vehicle
     static constexpr float kEye = 1.65f;
+    // On foot the eyes follow the feet's height through a critically damped
+    // spring: stepping up or down a 20 cm voxel glides instead of snapping
+    // (it never overshoots). eyeY < -1e8 means "start at the target".
+    static constexpr float kEyeSmoothTime = 0.12f;  // seconds, about the time to close most of a step
+    static constexpr float kEyeMaxLag = 0.45f;      // metres: falls and jumps are followed closely
+    float eyeY = -1e9f, eyeVel = 0.0f;
 
     void startWalking(const FlyCamera& cam) {
         mode = Mode::Walk;
+        eyeY = -1e9f;
         player.pos[0] = cam.x;
         player.pos[1] = cam.y - kEye;
         player.pos[2] = cam.z;
@@ -403,6 +414,7 @@ struct Avatar {
     // Out on the vehicle's left, or on top if the left is rock.
     void exitVehicle(const Nearby& world, float vs) {
         mode = Mode::Walk;
+        eyeY = -1e9f;
         const float sy = std::sin(vehicle.yaw), cy = std::cos(vehicle.yaw);
         player.pos[0] = vehicle.body.pos[0] - cy * 1.6f;
         player.pos[1] = vehicle.body.pos[1];
@@ -424,10 +436,28 @@ struct Avatar {
         out[2] = (p ? p[2] : cam.z) / vs;
     }
     // Moves the camera to the player's eyes, or behind the vehicle.
-    void placeCamera(FlyCamera& cam, const Nearby& world, float vs) const {
+    void placeCamera(FlyCamera& cam, const Nearby& world, float vs, float dt) {
         if (mode == Mode::Walk) {
+            const float target = player.pos[1] + kEye;
+            if (eyeY < -1e8f) {
+                eyeY = target;
+                eyeVel = 0.0f;
+            } else {
+                // Exact step of a critically damped spring (Game Programming Gems 4, 1.10).
+                const float omega = 2.0f / kEyeSmoothTime;
+                const float x = omega * dt;
+                const float decay = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+                const float change = eyeY - target;
+                const float temp = (eyeVel + omega * change) * dt;
+                eyeVel = (eyeVel - omega * temp) * decay;
+                eyeY = target + (change + temp) * decay;
+                if (std::abs(eyeY - target) > kEyeMaxLag) {
+                    eyeY = target + std::copysign(kEyeMaxLag, eyeY - target);
+                    eyeVel = 0.0f;
+                }
+            }
             cam.x = player.pos[0];
-            cam.y = player.pos[1] + kEye;
+            cam.y = eyeY;
             cam.z = player.pos[2];
         } else if (mode == Mode::Drive) {
             const float yaw = vehicle.yaw + viewYaw;
@@ -534,6 +564,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.horror = fx.horror;
     s.noDust = fx.noDust;
     s.noMotes = fx.noMotes;
+    s.prepass = fx.prepass;
     return s;
 }
 
@@ -707,6 +738,7 @@ int runHeadless(const Options& o) {
     fx.horror = !o.classic;
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
+    fx.prepass = !o.noPrepass;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -841,7 +873,7 @@ int runHeadless(const Options& o) {
                 pi.yaw = cam.yaw;
                 updatePlayer(avatar.player, pi, engine.nearby(), vs, dt);
             }
-            avatar.placeCamera(cam, engine.nearby(), vs);
+            avatar.placeCamera(cam, engine.nearby(), vs, dt);
             float centre[3];
             avatar.nearbyCentre(cam, vs, centre);
             engine.setNearbyCentre(centre);
@@ -1185,6 +1217,7 @@ int runWindowed(const Options& o) {
     fx.horror = !o.classic;
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
+    fx.prepass = !o.noPrepass;
     const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
@@ -1272,6 +1305,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_F2) speaker.setMuted(!speaker.muted());
                 if (e.key.key == SDLK_F3) fx.horror = !fx.horror;
                 if (e.key.key == SDLK_F5) saveRequested = true;
+                if (e.key.key == SDLK_F6) fx.prepass = !fx.prepass;
                 if (e.key.key == SDLK_N) map.open = !map.open;
                 if (e.key.key == SDLK_LEFTBRACKET) map.cutAbove = std::max(-200.0f, map.cutAbove - 10.0f);
                 if (e.key.key == SDLK_RIGHTBRACKET) map.cutAbove = std::min(400.0f, map.cutAbove + 10.0f);
@@ -1363,7 +1397,7 @@ int runWindowed(const Options& o) {
                 }
             }
             tools.setVehicleDrilling(avatar.mode == Avatar::Mode::Drive && avatar.vehicle.drilling);
-            avatar.placeCamera(cam, near, vs);
+            avatar.placeCamera(cam, near, vs, float(dt));
             float centre[3];
             avatar.nearbyCentre(cam, vs, centre);
             engine->setNearbyCentre(centre);
