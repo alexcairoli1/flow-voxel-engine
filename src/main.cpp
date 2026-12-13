@@ -76,7 +76,7 @@ struct Options {
     bool classic = false;  // old lighting: no horror darkness or dust
     bool noDust = false, noMotes = false;
     bool abB = false;  // draw with the march's A/B variant B (--ab b)
-    bool noPrepass = false;  // march every ray from the camera (for comparing)
+    bool prepass = false;  // --prepass: start rays where the march prepass says (off by default: slower on the 3070)
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -141,7 +141,7 @@ void printUsage() {
         "  --classic           the old lighting: lava glow carries far, no dust in the air (F3 toggles)\n"
         "  --no-dust, --no-motes   horror lighting without the dust in the air or the motes (for measuring)\n"
         "  --ab a|b            draw with the ray march's A/B variant (default a; b: without traced shadows; F4 flips)\n"
-        "  --no-prepass            no march prepass: every ray walks from the camera (same image; F6 toggles)\n"
+        "  --prepass               march prepass on (same image; off by default, slower on the RTX 3070; F6 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
@@ -153,7 +153,7 @@ void printUsage() {
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
-        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off,\n"
+        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off),\n"
         "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
@@ -218,7 +218,8 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--no-dust") o.noDust = true;
         else if (a == "--no-motes") o.noMotes = true;
         else if (a == "--ab") o.abB = std::string(next()) == "b";
-        else if (a == "--no-prepass") o.noPrepass = true;
+        else if (a == "--prepass") o.prepass = true;
+        else if (a == "--no-prepass") o.prepass = false;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -351,7 +352,7 @@ struct ViewEffects {
     bool horror = true;  // dark caves, dust in the beams (F3)
     bool noDust = false, noMotes = false;
     bool abB = false;  // the march's A/B variant B (F4)
-    bool prepass = true;  // F6
+    bool prepass = false;  // F6
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -744,7 +745,7 @@ int runHeadless(const Options& o) {
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
     fx.abB = o.abB;
-    fx.prepass = !o.noPrepass;
+    fx.prepass = o.prepass;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -1224,7 +1225,7 @@ int runWindowed(const Options& o) {
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
     fx.abB = o.abB;
-    fx.prepass = !o.noPrepass;
+    fx.prepass = o.prepass;
     const float microOn = o.microM;
     // A/B testing: the march's GPU time, smoothed, for each variant (F4).
     double abMarchMs[2] = {0.0, 0.0};

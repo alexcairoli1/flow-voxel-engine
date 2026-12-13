@@ -85,9 +85,10 @@ struct CameraState {
     // A/B testing: draw with march.comp's variant B (built with AB_B defined;
     // for now the march without traced shadows), to compare frame times.
     bool abVariantB = false;
-    // Start camera rays where a low-res brick walk says nothing is nearer
+    // Start camera rays where a low-res walk says nothing is nearer
     // (march_pre.comp). The image is the same either way; F6 toggles it.
-    bool prepass = true;
+    // Off by default: on the RTX 3070 it cost more than it saved.
+    bool prepass = false;
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
