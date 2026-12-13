@@ -13,7 +13,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
 layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
 layout(binding = 4, r32ui) uniform readonly uimage3D coarseOcc;
-layout(binding = 30, r32f) uniform writeonly image2D sunShadow;
+layout(binding = 31, r32f) uniform writeonly image2D sunShadow;
 
 float boxExit(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
     vec3 t0 = (boxMin - ro) * invDir;

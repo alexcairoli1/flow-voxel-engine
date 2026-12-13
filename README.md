@@ -24,6 +24,8 @@ First map: `fve --world sinkhole` is the jungle sinkhole, a sunlit garden at the
 
 March prepass: rays at the corners of each 8x8 pixel block find how far the view is open, and every pixel's ray starts there; the image is unchanged. Off by default (slower on the RTX 3070); F6 or `--prepass` turns it on. On foot, the eye height glides over voxel steps. See [docs/march-prepass.md](docs/march-prepass.md).
 
+Voxel models: characters, creatures and props made of voxels on bones, from MagicaVoxel `.vox` files or the engine's own `.fvm`, walking with a procedural gait. `fve --creatures` (or K in game) places a test miner, hound and glowing fungus. See [docs/voxel-models.md](docs/voxel-models.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)

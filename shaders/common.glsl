@@ -149,6 +149,23 @@ vec3 skyLight(vec3 w) {
     return vec3(0.0);
 }
 
+// How much daylight the camera stands in, 0..1, for the march's haze and to
+// turn off the dust and motes (which would read as snow in daylight). Unlike
+// skyLight it does not cut off 1.5 m above the garden floor or at the hole's
+// edge: it fades over a few metres, so walking or flying low over the garden
+// (or into a dip) doesn't flip the whole view into dusty night haze.
+float daylightAt(vec3 w) {
+    if (!sinkholeWorld()) return 0.0;
+    vec3 m = skMap(w);
+    if (m.z > 1.0) return 1.0;
+    float z = max(m.z, SK_FLOOR + 1.5);
+    float rr = length(vec2(m.x, m.y / 1.08));
+    float radial = 1.0 - smoothstep(skHoleR(z) - 1.0, skHoleR(z) + 4.0, rr);
+    float vertical = smoothstep(SK_FLOOR - 4.0, SK_FLOOR + 0.5, m.z);
+    float bright = clamp((0.45 + 0.6 * exp(z / 30.0)) / 0.7, 0.0, 1.0);
+    return radial * vertical * bright;
+}
+
 // cellLightSource for window light cell c, with the daylight of the sinkhole.
 vec4 cellLightSourceAt(ivec3 c, float hot, float beacon, float air) {
     vec4 s = cellLightSource(hot, beacon, air);
