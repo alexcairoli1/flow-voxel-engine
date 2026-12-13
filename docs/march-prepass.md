@@ -39,9 +39,31 @@ images are identical except for a handful of pixels (4 of 920k in the worst
 scene) where a ray passes exactly through a voxel edge and float rounding
 picks the neighbouring voxel.
 
+## RTX 3070 result: off by default
+
+Measured 2026-12-13 (laptop 3070, 1440p, same build with and without; the
+prepass passes are counted in `march`):
+
+| View | March on | March off | Frames over 10 ms on / off |
+|---|---|---|---|
+| Long view (spawn chamber) | 5.93 ms | 5.01 ms | 0 / 0 |
+| Long view, repeat | 6.61 ms | 5.74 ms | 15 / 2 |
+| Hall with beacons | 5.74 ms | 4.87 ms | 0 / 0 |
+| Sinkhole rim (one run) | 11.93 ms | 5.18 ms | 598 / 0 |
+| Sinkhole spawn | 6.44 ms | 5.88 ms | 0 / 0 |
+
+It costs about 0.6-0.9 ms more than it saves, and far more over the open
+sinkhole. The main march already skips empty 32^3 cells and 8^3 bricks in one
+step each, so there was little empty-space walking left to save, while the
+prepass pays a full brick-dilation pass every frame plus long, divergent
+corner rays doing 9-27 voxel loads per step. So it is off by default:
+`--prepass` or F6 turns it on (and with it off, neither pass runs). Ideas if
+it is revisited: run `occupancy_near` only when occupancy changes, cap corner
+rays at a few metres, or use a sub-brick bitmask instead of per-voxel loads.
+
 ## Measuring
 
-- `--no-prepass` (or F6 in the window) turns it off; the image is the same.
+- `--prepass` (or F6 in the window) turns it on; the image is the same.
 - The march timing (`march` in the stats) includes the prepass passes.
 - Cloud lavapipe numbers mean little here: the CPU rasteriser is bound by
   shading, and march time moved by about 3%. On a GPU the empty-space walk
