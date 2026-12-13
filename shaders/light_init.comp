@@ -12,7 +12,7 @@ layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
 layout(binding = 5, rgba16f) uniform writeonly image3D lightA;
 layout(binding = 6, rgba16f) uniform writeonly image3D lightB;
 layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
-layout(binding = 30, r32f) uniform writeonly image3D soundField;  // audio_probe.comp: starts unreached
+layout(binding = 31, r32f) uniform writeonly image3D soundField;  // audio_probe.comp: starts unreached
 
 void main() {
     ivec3 c = ivec3(pc.camPos.xyz) / 4 + ivec3(gl_GlobalInvocationID);
