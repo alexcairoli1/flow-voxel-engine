@@ -4,6 +4,7 @@
 #include "noise.glsl"
 #include "edits.glsl"
 #include "spots.glsl"
+#include "bounce.glsl"
 
 // Primary visibility by hierarchical ray marching, one invocation per pixel.
 // Empty 32^3 coarse cells and empty 8^3 bricks are skipped in one step each;
@@ -54,6 +55,11 @@ layout(binding = 27, r32f) uniform readonly image2D spotShadow;
 // Prepass (march_pre.comp): how far rays at the corners of each 8x8 pixel
 // block can go before they near anything. Used when pc.misc.y bit 5 is set.
 layout(binding = 29, r32f) uniform readonly image2D marchStart;
+// Bounce light cache, four levels (bounce.glsl), used when pc.misc.y bit 6 is set.
+layout(binding = 34) uniform sampler3D bounceTex0;
+layout(binding = 35) uniform sampler3D bounceTex1;
+layout(binding = 36) uniform sampler3D bounceTex2;
+layout(binding = 37) uniform sampler3D bounceTex3;
 const int KBLOCK = 8;
 
 const int MAX_STEPS = 768;
@@ -388,7 +394,31 @@ vec3 sampleLightRaw(vec3 pos, vec3 n) {
     // pos is in voxel units; the light volume covers the same space at 1/4 resolution.
     return texture(lightTex, lightUvw(pos + n * 2.5)).rgb;
 }
-vec3 sampleLight(vec3 pos, vec3 n) { return caveLight(sampleLightRaw(pos, n)); }
+bool bounceOn() { return (pc.misc.y & 64u) != 0u; }
+
+// Bounce light at a surface (bounce.glsl): every level trilinearly filtered
+// (premultiplied, so empty nodes inside the rock do not darken it), then the
+// hierarchy blend: fine where it has enough samples, coarser where not.
+vec3 bounceLight(vec3 pos, vec3 n) {
+    vec3 uvw = lightUvw(pos + n * 2.5);
+    return bounceBlend(texture(bounceTex0, uvw), texture(bounceTex1, uvw), texture(bounceTex2, uvw),
+                       texture(bounceTex3, uvw));
+}
+
+// The light a surface gets from the world (not the spot lights): the light
+// volume's glow, plus the bounce light when it is on. raw: sampleLightRaw.
+vec3 worldLight(vec3 raw, vec3 pos, vec3 n) {
+    vec3 l = caveLight(raw);
+    // Under horror lighting it is steepened like the glow (more gently):
+    // bounce near lit walls stays, the faint wash over the rest of a cave
+    // falls away, so far corners stay dark.
+    if (bounceOn()) {
+        vec3 b = bounceLight(pos, n);
+        l += horror() ? b * b / (b + vec3(0.25)) : b;
+    }
+    return l;
+}
+vec3 sampleLight(vec3 pos, vec3 n) { return worldLight(sampleLightRaw(pos, n), pos, n); }
 
 // Share of spot i's light reaching pos, from its shadow map. d is the unit
 // direction from the lamp, dist the distance (voxels). soft: 2x2 filtered.
@@ -1088,7 +1118,7 @@ void main() {
         }
         vec3 rawLight = sampleLightRaw(pos, hit.normal);
         temperature = 1.0 - exp(-lightHeat(rawLight) * 2.0);
-        vec3 lavaLight = caveLight(rawLight);
+        vec3 lavaLight = worldLight(rawLight, pos, hit.normal);
         if (isHot(hit.material)) {
             vec3 e = detail > 0.0 ? mix(lavaEmission(lookVoxel, time), lavaEmission(cell, time), detail)
                                   : lavaEmission(lookVoxel, time);

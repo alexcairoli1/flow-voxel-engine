@@ -76,6 +76,7 @@ struct Options {
     bool classic = false;  // old lighting: no horror darkness or dust
     bool noDust = false, noMotes = false;
     bool noPrepass = false;  // march every ray from the camera (for comparing)
+    bool noBounce = false;   // no bounce light (for comparing)
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -140,6 +141,7 @@ void printUsage() {
         "  --classic           the old lighting: lava glow carries far, no dust in the air (F3 toggles)\n"
         "  --no-dust, --no-motes   horror lighting without the dust in the air or the motes (for measuring)\n"
         "  --no-prepass            no march prepass: every ray walks from the camera (same image; F6 toggles)\n"
+        "  --no-bounce             no bounce light: lava, beacons and sky light only what the light volume reaches (F8 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
@@ -151,7 +153,7 @@ void printUsage() {
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
-        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off,\n"
+        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off, F8 bounce light on/off,\n"
         "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
@@ -216,6 +218,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--no-dust") o.noDust = true;
         else if (a == "--no-motes") o.noMotes = true;
         else if (a == "--no-prepass") o.noPrepass = true;
+        else if (a == "--no-bounce") o.noBounce = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -348,6 +351,7 @@ struct ViewEffects {
     bool horror = true;  // dark caves, dust in the beams (F3)
     bool noDust = false, noMotes = false;
     bool prepass = true;  // F6
+    bool bounce = true;   // F8: bounce light
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -565,6 +569,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.noDust = fx.noDust;
     s.noMotes = fx.noMotes;
     s.prepass = fx.prepass;
+    s.bounce = fx.bounce;
     return s;
 }
 
@@ -739,6 +744,7 @@ int runHeadless(const Options& o) {
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
     fx.prepass = !o.noPrepass;
+    fx.bounce = !o.noBounce;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -1005,9 +1011,9 @@ int runHeadless(const Options& o) {
         }
         if (frame % 30 == 0 || frame == o.frames - 1) {
             std::printf("frame %4d | liquid %.2f ms (%u bricks, %u lava changes) | gas %.2f ms (%u tiles, %u burning) | "
-                        "light %.2f ms (%s) | march %.2f ms | stream %.2f ms | total %.2f ms\n",
+                        "light %.2f ms (%s, bounce %.2f) | march %.2f ms | stream %.2f ms | total %.2f ms\n",
                         frame, s.simMs, s.activeBricks, s.materialChanges, s.gasMs, s.activeGasTiles, s.fireTiles,
-                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.marchMs,
+                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.bounceMs, s.marchMs,
                         s.streamMs, s.gpuTotalMs);
             if (!o.waypoints.empty()) {
                 std::printf("           at %.1f, %.1f, %.1f m | window moved %u times, %u chunks to generate, "
@@ -1218,6 +1224,7 @@ int runWindowed(const Options& o) {
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
     fx.prepass = !o.noPrepass;
+    fx.bounce = !o.noBounce;
     const float microOn = o.microM;
     bool showStats = true;
     bool fullscreen = false;
@@ -1306,6 +1313,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_F3) fx.horror = !fx.horror;
                 if (e.key.key == SDLK_F5) saveRequested = true;
                 if (e.key.key == SDLK_F6) fx.prepass = !fx.prepass;
+                if (e.key.key == SDLK_F8) fx.bounce = !fx.bounce;
                 if (e.key.key == SDLK_N) map.open = !map.open;
                 if (e.key.key == SDLK_LEFTBRACKET) map.cutAbove = std::max(-200.0f, map.cutAbove - 10.0f);
                 if (e.key.key == SDLK_RIGHTBRACKET) map.cutAbove = std::min(400.0f, map.cutAbove + 10.0f);
@@ -1551,8 +1559,8 @@ int runWindowed(const Options& o) {
                 char l1[128], l2[128], l3[128], l4[128], l5[192];
                 std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
                               1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
-                std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f  MARCH %.2f  TOTAL %.2f",
-                              s.simMs, s.gasMs, s.lightMs, s.marchMs, s.gpuTotalMs);
+                std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f (BOUNCE %.2f)  MARCH %.2f  TOTAL %.2f",
+                              s.simMs, s.gasMs, s.lightMs, s.bounceMs, s.marchMs, s.gpuTotalMs);
                 char lightState[32];
                 if (s.lightStepsLeft > 0) {
                     std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLING %d", s.lightStepsLeft);

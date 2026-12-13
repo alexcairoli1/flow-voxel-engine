@@ -24,6 +24,8 @@ First map: `fve --world sinkhole` is the jungle sinkhole, a sunlit garden at the
 
 March prepass: rays at the corners of each 8x8 pixel block find how far the view is open, and every pixel's ray starts there; the image is unchanged (F6 or `--no-prepass` to compare). On foot, the eye height glides over voxel steps. See [docs/march-prepass.md](docs/march-prepass.md).
 
+Bounce light: lava, beacon, fire and sky light bounces off the rock and lights big caverns, through a hierarchical irradiance cache (one ray per sample, coarser levels fill in while fine ones gather samples). F8 or `--no-bounce` to compare. See [docs/bounce-light.md](docs/bounce-light.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)

@@ -85,6 +85,10 @@ struct CameraState {
     // Start camera rays where a low-res brick walk says nothing is nearer
     // (march_pre.comp). The image is the same either way; F6 toggles it.
     bool prepass = true;
+    // Bounce light (shaders/bounce.glsl): a hierarchical irradiance cache
+    // that carries lava, beacon and sky light across big caverns, bouncing
+    // off the rock. F8 toggles it.
+    bool bounce = true;
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
@@ -104,6 +108,7 @@ struct FrameStats {
     double gasMs = 0.0;   // gases, per tick
     double lightMs = 0.0;
     double marchMs = 0.0;
+    double bounceMs = 0.0;  // bounce light rays and pooling (part of lightMs)
     double gpuTotalMs = 0.0;
     double streamCpuMs = 0.0;
     // GPU ms of the steps of the last timed flow tick: edits (with the list
@@ -365,6 +370,8 @@ private:
         Plants,
         OccNear,
         MarchPre,
+        BounceTrace,
+        BounceReduce,
         PassCount
     };
 
@@ -395,6 +402,7 @@ private:
                         bool lastTick);
     void recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera, uint32_t slot);
     void readAudio(uint32_t slot);
+    void recordBounce(VkCommandBuffer cmd, const PushConstants& pc);
     void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
@@ -482,6 +490,8 @@ private:
     GpuImage sonarMap_;
     GpuImage brickNear_;   // r8ui per brick: it or a neighbour holds something (march prepass)
     GpuImage marchStart_;  // r32f per prepass block corner: where camera rays may start
+    // Bounce light cache (shaders/bounce.glsl): rgba16f, 80 cm, 1.6, 3.2 and 6.4 m nodes.
+    GpuImage bounce_[4];
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
     GpuBuffer nearbyBuffer_;
     float nearbyCentre_[3] = {};
