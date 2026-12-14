@@ -65,8 +65,9 @@ tick and marks the tile changed, so it wakes next tick.
 - hangs in the air, drifting down slowly and coming to rest stacked a little
   thicker towards the floor (`SPORE_LEAN`, `SPORE_SINK_DIV`);
 - spreads sideways slowly (`SPORE_DIFFUSE_DIV`);
-- settles out one unit at a time at random (`SPORE_SETTLE_CHANCE`), so a
-  thick cloud lasts a few minutes once its fungus is gone;
+- settles out a unit at a time at random, thicker clouds faster (a time
+  constant of `SPORE_SETTLE_TICKS`, 3 minutes), so a cloud lasts a few minutes
+  once its fungus is gone;
 - **burns**: spores thicker than `SPORE_IGNITE_MIN` catch from heat or a burning
   neighbour and flash off, the flame running on through the cloud. A charge
   thrown into a spore-filled chamber clears it (and burns the fungus).

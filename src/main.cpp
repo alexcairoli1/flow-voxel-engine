@@ -1205,7 +1205,7 @@ int runHeadless(const Options& o) {
             const int coughsBefore = lungs.coughs();
             const bool wasChoking = lungs.choking();
             lungs.update(engine.air(), avatar.mode == Avatar::Mode::Drive, 1.0f / 30.0f);
-            if ((frame % 30 == 0 && (lungs.sporesHere() > 0.005f || lungs.load() > 0.0f)) ||
+            if ((frame % 30 == 0 && (lungs.sporesHere() > 0.001f || lungs.load() > 0.0f)) ||
                 (lungs.choking() && !wasChoking)) {
                 std::printf("frame %4d | breath: spores here %.2f  load %.2f  health %.2f%s%s\n", frame,
                             lungs.sporesHere(), lungs.load(), lungs.health(),

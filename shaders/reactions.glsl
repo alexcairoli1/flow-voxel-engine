@@ -170,22 +170,23 @@ const float CRYSTAL_SEED_REACH = 0.4;
 // has open air beside it, grow a puffball in the air above it, and breathe
 // spores into the air. Flame or lava touching it burns it.
 // SPORE_SPREAD 2600: a patch's edge creeps about a metre a minute.
-const uint SPORE_SPREAD = 2600u;
+const uint SPORE_SPREAD = 4000u;
 const uint SPORE_CAP_GROW = 2500u;
 const float SPORE_CAP_DENSITY = 0.22;  // share of spore floor that can carry a puffball
-const uint SPORE_EMIT_CHANCE = 30000u;  // of 65536, per look at awake flesh
-const uint SPORE_EMIT_FLESH = 3u;       // spores added (of 255 in an 80 cm cell)
-const uint SPORE_EMIT_CAP = 14u;        // a puffball, every look
+const uint SPORE_EMIT_CHANCE = 45000u;  // of 65536, per look at awake flesh
+const uint SPORE_EMIT_FLESH = 6u;       // spores added (of 255 in an 80 cm cell)
+const uint SPORE_EMIT_CAP = 20u;        // a puffball, every look
 const uint SPORE_CELL_CAP = 230u;       // no more breathed into a cell this thick
 const uint SPORE_BURN = 40000u;         // chance a look at burning fungus burns it away
 // The cloud: drifts down slowly (spores are a little heavier than air) and
 // comes to rest stacked SPORE_LEAN per cell; spreads sideways slowly; settles
-// out one unit in SPORE_SETTLE_CHANCE ticks per cell (a thick cloud lasts
-// a few minutes once its fungus is gone).
+// out at random, a unit at a time with a chance of amount / SPORE_SETTLE_TICKS
+// per tick: it fades with a time constant of SPORE_SETTLE_TICKS (3 minutes),
+// so a cloud lasts a few minutes once its fungus is gone.
 const int SPORE_LEAN = 6;
 const uint SPORE_SINK_DIV = 10u;
 const uint SPORE_DIFFUSE_DIV = 16u;
-const uint SPORE_SETTLE_CHANCE = 24u;
+const uint SPORE_SETTLE_TICKS = 5400u;
 // Spores this thick catch fire from heat or a burning neighbour, burn off
 // this much a tick, and flare up (gas flame channel) with a little smoke.
 const uint SPORE_IGNITE_MIN = 40u;

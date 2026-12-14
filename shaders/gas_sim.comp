@@ -237,14 +237,15 @@ void main() {
             // Spores: a dense cloud catches fire from heat or flame next door
             // and burns off quickly, the flame running on through the cloud.
             // Otherwise they settle out (lost to the floor and walls) slowly,
-            // a unit at a time at random, so even a thin haze clears.
+            // a unit at a time at random, thicker clouds faster, so even a
+            // thin haze clears in the end.
             if (sporeAfter >= int(SPORE_IGNITE_MIN) &&
                 (hot(t) || before.a > 0u || neighbourFire >= IGNITE_NEIGHBOUR_FIRE)) {
                 sporeAfter -= min(sporeAfter, int(SPORE_BURN_RATE));
                 result.a = max(result.a, int(SPORE_FLAME));
                 result.r += int(SPORE_BURN_SMOKE);
             } else if (sporeAfter > 0 &&
-                       hash3(uvec3(g) + uvec3(pc.misc.w * 2654435761u, 31u, 7u)) % SPORE_SETTLE_CHANCE == 0u) {
+                       hash3(uvec3(g) + uvec3(pc.misc.w * 2654435761u, 31u, 7u)) % SPORE_SETTLE_TICKS < uint(sporeAfter)) {
                 sporeAfter -= 1;
             }
 
