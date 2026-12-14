@@ -1291,7 +1291,7 @@ void applyBreath(ivec2 pixel, ivec2 size, float time, inout vec3 c) {
     // Colour drains as the spores build up and health goes.
     c = mix(c, vec3(luma), clamp(b.x * 0.5 + hurt * 0.5, 0.0, 0.8));
     float haze = smoothstep(0.45, 1.25, r + wob) * b.x;
-    c = mix(c, vec3(0.30, 0.36, 0.08) * (0.4 + 1.6 * luma) + vec3(0.02, 0.03, 0.0), clamp(haze * 0.85, 0.0, 0.85));
+    c = mix(c, vec3(0.30, 0.36, 0.08) * (0.4 + 1.6 * luma) + vec3(0.06, 0.08, 0.015), clamp(haze * 0.85, 0.0, 0.85));
     float beatRate = 1.1 + 1.4 * hurt;
     float beat = pow(0.5 + 0.5 * sin(time * 6.2831 * beatRate), 6.0);
     float closeIn = smoothstep(0.15 + 0.5 * (1.0 - hurt), 1.1, r) * hurt * (0.75 + 0.25 * beat);
