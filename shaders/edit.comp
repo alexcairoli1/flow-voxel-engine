@@ -109,7 +109,10 @@ void main() {
         if (chance < 255u && (hash3(uvec3(p + seedOffset)) & 255u) >= chance) continue;
         uint m = imageLoad(materialImg, pV(p)).r;
         uint newMat = m;
-        if (isBreakable(m)) {
+        if (kind == EDIT_SCRUB) {
+            if (m == MAT_MOSS) newMat = MAT_ROCK;
+            if (isThinPlant(m)) newMat = MAT_AIR;
+        } else if (isBreakable(m)) {
             newMat = MAT_AIR;
         } else if (freesMagma && m == MAT_MAGMA) {
             newMat = MAT_LAVA;
@@ -145,6 +148,15 @@ void main() {
             } else {
                 glo[a] = max(glo[a], mid[a]);
             }
+        }
+    }
+    // Scraped-off moss leaves a puff of spores, drifting in the lamp beam.
+    if (kind == EDIT_SCRUB && e.info.w != 0u && sharedChanged != 0u && lid == 0u) {
+        ivec3 q = ivec3(floor(c / 4.0));
+        if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, gd))) {
+            vec4 g = imageLoad(gasA, pL(q));
+            g.r = min(1.0, g.r + float(SCRUB_DUST) / 255.0);
+            imageStore(gasA, pL(q), g);
         }
     }
     if (blast) {

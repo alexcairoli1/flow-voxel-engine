@@ -11,7 +11,7 @@
 // charge, or another charge going off nearby, sets it off too.
 class Tools {
 public:
-    enum class Tool { Pickaxe, Drill, Charge, Beacon, BigCharge };
+    enum class Tool { Pickaxe, Drill, Charge, Beacon, BigCharge, Scraper };
 
     // Reach, size and pace of each tool (metres, seconds).
     struct Tuning {
@@ -30,6 +30,11 @@ public:
         float detonateStagger = 0.12f;  // remote detonation fires charges this far apart
         float fireToIgnite = 0.15f;  // flame (0..1) in a charge's gas cell that sets it off
         float beaconReach = 5.0f;
+        // The scraper: a wire brush on a pole that scrubs moss, fungi and
+        // vines off the rock (and nothing else), raising a puff of spores.
+        float scrapeReach = 3.2f;
+        float scrapeRadius = 0.45f;
+        float scrapeInterval = 0.12f;
     };
 
     explicit Tools(float voxelSize) : voxelSize_(voxelSize) {}
@@ -55,10 +60,14 @@ public:
 
     // What the tools did, for the sound system (positions in metres).
     struct SoundEvent {
-        enum Kind { Pick, DrillBite, ChargePlaced, Blast, Detonator, BigBlast } kind;
+        enum Kind { Pick, DrillBite, ChargePlaced, Blast, Detonator, BigBlast, Scrape } kind;
         float position[3];
     };
     std::vector<SoundEvent> takeSoundEvents() { return std::move(soundEvents_); }
+    // The same, without taking them (the cave creatures hear them too).
+    const std::vector<SoundEvent>& soundEvents() const { return soundEvents_; }
+    // Scripted: scrape plants off round a point (metres).
+    void scrapeAt(Engine& engine, const float position[3]);
     // Charges whose fuse is lit (they beep), in metres.
     std::vector<std::array<float, 3>> litCharges() const;
     bool drilling() const { return (tool_ == Tool::Drill && drillHeld_) || vehicleDrilling_; }

@@ -389,6 +389,7 @@ void Soundscape::update(Engine& engine, Tools& tools, const Listener& l, float d
         }
         case Tools::SoundEvent::Blast: queue(Shot::Blast, ev.position, 2.2f, 1.0f, true); break;
         case Tools::SoundEvent::BigBlast: queue(Shot::Blast, ev.position, 3.2f, 2.2f, true); break;
+        case Tools::SoundEvent::Scrape: mixer_.trigger(place(Shot::Scrape, ev.position, l, 0.55f, -1.0f)); break;
         }
     }
     // Burning gas that blew out rock (the first of them this tick).

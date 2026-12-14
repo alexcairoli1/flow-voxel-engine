@@ -441,6 +441,88 @@ float AudioMixer::Impl::shotSample(Voice& v) {
         out = std::sin(v.phase) * std::min(1.0f, t / 0.004f) * std::exp(-t / 0.22f) * 0.35f;
         break;
     }
+    case Shot::Scrape: {
+        // Bristles dragged over rock: a bright hiss that swells and fades
+        // over the stroke, with grit catching.
+        const float env = std::min(1.0f, t / 0.03f) * std::max(0.0f, 1.0f - t / 0.24f);
+        v.f1.process(w);
+        const float grit = rng.chance(500.0f * dt) ? rng.bipolar() : 0.0f;
+        v.f2.process(grit);
+        out = (v.f1.band * 1.1f + v.f2.band * 0.6f) * env * (0.8f + 0.2f * std::sin(kTwoPi * 31.0f * t));
+        break;
+    }
+    case Shot::Chitter: {
+        // A run of tiny resonant clicks, quickening.
+        const float spacing = 0.028f + 0.02f * p.variant;
+        const int n = 5 + int(p.variant * 4.0f);
+        const float k = t / spacing;
+        const int i = int(k);
+        if (i < n) {
+            const float u = (k - float(i)) * spacing;
+            const float f = 3600.0f + 900.0f * p.variant + 300.0f * float(i & 1);
+            out = std::sin(kTwoPi * f * u) * std::exp(-u / 0.0035f) * 0.45f;
+        }
+        break;
+    }
+    case Shot::Nibble: {
+        // Three soft crunchy ticks.
+        const float starts[3] = {0.0f, 0.07f + 0.02f * p.variant, 0.15f + 0.03f * p.variant};
+        float e = 0.0f;
+        for (float s0 : starts) {
+            const float u = t - s0;
+            if (u >= 0.0f && u < 0.05f) e += std::exp(-u / 0.009f);
+        }
+        v.f1.process(w);
+        out = v.f1.band * e * 0.8f;
+        break;
+    }
+    case Shot::Scurry: {
+        // Legs on rock: light taps, dense at first, thinning out.
+        const float density = 70.0f * std::exp(-t / 0.35f);
+        const float tap = rng.chance(density * dt) ? rng.bipolar() * (0.4f + 0.6f * rng.uniform()) : 0.0f;
+        v.f1.process(tap);
+        out = v.f1.band * 0.9f;
+        break;
+    }
+    case Shot::Click: {
+        // A train of sharp clicks, a little uneven, ringing off the rock.
+        const int n = 3 + int(p.variant * 4.0f);
+        const float spacing = 0.085f + 0.05f * p.variant;
+        const float k = t / spacing;
+        const int i = int(k);
+        if (i < n) {
+            const float u = (k - float(i)) * spacing - 0.006f * float(i % 2);
+            if (u >= 0.0f) {
+                const float imp = u < 0.0006f ? w * 2.0f : 0.0f;
+                out = imp + std::sin(kTwoPi * (1250.0f + 120.0f * float(i % 3)) * u) * std::exp(-u / 0.005f) * 0.9f;
+            }
+        }
+        break;
+    }
+    case Shot::Screech: {
+        // A harsh rising shriek, roughened, falling away hoarse.
+        const float rise = std::min(1.0f, t / 0.25f);
+        const float f = 700.0f + 1900.0f * rise - 900.0f * std::max(0.0f, t - 0.5f);
+        v.phase += kTwoPi * f * dt;
+        v.phase2 += kTwoPi * f * 1.51f * dt;
+        const float rough = 0.6f + 0.4f * std::sin(kTwoPi * 73.0f * t + 3.0f * std::sin(kTwoPi * 11.0f * t));
+        v.f1.process(w);
+        const float env = std::min(1.0f, t / 0.02f) * std::exp(-std::max(0.0f, t - 0.35f) / 0.3f);
+        out = (std::sin(v.phase) * 0.5f + std::sin(v.phase2) * 0.3f + v.f1.band * 0.6f) * rough * env * 1.1f;
+        break;
+    }
+    case Shot::Crunch: {
+        // Shell cracking: dense crackle over a dull thump, and a thin squeal.
+        const float crackle = rng.chance(900.0f * std::exp(-t / 0.08f) * dt) ? rng.bipolar() * 1.4f : 0.0f;
+        v.f1.process(crackle + w * 0.15f * std::exp(-t / 0.1f));
+        v.phase += kTwoPi * (70.0f + 60.0f * std::exp(-t / 0.03f)) * dt;
+        const float thump = std::sin(v.phase) * std::exp(-t / 0.07f);
+        const float sq = t > 0.05f ? std::sin(kTwoPi * (3300.0f - 1500.0f * std::min(1.0f, t / 0.3f)) * t) *
+                                         std::exp(-(t - 0.05f) / 0.12f) * 0.25f
+                                   : 0.0f;
+        out = v.f1.band * 1.1f + thump * 0.9f + sq;
+        break;
+    }
     }
     return out;
 }
@@ -568,7 +650,8 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
             bus += x * v.p.send;
             lfe += x * std::sqrt(power);
             v.t += dt;
-            static const float kLength[] = {7.0f, 2.5f, 0.5f, 0.3f, 0.45f, 0.08f, 0.3f, 3.0f, 1.4f};
+            static const float kLength[] = {7.0f, 2.5f, 0.5f, 0.3f, 0.45f, 0.08f, 0.3f, 3.0f, 1.4f,
+                                           0.26f, 0.32f, 0.26f, 0.8f, 0.9f, 1.3f, 0.7f};
             if (v.t > kLength[int(v.p.kind)] * (v.p.kind == Shot::Blast ? std::max(1.0f, v.p.size) : 1.0f)) {
                 v.on = false;
             }
@@ -712,6 +795,17 @@ void AudioMixer::render(float* out, int frames) {
                 v.f1.set(1100.0f + 800.0f * s.variant, 1.0f, rate_);
             } else if (s.kind == Shot::Creak) {
                 v.f1.set(300.0f, 9.0f, rate_);
+            } else if (s.kind == Shot::Scrape) {
+                v.f1.set(2600.0f + 1400.0f * s.variant, 0.9f, rate_);
+                v.f2.set(5200.0f, 2.0f, rate_);
+            } else if (s.kind == Shot::Nibble) {
+                v.f1.set(1500.0f + 600.0f * s.variant, 1.4f, rate_);
+            } else if (s.kind == Shot::Scurry) {
+                v.f1.set(3800.0f + 1200.0f * s.variant, 1.8f, rate_);
+            } else if (s.kind == Shot::Screech) {
+                v.f1.set(2400.0f, 1.2f, rate_);
+            } else if (s.kind == Shot::Crunch) {
+                v.f1.set(2200.0f, 0.8f, rate_);
             }
         }
         pendingShots_.clear();

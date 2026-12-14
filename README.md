@@ -30,6 +30,8 @@ Asset editor: `fve --editor` makes voxel models from templates (human, animal, t
 
 Loading screen: the window opens straight onto a looping flyover of the sinkhole (rendered by the engine itself) with a progress bar, what is loading now (memory, shaders, world, light) and a tip, then fades into the game once the light has settled. See [docs/loading-screen.md](docs/loading-screen.md).
 
+Living cave: grazers come out of the dark to eat the moss that beacon light grows, and breed while it lasts; once a herd has gathered, a pale stalker comes for them, then for you, creeping closer while the lamp is off it and bolting when the beam finds it; beacons keep it at bay. Tool 6, the scraper, scrubs moss off the rock. See [docs/ecology.md](docs/ecology.md).
+
 ## Stack
 
 - C++20, CMake 3.25+, vcpkg (manifest mode)

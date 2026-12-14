@@ -58,6 +58,23 @@ layout(binding = 10, std430) buffer ActiveList {
 layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+// The cave creatures' moss ring (ECO_RING_SIZE in common.glsl), at the start
+// of the nearby buffer.
+layout(binding = 26, std430) buffer Nearby { uint nearby[]; };
+
+// Tells the cave creatures (src/ecology.cpp) about living moss: every look
+// at one counts, and floor moss (open air above) goes into the ring.
+void reportMoss(ivec3 p, bool floorMoss) {
+    atomicAdd(nearby[1], 1u);
+    if (!floorMoss) return;
+    uvec3 w = uvec3(worldVoxel(p));
+    uint seq = atomicAdd(nearby[0], 1u);
+    uint at = 4u + (seq % ECO_RING_SIZE) * 4u;
+    nearby[at] = w.x;
+    nearby[at + 1u] = w.y;
+    nearby[at + 2u] = w.z;
+    nearby[at + 3u] = (w.x * 73856093u) ^ (w.y * 19349663u) ^ (w.z * 83492791u) ^ (seq * 2654435761u);
+}
 
 const ivec3 UP = ivec3(0, 1, 0);
 const ivec3 FACES[6] = ivec3[6](ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1),
@@ -247,6 +264,7 @@ void growTick() {
                 if (roll < MOSS_WITHER) setMat(p, MAT_ROCK, false);
             } else {
                 ivec3 w = worldVoxel(p);
+                reportMoss(p, emptyAir(p + UP) && emptyAir(p + 2 * UP));
                 // Fungi on floors, in patches; vines under ceilings, as strands.
                 if (emptyAir(p + UP) && hash01((w >> 3) + ivec3(5, 0, 11)) < FUNGUS_PATCHES &&
                     hash01(w + ivec3(0, 1, 0)) < FUNGUS_DENSITY && roll < ((FUNGUS_GROW * lifeChance) >> 16)) {

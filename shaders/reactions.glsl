@@ -83,6 +83,8 @@ const uint GAS_BLAST_DUST = 60u;
 // raises this much dust (drawn with the steam).
 const float BLAST_FIRE_REACH = 1.6;
 const uint BLAST_DUST = 90u;
+// Spores raised by the scraper scrubbing moss off (dust, 0..255, in its gas cell).
+const uint SCRUB_DUST = 18u;
 
 // --- Sand and mud (sand.comp) -------------------------------------------------
 // Sand falls a voxel a tick (6 m/s at 20 cm) into open space below, whole

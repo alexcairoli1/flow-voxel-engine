@@ -50,6 +50,10 @@ public:
 
     Tuning tuning;
 
+    // A one-shot at a point (metres), heard through the rock and round
+    // corners like the blasts (it waits a frame or two to know the way).
+    void playAt(audio::Shot kind, const float pos[3], float loudness) { queue(kind, pos, loudness, 1.0f, false); }
+
     // For tests and the stats overlay.
     const audio::MixParams& params() const { return params_; }
     int emitterCount() const { return emitters_; }
