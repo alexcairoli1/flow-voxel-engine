@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +23,7 @@
 #include "physics.h"
 #include "gpu.h"
 #include "loading_screen.h"
+#include "editor/editor_app.h"
 #include "profile.h"
 #include "swapchain.h"
 #include "soundscape.h"
@@ -107,6 +110,9 @@ struct Options {
     };
     std::vector<ModelSpawn> models;
     bool creatures = false;      // place the bundled test models in front of the camera
+    bool editor = false;         // the asset editor instead of the game
+    std::string editPath;        // editor: a model to open
+    std::string editorTestDir;   // headless editor self-test output
     std::string modelCheck;      // load a model, print it, check the .fvm round trip, exit
     std::string modelSave;       // with --model-check: also save it as .fvm here
 };
@@ -181,10 +187,15 @@ void printUsage() {
         "  --creatures         place the test models (miner, hound, glowing fungus) in front of the camera\n"
         "  --model-check PATH  load a model, print its parts and bones, check it saves and loads as .fvm, exit\n"
         "  --model-save PATH   with --model-check: also save the model as .fvm\n"
+        "  --editor            open the asset editor (templates, painting, palette, bones, poses); models are\n"
+        "                      saved in my-models next to the exe and K places them in the game.\n"
+        "                      With --headless: the editor's self-test, screenshots into --editor-test DIR\n"
+        "  --edit PATH         open the asset editor with this model (.fvm or .vox)\n"
+        "  --editor-test DIR   headless editor self-test: where its screenshots and test model go\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
         "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off),\n"
         "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you,\n"
-        "          K place a test model (miner, hound, fungus in turn) in front of you\n"
+        "          K place a test model (miner, hound, fungus, then your own from the editor, in turn) in front of you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
         "          M micro-voxels on/off, G gas fog on/off, F3 horror lighting on/off, F4 A/B shader variant, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
@@ -390,6 +401,14 @@ Options parseOptions(int argc, char** argv) {
             }
             m.path = v;
             o.models.push_back(m);
+        } else if (a == "--editor") {
+            o.editor = true;
+        } else if (a == "--edit") {
+            o.editor = true;
+            o.editPath = next();
+        } else if (a == "--editor-test") {
+            o.editor = true;
+            o.editorTestDir = next();
         } else if (a == "--creatures") {
             o.creatures = true;
         } else if (a == "--model-check") {
@@ -406,8 +425,9 @@ Options parseOptions(int argc, char** argv) {
         }
     }
     if (o.width == 0 || o.height == 0) {
-        o.width = o.headless ? 2560 : 1600;
-        o.height = o.headless ? 1440 : 900;
+        // The editor's self-test: 1600x900 (its panels are sized for a screen).
+        o.width = o.headless && !o.editor ? 2560 : 1600;
+        o.height = o.headless && !o.editor ? 1440 : 900;
     }
     return o;
 }
@@ -692,6 +712,23 @@ std::string assetDirectory() {
 }
 
 const char* const kTestModels[] = {"miner.fvm", "hound.fvm", "fungus.fvm"};
+
+// What K places in turn: the test models, then the asset editor's own
+// (my-models next to the exe; looked at again on every press).
+std::vector<std::string> placeableModels() {
+    std::vector<std::string> list;
+    for (const char* name : kTestModels) list.push_back(assetDirectory() + "/models/" + name);
+    const char* base = SDL_GetBasePath();
+    std::error_code ec;
+    std::vector<std::string> mine;
+    for (const auto& e : std::filesystem::directory_iterator(std::string(base != nullptr ? base : "./") + "my-models", ec)) {
+        const std::string ext = e.path().extension().string();
+        if (ext == ".fvm" || ext == ".vox") mine.push_back(e.path().string());
+    }
+    std::sort(mine.begin(), mine.end());
+    list.insert(list.end(), mine.begin(), mine.end());
+    return list;
+}
 
 // Loads the models asked for on the command line and places them; models
 // without a place go in a row in front of the camera.
@@ -1538,6 +1575,7 @@ int runWindowed(const Options& o) {
     Creatures creatures;
     placeModels(creatures, *engine, o, cam);
     int nextTestModel = 0;
+    std::map<std::string, int> loadedModels;  // model file -> its index in creatures
     bool placeModelPressed = false;
     bool placeVehicle = true;
     bool enterPressed = false, bringPressed = false, flyPressed = false;
@@ -1708,22 +1746,24 @@ int runWindowed(const Options& o) {
             engine->setNearbyCentre(centre);
             engine->setVehicle(avatar.view(vs, true));
             if (placeModelPressed) {
-                // The test models in turn, 2.5 m ahead, facing the player.
+                // The test models and the editor's in turn, 2.5 m ahead, facing the player.
                 placeModelPressed = false;
-                const std::string name = kTestModels[nextTestModel % 3];
+                const std::vector<std::string> placeable = placeableModels();
+                const std::string path = placeable[size_t(nextTestModel) % placeable.size()];
                 int id = -1;
-                for (int i = 0; i < creatures.modelCount(); ++i) {
-                    if (creatures.model(i).name + ".fvm" == name) id = i;
-                }
+                if (const auto found = loadedModels.find(path); found != loadedModels.end()) id = found->second;
                 std::string error;
-                if (id < 0) id = creatures.load(*engine, assetDirectory() + "/models/" + name, error);
+                if (id < 0) {
+                    id = creatures.load(*engine, path, error);
+                    if (id >= 0) loadedModels[path] = id;
+                }
                 if (id >= 0) {
                     const float at[3] = {cam.x + std::sin(cam.yaw) * 2.5f, cam.y - 1.65f, cam.z + std::cos(cam.yaw) * 2.5f};
                     creatures.spawn(id, at, cam.yaw + 3.14159265f);
-                    ++nextTestModel;
                 } else {
-                    std::fprintf(stderr, "%s\n", error.c_str());
+                    std::fprintf(stderr, "%s: %s\n", path.c_str(), error.c_str());
                 }
+                ++nextTestModel;
             }
             const float camPos[3] = {cam.x, cam.y, cam.z};
             creatures.update(*engine, float(dt), float(double(now - start) / double(freq)), camPos);
@@ -1989,7 +2029,19 @@ int main(int argc, char** argv) {
     }
     int result = 1;
     try {
-        result = options.headless ? runHeadless(options) : runWindowed(options);
+        if (options.editor) {
+            EditorOptions e;
+            e.headless = options.headless;
+            e.validation = options.validation;
+            e.vsync = true;  // an editor has no need for more frames than the screen shows
+            e.width = options.width;
+            e.height = options.height;
+            e.open = options.editPath;
+            e.testDir = options.editorTestDir;
+            result = runEditor(e);
+        } else {
+            result = options.headless ? runHeadless(options) : runWindowed(options);
+        }
     } catch (const LoadCancelled&) {
         result = 0;  // the window was closed while loading
     } catch (const std::exception& ex) {
