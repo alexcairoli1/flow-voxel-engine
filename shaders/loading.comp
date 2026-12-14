@@ -1,0 +1,124 @@
+#version 460
+
+// The loading screen: the sinkhole flyover video (or a dark gradient when the
+// video is missing), darkened so the text reads, a progress bar and a few
+// lines of text in the 5x7 overlay font (src/font.h). Its own small pipeline
+// (src/loading_screen.cpp), so it runs before the engine exists.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) uniform writeonly image2D outImg;
+layout(binding = 1) uniform sampler2D video;
+
+const int MAX_CHARS = 96;
+struct TextItem {
+    int x, y;        // top-left, pixels
+    int scale;       // pixels per font dot
+    uint colour;     // rgba8, a = opacity
+    uint count;      // characters
+    uint pad0, pad1, pad2;
+    uint chars[MAX_CHARS];
+};
+
+layout(binding = 2, std430) readonly buffer Ui {
+    uint glyphs[256];  // two words per ASCII code
+    TextItem items[];
+};
+
+layout(push_constant) uniform Params {
+    vec4 bar;        // x, y, width, height in pixels
+    vec2 videoSize;  // 0: no video
+    float progress;  // 0..1
+    float time;      // seconds
+    float fade;      // 0: the screen, 1: black
+    uint itemCount;
+    float ui;        // pixels per UI unit
+    float pad;
+};
+
+vec3 unpackColour(uint c) { return vec3(c & 0xffu, (c >> 8) & 0xffu, (c >> 16) & 0xffu) / 255.0; }
+
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+
+// 1 where the item's glyph covers pixel p.
+bool glyphAt(uint i, ivec2 p) {
+    int scale = items[i].scale;
+    ivec2 local = p - ivec2(items[i].x, items[i].y);
+    int cw = 6 * scale, ch = 8 * scale;
+    if (local.x < 0 || local.y < 0 || local.y >= ch || local.x >= int(items[i].count) * cw) return false;
+    int col = local.x / cw;
+    ivec2 cell = (local - ivec2(col * cw, 0)) / scale;
+    if (cell.x >= 5 || cell.y >= 7) return false;
+    uint code = items[i].chars[col] & 0x7fu;
+    int bit = cell.y * 5 + cell.x;
+    uint word = glyphs[code * 2u + uint(bit >> 5)];
+    return ((word >> uint(bit & 31)) & 1u) != 0u;
+}
+
+void main() {
+    ivec2 size = imageSize(outImg);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+
+    vec3 col;
+    if (videoSize.x > 0.0) {
+        // Fill the screen (crop the long side), drifting in very slowly.
+        float s = max(float(size.x) / videoSize.x, float(size.y) / videoSize.y);
+        vec2 shown = vec2(size) / (videoSize * s);
+        vec2 vuv = (uv - 0.5) * shown / (1.0 + 0.02 * (0.5 + 0.5 * sin(time * 0.11))) + 0.5;
+        col = texture(video, vuv).rgb;
+        col *= 0.78;
+    } else {
+        // No video: dark rock with a faint lava glow from below.
+        float n = hash(floor(vec2(pixel) / (4.0 * ui)));
+        col = mix(vec3(0.025, 0.026, 0.03), vec3(0.05, 0.045, 0.045), n);
+        col += vec3(0.35, 0.09, 0.02) * pow(uv.y, 4.0) * (0.75 + 0.25 * sin(time * 0.8 + uv.x * 6.0));
+    }
+    // Vignette, and darker towards the bottom where the text sits.
+    vec2 d = uv - 0.5;
+    col *= 1.0 - 0.55 * dot(d, d) * 2.0;
+    col *= mix(1.0, 0.28, smoothstep(0.5, 1.0, uv.y));
+    col *= mix(1.0, 0.6, smoothstep(0.22, 0.0, uv.y));
+
+    // Progress bar: a dark track with a thin light frame, filled in lava amber
+    // with a slow shimmer.
+    vec2 p = vec2(pixel) + 0.5;
+    float frame = max(1.0, floor(ui * 0.5));
+    vec2 lo = bar.xy, hi = bar.xy + bar.zw;
+    if (all(greaterThanEqual(p, lo - frame)) && all(lessThan(p, hi + frame))) {
+        bool inside = all(greaterThanEqual(p, lo)) && all(lessThan(p, hi));
+        if (!inside) {
+            col = mix(col, vec3(0.85, 0.82, 0.76), 0.55);
+        } else {
+            float x = (p.x - lo.x) / bar.z;
+            if (x <= progress) {
+                vec3 a = vec3(0.86, 0.32, 0.06), b = vec3(1.0, 0.74, 0.32);
+                vec3 fill = mix(a, b, x);
+                float t = (p.y - lo.y) / bar.w;
+                fill *= 0.82 + 0.3 * (1.0 - t);
+                float sweep = fract(time * 0.35);
+                fill += vec3(0.25, 0.18, 0.08) * exp(-pow((x / max(progress, 0.001) - sweep) * 9.0, 2.0));
+                col = fill;
+            } else {
+                col = mix(col, vec3(0.0), 0.65);
+            }
+        }
+    }
+
+    // Text with a drop shadow.
+    for (uint i = 0u; i < itemCount; ++i) {
+        int sh = max(1, items[i].scale / 2);
+        uint colour = items[i].colour;
+        vec3 c = unpackColour(colour);
+        float a = float(colour >> 24) / 255.0;
+        if (glyphAt(i, pixel)) {
+            col = mix(col, c, a);
+        } else if (glyphAt(i, pixel - ivec2(sh))) {
+            col = mix(col, vec3(0.0), 0.7 * a);
+        }
+    }
+
+    col *= 1.0 - fade;
+    imageStore(outImg, pixel, vec4(col, 1.0));
+}
