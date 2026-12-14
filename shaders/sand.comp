@@ -1,0 +1,289 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "reactions.glsl"
+
+// Sand and mud: granular materials that fall when nothing holds them up.
+//
+// Runs after the liquids each tick, one workgroup per brick on the liquids'
+// active list (the same indirect dispatch), so it costs nothing where nothing
+// was disturbed: a dig, a blast or flowing water wakes the bricks around it,
+// and sand that moves keeps its own brick and the bricks beside it awake.
+// A vein the generator left hanging over a cave stays put until then.
+//
+// Rules, decided for every voxel of the brick from one snapshot of the brick
+// and one voxel around it (shared memory):
+//   - sand falls a voxel into open space below (air, water or a thin plant,
+//     which it buries). A column falls together within the brick, so a
+//     ceiling of sand comes down as a slab rather than grain by grain;
+//   - sand that can't fall slides one voxel down a slope (to the side and
+//     down, both open), so heaps settle at about 45 degrees. The side is the
+//     same for the whole map on one tick, turning every tick;
+//   - mud clings: with rock (anything solid that is not sand or mud) beside
+//     it, it stays. Unheld it drops in clumps (a column 1 tick in
+//     MUD_DROP_CHANCE) and slides only rarely, so it keeps steep sides.
+//     Water beside it (MUD_WET_MIN) turns it to slurry that slides like sand;
+//   - in water both sink more slowly, and swap places with the water.
+//
+// Moves are pushed by the voxel that moves: it writes its target (which may
+// be in the next brick) and clears itself unless something falls into it.
+// Within the brick every move is decided from the snapshot, so no two
+// voxels pick the same target. Across bricks a neighbour may have moved
+// first; the worst case is a grain lost where two meet. Accepted, like the
+// liquids' fronts.
+//
+// Afterwards: the bricks around a move are woken for the next tick, a brick
+// that sand arrives in is marked solid at once, and the light cells of the
+// brick are refreshed (emission and openness, as light_init does) when its
+// materials changed this tick or something arrived in it last tick.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(binding = 0, r8ui) uniform uimage3D materialImg;
+layout(binding = 1, r8ui) uniform uimage3D waterCur;  // the liquids' result this tick (images swapped)
+layout(binding = 3, r8ui) uniform uimage3D brickOcc;
+layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
+layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
+layout(binding = 9, std430) buffer Changed { uint changed[]; };
+layout(binding = 10, std430) buffer ActiveList {
+    uint groupsX;
+    uint groupsY;
+    uint groupsZ;
+    uint materialChanges;
+    uint bricks[];
+};
+layout(binding = 15, r32ui) uniform uimage3D gasEmit;
+layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
+layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+
+const int SRC = 10;  // the brick (1..8) and one voxel around it
+shared uint src[SRC * SRC * SRC];  // (material << 8) | water
+shared uint sharedAnyGranular;
+shared uint sharedMoved;
+shared uint sharedPending;
+shared uint sharedWake;  // bit per neighbouring brick, (x + 3y + 9z) of offsets -1..1
+shared uint sharedHot[8];
+shared uint sharedAir[8];
+shared uint sharedBeacon[8];
+shared uint sharedCrystal[8];
+
+const ivec3 UP = ivec3(0, 1, 0);
+const ivec3 SIDES[4] = ivec3[4](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+
+int srcIndex(ivec3 s) { return s.x + SRC * (s.y + SRC * s.z); }
+uint matS(ivec3 s) { return src[srcIndex(s)] >> 8; }
+uint waterS(ivec3 s) { return src[srcIndex(s)] & 0xffu; }
+bool inBrick(ivec3 s) { return all(greaterThanEqual(s, ivec3(1))) && all(lessThanEqual(s, ivec3(8))); }
+bool inTile(ivec3 s) { return all(greaterThanEqual(s, ivec3(0))) && all(lessThan(s, ivec3(SRC))); }
+// Open: what a grain can move into. Lava is not (sand rests on it).
+bool openS(ivec3 s) {
+    if (!inTile(s)) return false;
+    uint m = matS(s);
+    return m == MAT_AIR || isThinPlant(m);
+}
+bool granularS(ivec3 s) { return inTile(s) && isGranular(matS(s)); }
+// Rock-like: holds mud that touches it.
+bool hardS(ivec3 s) {
+    if (!inTile(s)) return true;
+    uint m = matS(s);
+    return m != MAT_AIR && m != MAT_LAVA && !isThinPlant(m) && !isGranular(m);
+}
+
+// One roll per brick column per tick (so a column of mud drops together).
+bool roll(ivec3 s, uint salt, uint n, ivec3 origin) {
+    ivec3 w = worldVoxel(origin + s - 1);
+    return hash3(uvec3(w.x, w.z, pc.misc.w * 7919u + salt)) % n == 0u;
+}
+
+bool wetS(ivec3 s) {
+    if (waterS(s + UP) >= MUD_WET_MIN && openS(s + UP)) return true;
+    for (int i = 0; i < 4; ++i) {
+        ivec3 n = s + SIDES[i];
+        if (openS(n) && waterS(n) >= MUD_WET_MIN) return true;
+    }
+    return false;
+}
+
+bool heldS(ivec3 s) {
+    if (matS(s) != MAT_MUD || wetS(s)) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (hardS(s + SIDES[i])) return true;
+    }
+    return false;
+}
+
+// Whether the grain at s may drop this tick if there is room (its own rules,
+// not the room).
+bool mayDrop(ivec3 s, ivec3 origin) {
+    uint m = matS(s);
+    if (m == MAT_SAND) return true;
+    return !heldS(s) && (wetS(s) || roll(s, 31u, MUD_DROP_CHANCE, origin));
+}
+
+// Whether the grain at s falls straight down this tick: room below, or the
+// grain below (in this brick) falls too. Whole columns go together.
+bool falls(ivec3 s, ivec3 origin) {
+    ivec3 k = s;
+    for (int i = 0; i < 9; ++i) {
+        if (!mayDrop(k, origin)) return false;
+        ivec3 b = k - UP;
+        if (openS(b)) {
+            // The column's foot: into water only now and then (it sinks slowly).
+            return waterS(b) < 32u || roll(b, 57u, SAND_SINK_CHANCE, origin);
+        }
+        if (!inBrick(b) || !granularS(b)) return false;
+        k = b;
+    }
+    return false;
+}
+
+// The water under a falling column, which goes up to the column's top.
+uint footWater(ivec3 s) {
+    ivec3 k = s;
+    for (int i = 0; i < 9; ++i) {
+        ivec3 b = k - UP;
+        if (openS(b)) return waterS(b);
+        k = b;
+    }
+    return 0u;
+}
+
+void wake(ivec3 s) {
+    ivec3 o = ivec3(floor(vec3(s - 1) / 8.0)) + 1;  // 0..2
+    atomicOr(sharedWake, 1u << uint(o.x + 3 * o.y + 9 * o.z));
+}
+
+// Writes a grain into voxel q (window coordinates), possibly in another brick.
+void putGrain(ivec3 q, uint m, bool otherBrick) {
+    imageStore(materialImg, pV(q), uvec4(m));
+    imageStore(waterCur, pV(q), uvec4(0u));
+    if (otherBrick) {
+        ivec3 b = q >> 3;
+        uint occ = imageLoad(brickOcc, pB(b)).r;
+        if ((occ & OCC_SOLID) == 0u) imageStore(brickOcc, pB(b), uvec4(occ | OCC_SOLID));
+        imageAtomicOr(coarseOcc, pC(q >> 5), OCC_SOLID);
+        uint total = uint(brickDims().x * brickDims().y * brickDims().z);
+        atomicOr(changed[(1u - pc.misc.y) * total + brickIndex(b)], CHANGED_BIT | MATERIAL_BIT);
+        atomicOr(dirty[coarseIndex(q >> 5)], DIRTY_TERRAIN);
+    }
+}
+
+void main() {
+    const uint brick = bricks[gl_WorkGroupID.x];
+    const ivec3 origin = brickCoord(brick) * 8;
+    const ivec3 local = ivec3(gl_LocalInvocationID);
+    const uint lid = gl_LocalInvocationIndex;
+    if (lid == 0u) {
+        sharedAnyGranular = 0u;
+        sharedMoved = 0u;
+        sharedPending = 0u;
+        sharedWake = 0u;
+    }
+    if (lid < 8u) {
+        sharedHot[lid] = 0u;
+        sharedAir[lid] = 0u;
+        sharedBeacon[lid] = 0u;
+        sharedCrystal[lid] = 0u;
+    }
+    barrier();
+    // Only bricks holding sand or mud have anything to do, and those that
+    // sand arrived in last tick (their light needs refreshing).
+    uint own = imageLoad(materialImg, pV(origin + local)).r;
+    if (isGranular(own)) atomicOr(sharedAnyGranular, 1u);
+    barrier();
+    uint total = uint(brickDims().x * brickDims().y * brickDims().z);
+    bool arrived = (changed[pc.misc.y * total + brick] & MATERIAL_BIT) != 0u;
+    if (sharedAnyGranular == 0u && !arrived) return;
+
+    if (sharedAnyGranular != 0u) {
+        for (uint i = lid; i < uint(SRC * SRC * SRC); i += 512u) {
+            ivec3 s = ivec3(int(i) % SRC, (int(i) / SRC) % SRC, int(i) / (SRC * SRC));
+            ivec3 g = origin + s - 1;
+            uint m = MAT_ROCK;
+            uint w = 0u;
+            if (inVolume(g)) {
+                m = imageLoad(materialImg, pV(g)).r;
+                if (m == MAT_AIR) w = imageLoad(waterCur, pV(g)).r;
+            }
+            src[i] = (m << 8) | w;
+        }
+        barrier();
+
+        ivec3 s = local + 1;
+        ivec3 p = origin + local;
+        uint m = matS(s);
+        if (isGranular(m)) {
+            bool fell = falls(s, origin);
+            bool topFalls = inBrick(s + UP) && granularS(s + UP) && falls(s + UP, origin);
+            ivec3 target = s;
+            if (fell) {
+                target = s - UP;
+            } else if (!heldS(s)) {
+                // Slide: down a slope to this tick's side.
+                ivec3 dir = SIDES[(pc.misc.w + uint(worldVoxel(origin).y >> 3)) & 3u];
+                bool may = m == MAT_SAND || wetS(s) || roll(s + dir, 73u, MUD_SLIDE_CHANCE, origin);
+                bool room = openS(s + dir) && openS(s + dir - UP) && !openS(s - UP);
+                if (room && may) {
+                    target = s + dir - UP;
+                } else if (room || openS(s - UP)) {
+                    atomicOr(sharedPending, 1u);  // would move, held back by chance
+                }
+            }
+            if (target != s) {
+                uint moveWater = fell ? footWater(s) : waterS(target);
+                putGrain(origin + target - 1, m, !inBrick(target));
+                if (!topFalls) {
+                    imageStore(materialImg, pV(p), uvec4(MAT_AIR));
+                    imageStore(waterCur, pV(p), uvec4(moveWater));
+                }
+                atomicOr(sharedMoved, 1u);
+                wake(target);
+                wake(s + UP);
+                for (int i = 0; i < 4; ++i) {
+                    wake(s + SIDES[i]);
+                    wake(s + UP + SIDES[i]);
+                }
+                // A puff of dust where it lands, now and then.
+                if ((hash3(uvec3(p) + uvec3(pc.misc.w)) & 7u) == 0u) {
+                    imageAtomicAdd(gasEmit, pL((origin + target - 1) >> 2), 1u << EMIT_STEAM_SHIFT);
+                    uint tiles = uint(gasTileDims().x * gasTileDims().y * gasTileDims().z);
+                    atomicOr(gasChanged[pc.misc.y * tiles + gasTileIndex((origin + target - 1) >> 5)], CHANGED_BIT | 63u);
+                }
+            }
+        }
+        memoryBarrierImage();
+        barrier();
+    }
+
+    if (lid == 0u) {
+        if (sharedMoved != 0u || sharedPending != 0u) {
+            ivec3 b0 = origin >> 3;
+            for (int i = 0; i < 27; ++i) {
+                if ((sharedWake & (1u << uint(i))) == 0u && !(i == 13 && sharedPending != 0u)) continue;
+                ivec3 b = b0 + ivec3(i % 3, (i / 3) % 3, i / 9) - 1;
+                if (any(lessThan(b, ivec3(0))) || any(greaterThanEqual(b, brickDims()))) continue;
+                atomicOr(changed[(1u - pc.misc.y) * total + brickIndex(b)], CHANGED_BIT);
+            }
+            atomicOr(changed[(1u - pc.misc.y) * total + brick], CHANGED_BIT);
+        }
+        if (sharedMoved != 0u) {
+            atomicAdd(materialChanges, 1u);
+            atomicOr(dirty[coarseIndex(origin >> 5)], DIRTY_TERRAIN);
+        }
+    }
+    if (sharedMoved == 0u && !arrived) return;
+
+    // Light sources and openness of the brick's 2x2x2 light cells.
+    uint m = imageLoad(materialImg, pV(origin + local)).r;
+    uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
+    if (isHot(m)) atomicAdd(sharedHot[cell], 1u);
+    if (m == MAT_BEACON) atomicAdd(sharedBeacon[cell], 1u);
+    if (isCrystal(m)) atomicAdd(sharedCrystal[cell], 1u);
+    if (m == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
+    barrier();
+    if (lid < 8u) {
+        ivec3 c = (origin >> 2) + ivec3(int(lid & 1u), int((lid >> 1) & 1u), int(lid >> 2));
+        imageStore(lightInit, pL(c),
+                   cellLightSourceAt(c, float(sharedHot[lid]), float(sharedBeacon[lid]), float(sharedCrystal[lid]), float(sharedAir[lid])));
+    }
+}

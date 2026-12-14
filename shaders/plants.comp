@@ -19,13 +19,23 @@
 //       to dead vines; a dead vine revives in beacon light;
 //     red heat (lava light) kills living plants; toxic gas kills them; flame
 //       or lava touching them burns them away (dead vines too);
-//     a vine or fungus with nothing holding it up drops away.
+//     a vine or fungus with nothing holding it up drops away;
+//   and crystals, where the light has green in it (anything but their own
+//   purple glow: beacons, lava, daylight):
+//     crust spreads over bare rock beside it, within its cluster (a sphere
+//       of CRYSTAL_CLUSTER_M around a centre set per 4 m cell);
+//     lit crust starts spikes into the open air in front of it, and a lit
+//       spike's tip grows on along its way to a length set per spike;
+//     a spike with nothing at its base shatters.
+//   A crystal change refreshes its light cell's emission at once and counts
+//   as a material change, so the light around it updates.
 //   Changes mark the chunk as kept, and new plant voxels mark their brick and
 //   coarse cell as holding something solid for the ray marcher.
 // pc.misc.x == 1: after the generator fills a box (pc.camPos.xyz, size
 //   pc.camFwd.xyz, window voxels), hang dead vines from its cave ceilings,
 //   one invocation per voxel column. Runs before stored chunks are put back,
-//   so kept terrain (with burnt or living vines) wins.
+//   so kept terrain (with burnt or living vines) wins. Also seeds dormant
+//   crystal clusters on floors and ceilings (crust and a few short spikes).
 //
 // Plants are materials, so they stream, save and dig like the rest of the
 // terrain. Fungi and vines stand in air voxels: the miner walks through them
@@ -37,7 +47,14 @@ layout(binding = 0, r8ui) uniform uimage3D materialImg;
 layout(binding = 1, r8ui) uniform readonly uimage3D waterA;
 layout(binding = 3, r8ui) uniform uimage3D brickOcc;
 layout(binding = 4, r32ui) uniform uimage3D coarseOcc;
+layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
 layout(binding = 9, std430) buffer Changed { uint changed[]; };
+layout(binding = 10, std430) buffer ActiveList {
+    uint groupsX;
+    uint groupsY;
+    uint groupsZ;
+    uint materialChanges;
+};
 layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
@@ -73,6 +90,79 @@ void setMat(ivec3 p, uint m, bool fromAir) {
     }
 }
 
+// Recomputes the light source of light cell lc (same rule as light_init).
+void refreshLight(ivec3 lc) {
+    int hot = 0, beacon = 0, crystal = 0, air = 0;
+    for (int j = 0; j < 64; ++j) {
+        uint m = imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r;
+        if (isHot(m)) hot++;
+        if (m == MAT_BEACON) beacon++;
+        if (isCrystal(m)) crystal++;
+        if (m == MAT_AIR) air++;
+    }
+    imageStore(lightInit, pL(lc), cellLightSourceAt(lc, float(hot), float(beacon), float(crystal), float(air)));
+    atomicAdd(materialChanges, 1u);
+}
+
+// The crystal cluster a voxel belongs to: true if world voxel w lies inside
+// its 4 m cell's cluster sphere (cells without one: false). One cluster per
+// cell, its sphere inside the cell, so a cluster never meets another's.
+const int CRYSTAL_CELL = 20;  // voxels (4 m)
+bool inCrystalCluster(ivec3 w, float seedShare, float reach) {
+    ivec3 cell = ivec3(floor(vec3(w) / float(CRYSTAL_CELL)));
+    if (hash01(cell + ivec3(613, 71, 29)) >= seedShare) return false;
+    float r = CRYSTAL_CLUSTER_M / pc.params.y;
+    vec3 centre = vec3(cell * CRYSTAL_CELL) + r + vec3(hash01(cell + ivec3(1, 0, 0)), hash01(cell + ivec3(0, 1, 0)),
+                                                        hash01(cell + ivec3(0, 0, 1))) * (float(CRYSTAL_CELL) - 2.0 * r);
+    float edge = r * reach * (0.75 + 0.25 * hash01(w >> 1));
+    return distance(vec3(w) + 0.5, centre) < edge;
+}
+
+int spikeMaxLen(ivec3 w, uint d) {
+    return SPIKE_MIN_LEN + int(hash01(w + ivec3(int(d) * 17, 5, 3)) * float(SPIKE_MAX_LEN - SPIKE_MIN_LEN + 1));
+}
+
+// One look at crystal voxel p (crust or spike). green: the light's green
+// part (not the crystals' own) at its open face, as a growth chance 0..65535.
+void crystalTick(ivec3 p, uint m, uint roll, uint rng) {
+    if (isSpike(m)) {
+        ivec3 d = spikeDir(m);
+        uint base = matAt(p - d);
+        if (base == MAT_AIR || isThinPlant(base)) {  // nothing holds it
+            setMat(p, MAT_AIR, false);
+            refreshLight(p >> 2);
+            return;
+        }
+        ivec3 tip = p + d;
+        if (!emptyAir(tip)) return;
+        float green = texelFetch(lightTex, pL(p >> 2), 0).g;
+        uint life = uint(smoothstep(CRYSTAL_LIGHT_MIN, CRYSTAL_LIGHT_FULL, green) * 65535.0);
+        if (roll >= ((SPIKE_GROW * life) >> 16)) return;
+        // Its length so far, back to the crust (or rock) it stands on.
+        int len = 1;
+        while (len < SPIKE_MAX_LEN && matAt(p - d * len) == m) ++len;
+        ivec3 root = worldVoxel(p - d * len);
+        if (len < spikeMaxLen(root, m - MAT_SPIKE)) {
+            setMat(tip, m, true);
+            if ((tip >> 2) != (p >> 2)) refreshLight(tip >> 2);
+        }
+        return;
+    }
+    // Crust: start a spike into an open face, the face set per voxel.
+    uint f = (rng >> 24) % 6u;
+    ivec3 front = p + FACES[f];
+    if (!emptyAir(front)) return;
+    float green = texelFetch(lightTex, pL(front >> 2), 0).g;
+    uint life = uint(smoothstep(CRYSTAL_LIGHT_MIN, CRYSTAL_LIGHT_FULL, green) * 65535.0);
+    ivec3 w = worldVoxel(p);
+    if (hash01(w + ivec3(int(f), 911, 3)) < SPIKE_STRANDS && roll < ((SPIKE_START * life) >> 16)) {
+        // FACES order is +y -y +x -x +z -z; spike ids go +x -x +y -y +z -z.
+        const uint toSpike[6] = uint[6](2u, 3u, 0u, 1u, 4u, 5u);
+        setMat(front, MAT_SPIKE + toSpike[f], true);
+        refreshLight(front >> 2);
+    }
+}
+
 // Length a vine strand may grow to, set by its column.
 int vineMaxLen(ivec3 p) {
     ivec3 w = worldVoxel(p);
@@ -92,6 +182,10 @@ void growTick() {
         ivec3 p = c * 4 + ivec3(int(r & 3u), int((r >> 2) & 3u), int((r >> 4) & 3u));
         uint roll = (r >> 8) & 0xffffu;
         uint m = imageLoad(materialImg, pV(p)).r;
+        if (isCrystal(m)) {
+            crystalTick(p, m, roll, r);
+            continue;
+        }
         if (!bareRock(m) && !isPlant(m)) continue;
 
         // Where the plant meets the air: its own cell for fungi and vines,
@@ -99,6 +193,7 @@ void growTick() {
         ivec3 airCell = c;
         bool touchesHot = false;
         int mossBeside = 0;
+        int crustBeside = 0;
         if (!isThinPlant(m)) {
             int open = -1;
             for (int f = 0; f < 6; ++f) {
@@ -106,6 +201,7 @@ void growTick() {
                 if (n == MAT_AIR && open < 0) open = f;
                 if (isHot(n)) touchesHot = true;
                 if (n == MAT_MOSS) mossBeside++;
+                if (n == MAT_CRYSTAL) crustBeside++;
             }
             if (open < 0) continue;  // buried: nothing to do
             // Moss also spreads up and down a step of rough floor or wall.
@@ -121,7 +217,17 @@ void growTick() {
         }
         vec3 light = texelFetch(lightTex, pL(airCell), 0).rgb;
         vec4 gas = texelFetch(gasTex, pL(airCell), 0) * 255.0;
-        float blue = light.b - 0.6 * light.r;
+        // Crust spreads over lit bare rock beside it, inside its cluster.
+        if (bareRock(m) && crustBeside > 0) {
+            uint life = uint(smoothstep(CRYSTAL_LIGHT_MIN, CRYSTAL_LIGHT_FULL, light.g) * 65535.0);
+            if (roll < ((CRYSTAL_SPREAD * life) >> 16) && inCrystalCluster(worldVoxel(p), CRYSTAL_SEED_CELLS, 1.0)) {
+                setMat(p, MAT_CRYSTAL, false);
+                refreshLight(p >> 2);
+            }
+            continue;
+        }
+        // Blue light: the crystals' purple (no green) does not feed plants.
+        float blue = min(light.b - 0.6 * light.r, 2.5 * light.g);
         float life = smoothstep(PLANT_LIGHT_MIN, PLANT_LIGHT_FULL, blue);
         bool lit = blue > PLANT_LIGHT_MIN;
         bool burn = touchesHot || gas.a >= float(PLANT_FLAME_MIN);
@@ -207,6 +313,33 @@ void seedDeadVines() {
             }
         }
         ceiling = bareRock(m);
+    }
+    // Dormant crystal clusters: crust on floor and ceiling rock inside a
+    // cluster sphere, with short spikes standing out of some of it.
+    bool wasAir = false;
+    for (int y = top; y >= base.y; --y) {
+        ivec3 p = ivec3(x, y, z);
+        uint m = imageLoad(materialImg, pV(p)).r;
+        bool air = m == MAT_AIR && imageLoad(waterA, pV(p)).r == 0u;
+        // Floor: rock under air (seen going down); ceiling: rock over air.
+        bool floorRock = bareRock(m) && wasAir;
+        bool ceilRock = bareRock(m) && y > base.y && imageLoad(materialImg, pV(p - UP)).r == MAT_AIR &&
+                        imageLoad(waterA, pV(p - UP)).r == 0u;
+        if ((floorRock || ceilRock) && inCrystalCluster(worldVoxel(p), CRYSTAL_SEED_CELLS, CRYSTAL_SEED_REACH)) {
+            imageStore(materialImg, pV(p), uvec4(MAT_CRYSTAL));
+            ivec3 w = worldVoxel(p);
+            ivec3 d = floorRock ? UP : -UP;
+            if (hash01(w + ivec3(7, 1, 2)) < SPIKE_STRANDS * 1.4) {
+                int len = 1 + int(hash01(w + ivec3(3, 3, 9)) * 2.99);
+                for (int k = 1; k <= len; ++k) {
+                    ivec3 q = p + d * k;
+                    if (q.y < base.y || q.y > top || imageLoad(materialImg, pV(q)).r != MAT_AIR ||
+                        imageLoad(waterA, pV(q)).r != 0u) break;
+                    imageStore(materialImg, pV(q), uvec4(floorRock ? MAT_SPIKE + 2u : MAT_SPIKE + 3u));
+                }
+            }
+        }
+        wasAir = air;
     }
 }
 

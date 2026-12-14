@@ -200,8 +200,8 @@ struct EditRequest {
     // Share of the voxels inside the radius removed this time, 1..255 (255:
     // all). The drill takes small bites so it advances steadily.
     uint32_t chance = 255;
-    // Beacon only: the way the post grows from the centre voxel,
-    // 0..5 = +x -x +y -y +z -z.
+    // Beacon: the way the post grows from the centre voxel, 0..5 = +x -x +y
+    // -y +z -z. Blast: which octant of a big blast this is (1..8; 0 whole).
     uint32_t direction = 2;
 };
 
@@ -210,6 +210,7 @@ struct ChargeView {
     int id = 0;
     float centre[3] = {};  // voxels
     float blink = 0.0f;    // brightness of its light, 0..1
+    bool big = false;      // the big plastic charge (drawn as a block)
 };
 
 // What the centre of the screen looked at, a frame or two ago.
@@ -353,7 +354,9 @@ public:
     };
     WaterStats waterStats();
     // Voxels of each material id in the window. Slow (reads the volume back). For tests.
-    std::array<uint64_t, 16> materialCounts();
+    // Voxels of each material in the window (slow: reads it all back). With
+    // where, also the world voxels (as metres) of material find, every Nth.
+    std::array<uint64_t, 64> materialCounts(int find = -1, std::vector<std::array<float, 3>>* where = nullptr);
 
     // Terrain edits for the next flow tick (at most 64 a tick; more wait).
     void queueEdit(const EditRequest& edit);
@@ -420,6 +423,7 @@ private:
         Plants,
         OccNear,
         MarchPre,
+        Sand,
         PassCount
     };
 

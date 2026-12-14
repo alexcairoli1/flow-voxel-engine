@@ -29,13 +29,35 @@ const uint MAT_FUNGUS = 12u;      // a fungus cap on mossy floor, in the air vox
 const uint MAT_VINE = 13u;        // a living vine strand hanging from mossy ceiling: not solid to walk
 const uint MAT_DEAD_VINE = 14u;   // a dead, dried vine strand (generated in the dark; revives in beacon light)
 const uint MAT_GRANITE = 15u;     // the sinkhole's casing: the map's edge, no tool breaks it
-// Material ids fit in 4 bits (nearby.comp packs them so): 15 was the last free one.
+// Crystals (plants.comp): glow purple, grow outward in light from other sources.
+const uint MAT_CRYSTAL = 16u;     // crystal crust that replaced the rock face it grew on
+const uint MAT_SPIKE = 17u;       // 17..22: a crystal spike voxel growing along +x -x +y -y +z -z
+// Granular materials (sand.comp): fall when nothing holds them up.
+const uint MAT_SAND = 23u;        // pours: falls into open space below and slides down slopes
+const uint MAT_MUD = 24u;         // sticky: clings to rock beside it and drops in clumps; wet mud slumps
+// Material ids fit in 6 bits (nearby.comp packs them so, with 2 bits of water).
+const uint MAT_COUNT = 25u;
 // MAT_LAVA is liquid: its amount lives in the fluid images like water's.
 // A cell holds water when its material is AIR, lava when it is LAVA.
 
 // Plants that stand in an air voxel: thin, not walls. Sonar reads them as air.
 bool isThinPlant(uint m) { return m >= MAT_FUNGUS && m <= MAT_DEAD_VINE; }
 bool isPlant(uint m) { return m >= MAT_MOSS && m <= MAT_DEAD_VINE; }
+
+bool isSpike(uint m) { return m >= MAT_SPIKE && m < MAT_SPIKE + 6u; }
+bool isCrystal(uint m) { return m >= MAT_CRYSTAL && m < MAT_SPIKE + 6u; }
+// The way a spike grows (0..5 = +x -x +y -y +z -z) as a unit step.
+ivec3 spikeDir(uint m) {
+    uint d = m - MAT_SPIKE;
+    ivec3 v = ivec3(0);
+    v[d >> 1] = (d & 1u) == 0u ? 1 : -1;
+    return v;
+}
+bool isGranular(uint m) { return m == MAT_SAND || m == MAT_MUD; }
+// What a pickaxe, drill or blast breaks (sources and granite stay).
+bool isBreakable(uint m) {
+    return m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON || isPlant(m) || isCrystal(m) || isGranular(m);
+}
 
 bool isHot(uint m) { return m == MAT_LAVA || m == MAT_MAGMA || m == MAT_LAVA_VENT; }
 bool isSource(uint m) { return m == MAT_SPRING || (m >= MAT_LAVA_VENT && m <= MAT_SEEP); }
@@ -54,14 +76,20 @@ const uint WATER_CAP = 255u;
 const vec3 LAVA_LIGHT = vec3(1.0, 0.32, 0.06) * 6.0;
 // Light emitted by a light cell holding a beacon (any amount of one): a cold blue.
 const vec3 BEACON_LIGHT = vec3(0.10, 0.42, 1.0) * 5.0;
+// Light emitted by a light cell of crystal (up to CRYSTAL_GLOW_FULL voxels of
+// it): a deep purple with NO green, so crystals can tell their own light
+// from other light (they grow in the green part: plants.comp).
+const vec3 CRYSTAL_LIGHT = vec3(0.55, 0.0, 1.0) * 0.8;
+const float CRYSTAL_GLOW_FULL = 6.0;
 
 // What a light cell (4x4x4 voxels) gives light propagation, from how many of
-// its voxels are hot, beacon and air: emission (rgb) and openness (a). Hot
+// its voxels are hot, beacon, crystal and air: emission (rgb) and openness (a). Hot
 // voxels emit only with some air in the cell (an exposed surface). Used by
 // light_init, edit and liquid_sim alike.
-vec4 cellLightSource(float hot, float beacon, float air) {
+vec4 cellLightSource(float hot, float beacon, float crystal, float air) {
     float lava = hot * step(0.5, air) / 64.0;
-    return vec4(LAVA_LIGHT * lava + BEACON_LIGHT * min(beacon, 1.0), air / 64.0);
+    float glow = sqrt(min(crystal / CRYSTAL_GLOW_FULL, 1.0)) * step(0.5, air);
+    return vec4(LAVA_LIGHT * lava + BEACON_LIGHT * min(beacon, 1.0) + CRYSTAL_LIGHT * glow, air / 64.0);
 }
 
 // How warm light reads on the thermal views (sonar, map): lava's red light
@@ -167,8 +195,8 @@ float daylightAt(vec3 w) {
 }
 
 // cellLightSource for window light cell c, with the daylight of the sinkhole.
-vec4 cellLightSourceAt(ivec3 c, float hot, float beacon, float air) {
-    vec4 s = cellLightSource(hot, beacon, air);
+vec4 cellLightSourceAt(ivec3 c, float hot, float beacon, float crystal, float air) {
+    vec4 s = cellLightSource(hot, beacon, crystal, air);
     if (sinkholeWorld() && air > 0.0) s.rgb += skyLight(worldPos(vec3(c * 4 + 2)) * pc.params.y) * (air / 64.0);
     return s;
 }
@@ -269,7 +297,9 @@ const uint EDIT_GAS_BLAST = 2u;  // burning explosive gas: a weaker, ragged blas
 const uint EDIT_BORE = 3u;       // vehicle drill: removes rock and basalt, breaches magma as lava
 const uint EDIT_BEACON = 4u;     // places a light beacon: a post of up to 3 voxels from the centre
                                  // voxel along direction info.w (0..5: +x -x +y -y +z -z)
-// Every other kind also removes beacons it reaches.
+// Every other kind also removes beacons, plants, crystals, sand and mud it reaches.
+// A big blast is sent as 8 EDIT_BLAST edits, one per octant of its box
+// (info.w = 1 + octant; 0 = the whole box), so 8 workgroups share the work.
 const uint MAX_GAS_BLASTS = 256u;
 const uint MAX_CPU_EDITS = 64u;
 const uint MAX_CHARGES = 16u;
@@ -280,6 +310,6 @@ const int SPOT_SHADOW_RES = 256;
 
 struct Edit {
     vec4 posRadius;  // centre in voxels, radius in voxels
-    uvec4 info;      // x kind, y seed, z chance per voxel (1..255, 255 always), w beacon direction
+    uvec4 info;      // x kind, y seed, z chance per voxel (1..255, 255 always), w beacon direction or blast part
 };
 

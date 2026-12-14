@@ -9,8 +9,8 @@
 //   pc.misc.x == 0: the player's edits for this frame (cpuEdits, direct dispatch)
 //   pc.misc.x == 1: blasts asked for by burning gas last tick (blasts, indirect)
 //
-// Every kind but EDIT_BEACON carves a ragged sphere: rock, basalt,
-// beacons and plants become air. EDIT_BEACON places a beacon post instead. The vehicle
+// Every kind but EDIT_BEACON carves a ragged sphere: rock, basalt, sand,
+// mud, crystals, beacons and plants become air (isBreakable). EDIT_BEACON places a beacon post instead. The vehicle
 // drill (bore) also breaches magma as lava. Blasts also
 // free magma as full lava cells, boil water in the crater to steam, set the
 // air alight out to BLAST_FIRE_REACH times the radius (so explosive gas there
@@ -63,6 +63,23 @@ void main() {
     if (any(lessThanEqual(size, ivec3(0)))) return;
     barrier();
 
+    // A big blast comes as 8 edits, each carrying out one octant of the box
+    // (split on the light cell boundary at the centre, so each light cell
+    // is refreshed by one of them), so its work spreads over 8 workgroups.
+    if (kind == EDIT_BLAST && e.info.w != 0u) {
+        uint part = e.info.w - 1u;
+        ivec3 mid = clamp((ivec3(floor(c)) >> 2) << 2, lo, hi + 1);
+        for (int a = 0; a < 3; ++a) {
+            if ((part & (1u << uint(a))) == 0u) {
+                hi[a] = mid[a] - 1;
+            } else {
+                lo[a] = mid[a];
+            }
+        }
+        size = hi - lo + 1;
+        if (any(lessThanEqual(size, ivec3(0)))) return;
+    }
+
     const ivec3 seedOffset = ivec3(int(seed & 1023u), int((seed >> 10) & 1023u), int((seed >> 20) & 1023u));
     // A beacon: a short post from the centre voxel out along its direction,
     // into open air only (it stops at rock, lava or another beacon). Water
@@ -92,7 +109,7 @@ void main() {
         if (chance < 255u && (hash3(uvec3(p + seedOffset)) & 255u) >= chance) continue;
         uint m = imageLoad(materialImg, pV(p)).r;
         uint newMat = m;
-        if (m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON || isPlant(m)) {
+        if (isBreakable(m)) {
             newMat = MAT_AIR;
         } else if (freesMagma && m == MAT_MAGMA) {
             newMat = MAT_LAVA;
@@ -118,6 +135,18 @@ void main() {
     ivec3 gd = gasDims();
     ivec3 glo = max(ivec3(floor((c - fireR) / 4.0)), ivec3(0));
     ivec3 ghi = min(ivec3(floor((c + fireR) / 4.0)), gd - 1);
+    if (kind == EDIT_BLAST && e.info.w != 0u) {
+        // Octant of the gas cells too, split at the centre's cell.
+        uint part = e.info.w - 1u;
+        ivec3 mid = ivec3(floor(c)) >> 2;
+        for (int a = 0; a < 3; ++a) {
+            if ((part & (1u << uint(a))) == 0u) {
+                ghi[a] = min(ghi[a], mid[a] - 1);
+            } else {
+                glo[a] = max(glo[a], mid[a]);
+            }
+        }
+    }
     if (blast) {
         ivec3 gsize = ghi - glo + 1;
         uint gcount = uint(gsize.x * gsize.y * gsize.z);
@@ -128,7 +157,7 @@ void main() {
             if (dd > fireR * fireR) continue;
             vec4 g = imageLoad(gasA, pL(q));
             g.a = 1.0;
-            if (kind == EDIT_BLAST && dd < r * r) g.r = min(1.0, g.r + float(BLAST_DUST) / 255.0);
+            if (dd < r * r) g.r = min(1.0, g.r + float(kind == EDIT_BLAST ? BLAST_DUST : GAS_BLAST_DUST) / 255.0);
             imageStore(gasA, pL(q), g);
         }
     }
@@ -161,15 +190,18 @@ void main() {
                     }
                 }
             }
-            // Beacons in a second loop, only where the cell is not all air:
-            // counting them in the loop above made llvmpipe crash.
+            // Beacons and crystals in a second loop, only where the cell is not
+            // all air: counting them in the loop above made llvmpipe crash.
             int beacon = 0;
+            int crystal = 0;
             if (air < 64) {
                 for (int j = 0; j < 64; ++j) {
-                    if (imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r == MAT_BEACON) beacon++;
+                    uint m = imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r;
+                    if (m == MAT_BEACON) beacon++;
+                    if (isCrystal(m)) crystal++;
                 }
             }
-            imageStore(lightInit, pL(lc), cellLightSourceAt(lc, float(hot), float(beacon), float(air)));
+            imageStore(lightInit, pL(lc), cellLightSourceAt(lc, float(hot), float(beacon), float(crystal), float(air)));
         }
     }
 

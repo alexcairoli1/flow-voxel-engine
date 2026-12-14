@@ -6,8 +6,8 @@
 // buffer (binding 26) for the CPU's collision and movement, every frame.
 // The box starts at window voxel pc.camPos.xyz and is pc.camFwd.xyz voxels
 // (x a multiple of 4). One byte per voxel, x fastest, four to a word from
-// word pc.misc.y: bits 0-3 the material, bit 4 water at least a quarter full,
-// bit 5 nearly full. Voxels outside the window read as rock.
+// word pc.misc.y: bits 0-5 the material, bit 6 water at least a quarter full,
+// bit 7 nearly full. Voxels outside the window read as rock.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -26,7 +26,7 @@ void main() {
         if (inVolume(p)) {
             uint m = imageLoad(materialImg, pV(p)).r;
             uint w = m == MAT_AIR ? imageLoad(waterA, pV(p)).r : 0u;
-            b = (m & 15u) | (w >= 64u ? 16u : 0u) | (w >= 200u ? 32u : 0u);
+            b = (m & 63u) | (w >= 64u ? 64u : 0u) | (w >= 200u ? 128u : 0u);
         }
         word |= b << (8 * j);
     }

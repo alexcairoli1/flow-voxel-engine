@@ -317,6 +317,17 @@ void sinkholeGenerate(ivec3 q) {
             if (abs(vein) < 0.014 + 0.02 * smoothstep(-200.0, -250.0, m.z) && spread > 0.1) mat = MAT_MAGMA;
             else if (m.z < -238.0 + 3.0 * snoise(w / 18.0)) mat = MAT_BASALT;
         }
+        // Beds of sand (the dry series) and mud (the drowned series) under
+        // the garden: they hold until something disturbs them (sand.comp).
+        if (mat == MAT_ROCK && m.z < SK_FLOOR - 4.0 && m.z > SK_HOT + 4.0 && (m.z > SK_SEAL_TOP + 2.0 || m.z < SK_SEAL_BOT - 2.0)) {
+            float bed = snoise(vec3(m.x / 14.0, m.y / 14.0, m.z / 2.2) + vec3(17.3, 4.1, 9.9));
+            float patchN = snoise(m / 26.0 + vec3(2.0, 7.0, 1.0));
+            // Held at the start: rock under it and beside it where caves are.
+            if (bed > 0.50 && patchN > -0.05 && !skAirAt(p - ivec3(0, 1, 0)) && !skAirAt(p + ivec3(1, 0, 0)) &&
+                !skAirAt(p - ivec3(1, 0, 0)) && !skAirAt(p + ivec3(0, 0, 1)) && !skAirAt(p - ivec3(0, 0, 1))) {
+                mat = m.z > SK_SEAL_BOT ? MAT_MUD : MAT_SAND;
+            }
+        }
         if (mat == MAT_ROCK || mat == MAT_BASALT) {
             vec3 up = w + vec3(0.0, vs, 0.0), down = w - vec3(0.0, vs, 0.0);
             // The rim stream rises from a spring under a boulder, and the

@@ -30,8 +30,8 @@ namespace {
 
 // A scripted tool action for headless tests, at a given frame.
 struct ScriptEvent {
-    enum Kind { Dig, Charge, Detonate, Use, Beacon } kind;
-    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge, 3 beacon
+    enum Kind { Dig, Charge, Detonate, Use, Beacon, BigCharge } kind;
+    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge, 3 beacon, 4 big charge
     int holdFrames = 1;   // Use: frames to hold the button
     int frame = 0;
     float position[3] = {};  // metres
@@ -72,6 +72,7 @@ struct Options {
     bool listSources = false;
     bool waterStats = false;
     bool plantStats = false;
+    int findMaterial = -1;  // --find-material: list where it is (with --plant-stats)
     int plantSpeed = 1;
     bool noFog = false;
     bool noXray = false;
@@ -161,6 +162,8 @@ void printUsage() {
         "  --prepass               march prepass on (same image; off by default, slower on the RTX 3070; F6 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
+        "  --find-material N  with --plant-stats: print where (every 97th voxel of) material N is\n"
+        "  --bigcharge F:x,y,z headless: place a big plastic charge at frame F (repeatable)\n"
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
         "  --snap F            headless: also save frame F, named after --screenshot plus _fF (repeatable)\n"
         "  --snap-every N      headless: also save every Nth frame (for making videos)\n"
@@ -171,7 +174,7 @@ void printUsage() {
         "  --mute              start with the sound off (F2 toggles it in the window)\n"
         "  --speakers S        auto, stereo or 5.1 (default auto: 5.1 when the sound device has 6 or more\n"
         "                      channels; headless: stereo unless 5.1 is asked for, the .wav gets 6 channels)\n"
-        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge or beacon,\n"
+        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge, beacon or bigcharge,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "  --model PATH[@x,y,z[,yaw]]   place a voxel model (.vox from MagicaVoxel, or .fvm) at x,y,z metres\n"
@@ -239,6 +242,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--list-sources") o.listSources = true;
         else if (a == "--water-stats") o.waterStats = true;
         else if (a == "--plant-stats") o.plantStats = true;
+        else if (a == "--find-material") o.findMaterial = std::atoi(next());
         else if (a == "--plant-speed") o.plantSpeed = std::max(0, std::atoi(next()));
         else if (a == "--no-fog") o.noFog = true;
         else if (a == "--no-xray") o.noXray = true;
@@ -339,10 +343,12 @@ Options parseOptions(int argc, char** argv) {
         } else if (a == "--also-camera") {
             std::array<float, 5> c{};
             if (parseCamera(next(), c.data())) o.extraCameras.push_back(c);
-        } else if (a == "--dig" || a == "--charge" || a == "--beacon") {
+        } else if (a == "--dig" || a == "--charge" || a == "--beacon" || a == "--bigcharge") {
             ScriptEvent ev;
-            const ScriptEvent::Kind kind =
-                a == "--dig" ? ScriptEvent::Dig : (a == "--charge" ? ScriptEvent::Charge : ScriptEvent::Beacon);
+            const ScriptEvent::Kind kind = a == "--dig"         ? ScriptEvent::Dig
+                                           : a == "--charge"    ? ScriptEvent::Charge
+                                           : a == "--bigcharge" ? ScriptEvent::BigCharge
+                                                                : ScriptEvent::Beacon;
             if (!parseScript(next(), kind, ev)) {
                 std::fprintf(stderr, "Bad value for %s (want F:x,y,z)\n", a.c_str());
                 std::exit(2);
@@ -359,7 +365,7 @@ Options parseOptions(int argc, char** argv) {
             std::string rest = colon == std::string::npos ? "" : v.substr(colon + 1);
             const size_t comma = rest.find(',');
             const std::string name = rest.substr(0, comma);
-            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : (name == "beacon" ? 3 : 0));
+            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : (name == "beacon" ? 3 : (name == "bigcharge" ? 4 : 0)));
             if (comma != std::string::npos) ev.holdFrames = std::max(1, std::atoi(rest.substr(comma + 1).c_str()));
             o.script.push_back(ev);
         } else if (a == "--detonate") {
@@ -1057,19 +1063,21 @@ int runHeadless(const Options& o) {
         for (const ScriptEvent& ev : o.script) {
             if (ev.kind == ScriptEvent::Use && frame >= ev.frame && frame < ev.frame + ev.holdFrames) {
                 const Tools::Tool kTools[] = {Tools::Tool::Pickaxe, Tools::Tool::Drill, Tools::Tool::Charge,
-                                              Tools::Tool::Beacon};
-                tools.select(kTools[std::clamp(ev.tool, 0, 3)]);
+                                              Tools::Tool::Beacon, Tools::Tool::BigCharge};
+                tools.select(kTools[std::clamp(ev.tool, 0, 4)]);
                 held = true;
                 pressed = pressed || frame == ev.frame;
             }
             if (ev.frame != frame || ev.kind == ScriptEvent::Use) continue;
             if (ev.kind == ScriptEvent::Dig) tools.digAt(engine, ev.position, ev.radius);
             if (ev.kind == ScriptEvent::Charge) tools.placeCharge(ev.position);
+            if (ev.kind == ScriptEvent::BigCharge) tools.placeCharge(ev.position, true);
             if (ev.kind == ScriptEvent::Beacon) tools.placeBeacon(engine, ev.position);
             if (ev.kind == ScriptEvent::Detonate) tools.detonateAll(time);
             std::printf("frame %4d | %s\n", frame,
                         ev.kind == ScriptEvent::Dig      ? "dig"
                         : ev.kind == ScriptEvent::Charge ? "charge placed"
+                        : ev.kind == ScriptEvent::BigCharge ? "big charge placed"
                         : ev.kind == ScriptEvent::Beacon ? "beacon placed"
                                                          : "detonate");
         }
@@ -1282,11 +1290,20 @@ int runHeadless(const Options& o) {
     }
     if (o.plantStats) {
         vkDeviceWaitIdle(gpu.device());
-        const std::array<uint64_t, 16> n = engine.materialCounts();
+        std::vector<std::array<float, 3>> where;
+        const std::array<uint64_t, 64> n = engine.materialCounts(o.findMaterial, &where);
+        for (size_t i = 0; i < where.size() && i < 40; ++i) {
+            std::printf("  material %d at %.1f %.1f %.1f m\n", o.findMaterial, where[i][0], where[i][1], where[i][2]);
+        }
         std::printf("Plants: moss %llu, fungi %llu, vines %llu, dead vines %llu voxels (beacon %llu)\n",
                     static_cast<unsigned long long>(n[11]), static_cast<unsigned long long>(n[12]),
                     static_cast<unsigned long long>(n[13]), static_cast<unsigned long long>(n[14]),
                     static_cast<unsigned long long>(n[10]));
+        uint64_t spikes = 0;
+        for (int i = 17; i < 23; ++i) spikes += n[size_t(i)];
+        std::printf("Crystals: crust %llu, spikes %llu voxels; sand %llu, mud %llu voxels\n",
+                    static_cast<unsigned long long>(n[16]), static_cast<unsigned long long>(spikes),
+                    static_cast<unsigned long long>(n[23]), static_cast<unsigned long long>(n[24]));
     }
     std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),
                 static_cast<unsigned long long>(gasBlasts));
@@ -1586,6 +1603,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_2) tools.select(Tools::Tool::Drill);
                 if (e.key.key == SDLK_3) tools.select(Tools::Tool::Charge);
                 if (e.key.key == SDLK_4) tools.select(Tools::Tool::Beacon);
+                if (e.key.key == SDLK_5) tools.select(Tools::Tool::BigCharge);
                 if (e.key.key == SDLK_X) detonatePressed = true;
                 if (e.key.key == SDLK_G) fx.gasFog = !fx.gasFog;
                 if (e.key.key == SDLK_M) fx.microM = fx.microM > 0.0f ? 0.0f : (microOn > 0.0f ? microOn : 12.0f);
@@ -1925,7 +1943,7 @@ int runWindowed(const Options& o) {
                     std::snprintf(l5, sizeof(l5), "DRIVING %.1f M/S   W/S THROTTLE  A/D STEER  MOUSE LOOK/AIM  LMB DRILL  E GET OUT",
                                   std::abs(avatar.vehicle.speed));
                 } else {
-                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-4 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
+                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-5 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
                                   avatar.mode == Avatar::Mode::Fly ? "FLYING" : "ON FOOT", tools.toolName(), aim,
                                   tools.chargeCount(), avatar.mode == Avatar::Mode::Fly ? "WALK" : "FLY");
                 }
