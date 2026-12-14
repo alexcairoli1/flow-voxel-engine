@@ -2,12 +2,16 @@
 
 #include "imgui.h"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cctype>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 
 namespace fs = std::filesystem;
 
@@ -56,6 +60,19 @@ int paletteInUse(const VoxelModel& m) {
 Editor::Editor(std::string modelDir) : modelDir_(std::move(modelDir)) {
     std::error_code ec;
     fs::create_directories(modelDir_, ec);
+    // The fal.ai key: FAL_KEY, else the one remembered in the user's settings folder.
+    if (char* pref = SDL_GetPrefPath("FlowVoxel", "AssetEditor")) {
+        keyFile_ = std::string(pref) + "fal_key.txt";
+        SDL_free(pref);
+    }
+    if (const char* env = std::getenv("FAL_KEY")) {
+        std::snprintf(falKey_, sizeof(falKey_), "%s", env);
+    } else if (!keyFile_.empty()) {
+        std::ifstream f(keyFile_);
+        std::string k;
+        std::getline(f, k);
+        std::snprintf(falKey_, sizeof(falKey_), "%s", k.c_str());
+    }
     newFromTemplate(TemplateKind::Human, templateOptions_);
     refreshFileList();
 }
@@ -451,10 +468,7 @@ void Editor::leftPanel(int, int height) {
                               "limbs turn at their top, heads at their bottom.");
     }
 
-    if (ImGui::CollapsingHeader("From an image (AI)")) {
-        ImGui::TextWrapped("Coming next: pick a picture of a character, animal or object, and an AI model turns "
-                           "it into 3D; the editor fits it to a template's bones and to the palette.");
-    }
+    imagePanel();
 
     if (ImGui::CollapsingHeader("File", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::PushItemWidth(-ImGui::GetFontSize() * 3.5f);
@@ -476,6 +490,191 @@ void Editor::leftPanel(int, int height) {
         ImGui::EndChild();
     }
     ImGui::End();
+}
+
+// --- Picture to model ------------------------------------------------------------
+
+namespace {
+
+float defaultHeight(TemplateKind kind) {
+    switch (kind) {
+    case TemplateKind::Human: return 1.8f;
+    case TemplateKind::Animal: return 0.9f;
+    case TemplateKind::Tree: return 2.4f;
+    case TemplateKind::Fungus: return 0.8f;
+    case TemplateKind::Crate: return 0.6f;
+    default: return 1.0f;
+    }
+}
+
+std::string lowerExt(const std::string& path) {
+    std::string e = fs::path(path).extension().string();
+    for (char& c : e) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return e;
+}
+
+bool isPicture(const std::string& path) {
+    const std::string e = lowerExt(path);
+    return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".webp";
+}
+
+}  // namespace
+
+void Editor::dropFile(const std::string& path) {
+    const std::string e = lowerExt(path);
+    if (isPicture(path)) {
+        std::snprintf(picture_, sizeof(picture_), "%s", path.c_str());
+        status_ = "Picture: " + fs::path(path).filename().string() + ". Make a 3D model from it in the left panel.";
+    } else if (e == ".glb") {
+        openMesh(path);
+    } else if (e == ".fvm" || e == ".vox") {
+        open(path);
+    } else {
+        status_ = "Drop a picture (.png, .jpg), a mesh (.glb) or a model (.fvm, .vox)";
+    }
+}
+
+bool Editor::openMesh(const std::string& path) {
+    std::string error;
+    ImportMesh m;
+    if (!loadGlb(path, m, error)) {
+        status_ = "Could not open the mesh: " + error;
+        return false;
+    }
+    mesh_ = std::move(m);
+    hasMesh_ = true;
+    meshName_ = fs::path(path).stem().string();
+    std::snprintf(meshPath_, sizeof(meshPath_), "%s", path.c_str());
+    importVersion_ = 0;  // a new mesh: a new undo step
+    if (!reimport()) return false;
+    std::snprintf(name_, sizeof(name_), "%s", meshName_.c_str());
+    std::snprintf(path_, sizeof(path_), "%s", defaultSavePath().c_str());
+    frameModel();
+    return true;
+}
+
+bool Editor::reimport() {
+    if (!hasMesh_) return false;
+    VoxelModel m;
+    std::string error;
+    if (!voxeliseMesh(mesh_, importOptions_, m, error)) {
+        status_ = "Could not make voxels: " + error;
+        return false;
+    }
+    m.name = meshName_;
+    const bool fresh = importVersion_ != 0 && doc_.version() == importVersion_;
+    doc_.replace(std::move(m), !fresh);
+    importVersion_ = doc_.version();
+    templateFresh_ = false;
+    selected_ = -1;
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "%zu triangles -> %zu voxels in %zu parts", mesh_.triangleCount(),
+                  doc_.model().solidCount(), doc_.model().parts.size());
+    status_ = msg;
+    return true;
+}
+
+void Editor::browseForPicture() {
+    static const SDL_DialogFileFilter filters[] = {{"Pictures", "png;jpg;jpeg;webp"}, {"Meshes", "glb"}};
+    SDL_ShowOpenFileDialog(
+        [](void* self, const char* const* files, int) {
+            if (files == nullptr || files[0] == nullptr) return;
+            auto* ed = static_cast<Editor*>(self);
+            std::lock_guard<std::mutex> lock(ed->pickedMutex_);
+            ed->picked_ = files[0];
+        },
+        this, static_cast<SDL_Window*>(window_), filters, 2, nullptr, false);
+}
+
+void Editor::imagePanel() {
+    {
+        std::string picked;
+        {
+            std::lock_guard<std::mutex> lock(pickedMutex_);
+            picked.swap(picked_);
+        }
+        if (!picked.empty()) dropFile(picked);
+    }
+    // A finished cloud job: its mesh becomes the model.
+    const std::string done = cloud_.takeResult();
+    if (!done.empty()) openMesh(done);
+
+    if (!ImGui::CollapsingHeader("From a picture (AI)", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    ImGui::TextWrapped("A picture of one character, animal or thing, on a plain background, seen from the front.");
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 4.5f);
+    ImGui::InputText("Picture", picture_, sizeof(picture_));
+    ImGui::PopItemWidth();
+    if (window_ != nullptr) {
+        ImGui::SameLine();
+        if (ImGui::Button("...")) browseForPicture();
+        ImGui::SetItemTooltip("Choose a picture (or drop one on the window)");
+    }
+
+    const char* fits[] = {"Human", "Animal", "Tree", "Fungus", "Crate", "No bones (one part)"};
+    int fit = int(importOptions_.fit);
+    bool again = false;
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 4.5f);
+    if (ImGui::Combo("Bones", &fit, fits, 6)) {
+        importOptions_.fit = TemplateKind(fit);
+        importOptions_.heightMetres = defaultHeight(importOptions_.fit);
+        again = true;
+    }
+    ImGui::SetItemTooltip("Whose bones the model gets: the voxels are split into that template's parts");
+    again |= ImGui::SliderFloat("Height", &importOptions_.heightMetres, 0.2f, 4.0f, "%.2f m");
+    again |= ImGui::SliderInt("Colours", &importOptions_.colours, 2, 48);
+    ImGui::PopItemWidth();
+    if (ImGui::Button("Turn 90")) {
+        importOptions_.quarterTurns = (importOptions_.quarterTurns + 1) % 4;
+        again = true;
+    }
+    ImGui::SetItemTooltip("Turn the mesh until the model faces you in the Front view (1)");
+    ImGui::SameLine();
+    again |= ImGui::Checkbox("Solid inside", &importOptions_.fillInside);
+    if (again && hasMesh_) reimport();
+
+    ImGui::Spacing();
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 4.5f);
+    ImGui::InputText("fal.ai key", falKey_, sizeof(falKey_), ImGuiInputTextFlags_Password);
+    ImGui::PopItemWidth();
+    ImGui::SetItemTooltip("Your API key from fal.ai (Dashboard > Keys). Each picture is one paid TRELLIS.2 run.");
+    ImGui::Checkbox("Remember the key on this PC", &rememberKey_);
+
+    const CloudImport::Status st = cloud_.status();
+    const bool busy = cloud_.busy();
+    ImGui::BeginDisabled(busy || picture_[0] == 0 || falKey_[0] == 0);
+    if (ImGui::Button("Make a 3D model (fal.ai)", ImVec2(-1, 0))) {
+        if (rememberKey_ && !keyFile_.empty()) {
+            std::ofstream f(keyFile_, std::ios::binary | std::ios::trunc);
+            f << falKey_ << "\n";
+        }
+        cloud_.start(picture_, falKey_, (fs::path(modelDir_) / "meshes").string());
+    }
+    ImGui::EndDisabled();
+    if (busy) {
+        char line[160];
+        if (st.stage == CloudImport::Stage::Queued && st.queuePosition >= 0) {
+            std::snprintf(line, sizeof(line), "%s (place %d), %.0f s", stageName(st.stage), st.queuePosition + 1, st.seconds);
+        } else {
+            std::snprintf(line, sizeof(line), "%s, %.0f s", stageName(st.stage), st.seconds);
+        }
+        const float spin = float(ImGui::GetTime() * 2.0);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.4f, 0.6f + 0.4f * std::sin(spin)), "%s", line);
+        if (ImGui::Button("Cancel", ImVec2(-1, 0))) cloud_.cancel();
+    } else if (st.stage == CloudImport::Stage::Failed) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.4f, 1.0f));
+        ImGui::TextWrapped("%s", st.message.c_str());
+        ImGui::PopStyleColor();
+    } else if (st.stage == CloudImport::Stage::Done) {
+        ImGui::TextDisabled("Made in %.0f s", st.seconds);
+    }
+
+    ImGui::Spacing();
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 4.5f);
+    ImGui::InputText("Mesh", meshPath_, sizeof(meshPath_));
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
+    if (ImGui::Button("Open")) openMesh(meshPath_);
+    ImGui::SetItemTooltip("Or turn any .glb mesh into voxels (meshes the AI made are kept in my-models/meshes)");
 }
 
 void Editor::partTree(int part, const std::vector<std::vector<int>>& children) {

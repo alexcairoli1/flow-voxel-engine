@@ -2,10 +2,12 @@
 
 `fve --editor` opens the asset editor: make characters, animals, plants and
 objects out of voxels on bones, for the game's voxel models
-([voxel-models.md](voxel-models.md)). It is the first half of the creator
-designed in the "voxel asset creator" mockups (A: template editor). The
-second half (B: turn a picture into a voxel model with AI) comes next and has
-a placeholder in the left panel.
+([voxel-models.md](voxel-models.md)). It combines the two halves of the creator
+designed in the "voxel asset creator" mockups: A, a template editor, and B,
+turning a picture into a voxel model with AI.
+
+On Windows, double-click `open-editor.bat` in the repository folder (or drop a
+picture, `.glb` mesh or model on it).
 
 ![The editor](images/asset-editor/paint.jpg)
 
@@ -43,6 +45,43 @@ a placeholder in the left panel.
 Parts grow when painted past their box (up to 255 voxels a side). One model
 voxel is 6.7 cm, a third of a world voxel; the human template is 1.93 m.
 
+## From a picture (AI)
+
+The "From a picture (AI)" panel on the left:
+
+1. **Picture**: type a path, click `...` to choose one, or drop the file on the
+   window. One character, animal or thing, on a plain background, seen
+   from the front, works best.
+2. **fal.ai key**: the image-to-3D model runs on [fal.ai](https://fal.ai)
+   (TRELLIS.2, `fal-ai/trellis-2`) on your own account, and each picture is
+   one paid run. Make a key under Dashboard > Keys and paste it in.
+   "Remember the key" keeps it in your settings folder
+   (`%APPDATA%\FlowVoxel\AssetEditor\fal_key.txt`); `FAL_KEY` in the
+   environment also works.
+3. **Make a 3D model**: the picture goes to fal's file store, the job waits in
+   fal's queue and runs (about half a minute to a few minutes), and the mesh
+   comes back as a `.glb` in `my-models/meshes`. Cancel stops it.
+4. The mesh becomes voxels straight away:
+   - **Bones**: which template's bones it gets (human, animal, tree,
+     fungus, crate, or none for a one-part prop). Each voxel goes to the
+     template part nearest the same place in the template, scaled to the
+     same box, and the pivots come along. A model posed like the template
+     (arms down) splits best; check the parts with Solo and fix them with
+     "Paint into this part".
+   - **Height** (metres), **Colours** (the palette it is reduced to,
+     2 to 48, k-means), **Turn 90** (until it faces you in the Front view)
+     and **Solid inside**. These rebuild the model until you edit it.
+5. Edit, preview and save it like any other model.
+
+Any `.glb` (glTF binary) mesh opens the same way, under "Mesh". Draco or
+meshopt compressed meshes are not supported yet. HTTPS goes through the
+`curl.exe` that Windows 10 and 11 ship, so nothing else needs installing.
+The key is sent in a header file that is deleted afterwards, never on a
+command line.
+
+A local option (TripoSR on the GPU, free and offline) is planned behind the
+same panel.
+
 ## In the game
 
 Saved models go to `my-models` next to `fve.exe`. In the game, K places the
@@ -66,16 +105,24 @@ moves: `leg`/`shin`/`thigh`/`foot`, `arm`/`forearm`/`hand`, `head`, `neck`,
   ImGui draws over it with dynamic rendering (enabled in `gpu.cpp`; core in
   Vulkan 1.3), then it is copied to the window.
 - `src/model_gpu.*`: the model buffer, shared by the game and the editor.
+- `src/editor/mesh_import.*`: `.glb` loading (cgltf, stb_image) and the
+  voxeliser (surface sampling with texture colours, inside fill, k-means
+  palette, splitting into a template's parts).
+- `src/editor/cloud_import.*`: the fal.ai job (upload, queue, poll, download)
+  on a worker thread through curl.
 - `src/editor/editor_app.cpp`: the window loop, and the headless self-test.
 - Dear ImGui v1.91.9b is in `third_party/imgui` (MIT); the font is Roboto
-  Medium (Apache 2.0, `assets/fonts`).
+  Medium (Apache 2.0, `assets/fonts`); cgltf v1.15 (MIT) and stb_image
+  v2.34 (public domain / MIT) are in `third_party/cgltf` and `third_party/stb`.
 
 ## Self-test
 
 `fve --editor --headless --editor-test DIR` checks every template (one root
 bone, voxels), a mirrored paint stroke (symmetric), undo and redo, erase,
-fill, a part growing, save and open again, and writes screenshots of the
-editor (1600x900) into DIR. Add `--edit PATH` to also open a model.
+fill, a part growing, save and open again, voxelising a made-up cube (solid,
+the right size), and writes screenshots of the editor (1600x900) into DIR.
+Add `--edit PATH` to also open a model, and `--editor-mesh PATH[@fit]` to
+also turn a `.glb` into voxels with a template's bones.
 
 | | | |
 |---|---|---|

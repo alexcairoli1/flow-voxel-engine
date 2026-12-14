@@ -1,6 +1,7 @@
 #include "editor/editor_app.h"
 
 #include "editor/editor.h"
+#include "editor/mesh_import.h"
 #include "editor/model_viewer.h"
 #include "gpu.h"
 #include "swapchain.h"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -293,6 +295,64 @@ int runSelfTest(const EditorOptions& o) {
     editor.newFromTemplate(TemplateKind::Crate, {});
     headlessFrame(editor, viewer, version, W, H, 0, 0, (fs::path(dir) / "editor_crate.ppm").string());
 
+    // The voxeliser on a made-up mesh: a closed 1 m cube, red on top, comes
+    // out solid, 15 voxels a side, in two colours.
+    {
+        ImportMesh cube;
+        const float v[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+        for (const auto& p : v) {
+            cube.positions.insert(cube.positions.end(), p, p + 3);
+            cube.uvs.insert(cube.uvs.end(), {0.0f, 0.0f});
+            const bool top = p[1] > 0.5f;
+            cube.colours.insert(cube.colours.end(), {top ? 0.9f : 0.2f, 0.2f, 0.2f});
+        }
+        const uint32_t f[12][3] = {{0, 2, 1}, {0, 3, 2}, {4, 5, 6}, {4, 6, 7}, {0, 1, 5}, {0, 5, 4},
+                                   {3, 7, 6}, {3, 6, 2}, {0, 4, 7}, {0, 7, 3}, {1, 2, 6}, {1, 6, 5}};
+        for (const auto& t : f) {
+            cube.indices.insert(cube.indices.end(), t, t + 3);
+            cube.triMaterial.push_back(-1);
+        }
+        VoxeliseOptions vo;
+        vo.fit = TemplateKind::Count;
+        vo.heightMetres = 1.0f;
+        vo.colours = 2;
+        VoxelModel vm;
+        std::string err;
+        if (!voxeliseMesh(cube, vo, vm, err)) return fail(err.c_str());
+        const ModelPart& p = vm.parts[0];
+        std::printf("Voxelised cube: %d x %d x %d, %zu voxels\n", p.size[0], p.size[1], p.size[2], vm.solidCount());
+        if (p.size[1] != 15 || vm.solidCount() != size_t(p.size[0]) * size_t(p.size[1]) * size_t(p.size[2])) {
+            return fail("the voxelised cube is not solid");
+        }
+        if (vm.palette[2].r == 0 && vm.palette[1].r == 0) return fail("the cube's colours");
+    }
+    // The cloud job's error path (only with FVE_EDITOR_CLOUD_CHECK set: it
+    // sends a request with a made-up key and expects a clean failure).
+    if (std::getenv("FVE_EDITOR_CLOUD_CHECK") != nullptr) {
+        CloudImport job;
+        const std::string pic = (fs::path(dir) / "editor_human.ppm").string();
+        job.start(pic, "not-a-real-key", (fs::path(dir) / "cloud").string());
+        for (int i = 0; i < 600 && job.busy(); ++i) SDL_Delay(100);
+        const CloudImport::Status st = job.status();
+        std::printf("Cloud check: %s: %s\n", stageName(st.stage), st.message.c_str());
+        if (st.stage != CloudImport::Stage::Failed) return fail("the cloud job with a made-up key did not fail cleanly");
+    }
+    if (!o.testMesh.empty()) {
+        const char* fits[] = {"human", "animal", "tree", "fungus", "crate", "none"};
+        for (int k = 0; k < 6; ++k) {
+            if (o.testMeshFit == fits[k]) editor.importOptions().fit = TemplateKind(k);
+        }
+        editor.importOptions().heightMetres = editor.importOptions().fit == TemplateKind::Human ? 1.8f : 0.9f;
+        if (!editor.openMesh(o.testMesh)) return fail(editor.status().c_str());
+        std::printf("Mesh %s: %s\n", o.testMesh.c_str(), editor.status().c_str());
+        editor.setCamera(0.6f, 0.25f, 0.0f);
+        editor.frameModel();
+        headlessFrame(editor, viewer, version, W, H, 0, 0, (fs::path(dir) / "editor_mesh.ppm").string());
+        editor.setPose(Editor::Pose::Walk);
+        editor.advancePose(0.5f);
+        headlessFrame(editor, viewer, version, W, H, 0, 0, (fs::path(dir) / "editor_mesh_walk.ppm").string());
+        editor.setPose(Editor::Pose::Rest);
+    }
     if (!o.open.empty()) {
         if (!editor.open(o.open)) return fail(editor.status().c_str());
         headlessFrame(editor, viewer, version, W, H, 0, 0, (fs::path(dir) / "editor_opened.ppm").string());
@@ -319,7 +379,8 @@ int runWindow(const EditorOptions& o) {
         ImGuiContextGuard imgui(gpu, window, scale);
         ModelViewer viewer(gpu, baseDirectory() + "shaders");
         Editor editor(baseDirectory() + "my-models");
-        if (!o.open.empty()) editor.open(o.open);
+        editor.setWindow(window);
+        if (!o.open.empty()) editor.dropFile(o.open);
         uint64_t version = 0;
 
         VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -344,6 +405,7 @@ int runWindow(const EditorOptions& o) {
                 ImGui_ImplSDL3_ProcessEvent(&e);
                 if (e.type == SDL_EVENT_QUIT) running = false;
                 if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) resize = true;
+                if (e.type == SDL_EVENT_DROP_FILE && e.drop.data != nullptr) editor.dropFile(e.drop.data);
             }
             if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
                 SDL_Delay(30);

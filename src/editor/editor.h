@@ -1,8 +1,11 @@
 #pragma once
 
+#include "editor/cloud_import.h"
 #include "editor/edit_model.h"
+#include "editor/mesh_import.h"
 #include "editor/model_viewer.h"
 
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -56,6 +59,15 @@ public:
     bool screenOf(const int mv[3], int width, int height, float out[2]) const;
     const std::string& status() const { return status_; }
 
+    // Picture to model. window: the SDL_Window (for the file dialog), or null.
+    void setWindow(void* window) { window_ = window; }
+    // A file dropped on the window: a picture, a mesh (.glb) or a model.
+    void dropFile(const std::string& path);
+    // Loads a .glb and turns it into the model (with importOptions()).
+    bool openMesh(const std::string& path);
+    VoxeliseOptions& importOptions() { return importOptions_; }
+    bool reimport();  // again from the same mesh with the current options
+
 private:
     struct Ray {
         float o[3], d[3];
@@ -74,6 +86,8 @@ private:
     void partTree(int part, const std::vector<std::vector<int>>& children);
     void refreshFileList();
     void shortcuts();
+    void imagePanel();
+    void browseForPicture();
 
     EditModel doc_;
     std::string modelDir_;
@@ -113,6 +127,22 @@ private:
     float time_ = 0.0f;
     float uiScale_ = 1.0f;
     float leftW_ = 0, rightW_ = 0, menuH_ = 0, bottomH_ = 0;
+
+    // Picture to model.
+    CloudImport cloud_;
+    ImportMesh mesh_;
+    bool hasMesh_ = false;
+    std::string meshName_;
+    VoxeliseOptions importOptions_;
+    uint64_t importVersion_ = 0;  // the model's version right after an import (unchanged: still fresh)
+    char picture_[512] = {};
+    char meshPath_[512] = {};
+    char falKey_[128] = {};
+    bool rememberKey_ = true;
+    std::string keyFile_;
+    void* window_ = nullptr;
+    std::mutex pickedMutex_;
+    std::string picked_;  // from the file dialog (another thread)
 
     // Preview pose.
     Pose pose_ = Pose::Rest;

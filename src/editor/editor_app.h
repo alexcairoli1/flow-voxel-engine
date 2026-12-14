@@ -10,6 +10,8 @@ struct EditorOptions {
     uint32_t width = 1600, height = 900;
     std::string open;        // a model to open at the start (.fvm or .vox)
     std::string testDir;     // headless: where the self-test writes its screenshots
+    std::string testMesh;    // headless: also turn this .glb into voxels (fitted to testMeshFit)
+    std::string testMeshFit = "animal";
 };
 
 // fve --editor: the asset editor (src/editor/editor.h). Headless, a

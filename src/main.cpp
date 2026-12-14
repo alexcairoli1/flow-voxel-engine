@@ -114,6 +114,8 @@ struct Options {
     bool editor = false;         // the asset editor instead of the game
     std::string editPath;        // editor: a model to open
     std::string editorTestDir;   // headless editor self-test output
+    std::string editorMesh;      // headless editor self-test: also import this .glb
+    std::string editorMeshFit = "animal";
     std::string modelCheck;      // load a model, print it, check the .fvm round trip, exit
     std::string modelSave;       // with --model-check: also save it as .fvm here
 };
@@ -193,7 +195,9 @@ void printUsage() {
         "  --editor            open the asset editor (templates, painting, palette, bones, poses); models are\n"
         "                      saved in my-models next to the exe and K places them in the game.\n"
         "                      With --headless: the editor's self-test, screenshots into --editor-test DIR\n"
-        "  --edit PATH         open the asset editor with this model (.fvm or .vox)\n"
+        "  --edit PATH         open the asset editor with this model (.fvm, .vox), mesh (.glb) or picture\n"
+        "  --editor-mesh PATH[@fit]   headless editor self-test: also turn this .glb into voxels, with the bones\n"
+        "                      of human, animal, tree, fungus, crate or none (default animal)\n"
         "  --editor-test DIR   headless editor self-test: where its screenshots and test model go\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
         "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off),\n"
@@ -412,6 +416,14 @@ Options parseOptions(int argc, char** argv) {
         } else if (a == "--edit") {
             o.editor = true;
             o.editPath = next();
+        } else if (a == "--editor-mesh") {
+            o.editor = true;
+            o.editorMesh = next();
+            const size_t at = o.editorMesh.rfind('@');
+            if (at != std::string::npos) {
+                o.editorMeshFit = o.editorMesh.substr(at + 1);
+                o.editorMesh = o.editorMesh.substr(0, at);
+            }
         } else if (a == "--editor-test") {
             o.editor = true;
             o.editorTestDir = next();
@@ -2097,6 +2109,8 @@ int main(int argc, char** argv) {
             e.height = options.height;
             e.open = options.editPath;
             e.testDir = options.editorTestDir;
+            e.testMesh = options.editorMesh;
+            e.testMeshFit = options.editorMeshFit;
             result = runEditor(e);
         } else {
             result = options.headless ? runHeadless(options) : runWindowed(options);
