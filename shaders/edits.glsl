@@ -16,4 +16,6 @@ layout(binding = 19, std430) buffer Edits {
     // Per spot, three vec4: position (voxels), range (voxels); direction,
     // cos of the outer cone angle; colour, cos of the inner cone angle.
     vec4 spots[MAX_SPOTS * 3u];
+    uvec4 beaconInfo;  // x: beacon count (beacon_list.comp adds to it; the CPU clears it each frame)
+    vec4 beacons[MAX_BEACONS];  // xyz: the beacon voxels' middle in a light cell (window voxels)
 };

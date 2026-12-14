@@ -133,9 +133,64 @@ float spawnGrain(Grain* grains, int n, Rng& rng, float dur, float f0, float amp)
 
 }  // namespace
 
+const char* layoutName(Layout l) { return l == Layout::Surround51 ? "5.1" : "stereo"; }
+
+Gains panGains(Layout layout, const float dir[3], float spread) {
+    Gains g{};
+    float x = dir[0], y = dir[1], z = dir[2];
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (len < 1e-6f) {
+        spread = 1.0f;
+    } else {
+        x /= len;
+        y /= len;
+        z /= len;
+    }
+    int n = 2;
+    if (layout == Layout::Stereo) {
+        // Equal power, never fully one-sided.
+        const float p = std::clamp(x, -1.0f, 1.0f) * 0.85f;
+        g[FL] = std::sqrt(0.5f * (1.0f - p));
+        g[FR] = std::sqrt(0.5f * (1.0f + p));
+    } else {
+        n = kSpeakers;
+        // No speakers above or below: sounds there spread out.
+        spread = std::max(spread, 0.5f * std::fabs(y));
+        // Azimuth clockwise from straight ahead, degrees.
+        float az = std::atan2(x, z) * (180.0f / kPi);
+        if (az < 0.0f) az += 360.0f;
+        static const float kAngle[6] = {0.0f, 30.0f, 110.0f, 250.0f, 330.0f, 360.0f};
+        static const int kSpk[6] = {FC, FR, SR, SL, FL, FC};
+        int i = 0;
+        while (i < 4 && az >= kAngle[i + 1]) ++i;
+        const float f = std::clamp((az - kAngle[i]) / (kAngle[i + 1] - kAngle[i]), 0.0f, 1.0f);
+        g[kSpk[i]] = std::cos(f * 0.5f * kPi);
+        g[kSpk[i + 1]] += std::sin(f * 0.5f * kPi);
+    }
+    if (spread > 0.0f) {
+        spread = std::min(spread, 1.0f);
+        for (int c = 0; c < n; ++c) g[c] = std::sqrt((1.0f - spread) * g[c] * g[c] + spread / float(n));
+    }
+    return g;
+}
+
+Gains centredGains(Layout layout, float level) {
+    Gains g{};
+    if (layout == Layout::Stereo) {
+        g[FL] = g[FR] = level;
+    } else {
+        // Same power as the stereo pair, anchored on the centre speaker.
+        g[FC] = level;
+        g[FL] = g[FR] = level * 0.7071f;
+    }
+    return g;
+}
+
 struct AudioMixer::Impl {
     float rate;
     float dt;
+    Layout layout;
+    int nSpk;  // speakers mixed: 2 (stereo) or 5 (5.1 without the LFE)
     MixParams target;   // latest from the game thread
     MixParams current;  // smoothed
     std::array<BedSynth, kBeds> beds;
@@ -163,7 +218,7 @@ struct AudioMixer::Impl {
     static constexpr int kLines = 8;
     std::vector<float> erBuf;
     int erPos = 0;
-    std::array<float, RoomParams::kTaps> tapL{}, tapR{};  // current delays (samples)
+    std::array<float, RoomParams::kTaps> tap{};  // current delays (samples)
     std::array<std::vector<float>, kLines> lines;
     std::array<int, kLines> linePos{};
     std::array<float, kLines> lineLen{};  // current (smoothed) delay, samples
@@ -173,10 +228,12 @@ struct AudioMixer::Impl {
     // Ears ringing.
     float deaf = 0.0f;
     float whinePhase = 0.0f;
-    Muffle masterMuffleL, masterMuffleR;
+    std::array<Muffle, kSpeakers> masterMuffle;
     uint32_t seed = 12345u;
+    // 5.1: the low-frequency channel, fed from everything below about 90 Hz.
+    Svf lfeFilter;
 
-    explicit Impl(float r) : rate(r), dt(1.0f / r) {
+    Impl(float r, Layout l) : rate(r), dt(1.0f / r), layout(l), nSpk(l == Layout::Surround51 ? kSpeakers : 2) {
         for (int i = 0; i < kBeds; ++i) beds[i].rng = Rng(0x9e3779b9u * uint32_t(i + 1));
         ambience.rng = Rng(424242u);
         erBuf.assign(size_t(rate * 0.6f), 0.0f);
@@ -184,9 +241,8 @@ struct AudioMixer::Impl {
             lines[i].assign(size_t(rate * 0.25f), 0.0f);
             lineLen[i] = rate * 0.03f * (1.0f + 0.13f * float(i));
         }
-        for (int i = 0; i < RoomParams::kTaps; ++i) {
-            tapL[i] = tapR[i] = rate * 0.01f * float(i + 1);
-        }
+        for (int i = 0; i < RoomParams::kTaps; ++i) tap[i] = rate * 0.01f * float(i + 1);
+        lfeFilter.set(90.0f, 0.7f, rate);
     }
 
     float bedSample(int index, BedSynth& s, float intensity, float spinTarget);
@@ -397,8 +453,7 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
     for (int i = 0; i < kBeds; ++i) {
         BedParams& c = current.beds[i];
         const BedParams& tg = target.beds[i];
-        glide(c.gainL, tg.gainL, k);
-        glide(c.gainR, tg.gainR, k);
+        for (int ch = 0; ch < kSpeakers; ++ch) glide(c.gain[ch], tg.gain[ch], k);
         glide(c.cutoff, tg.cutoff, k);
         glide(c.send, tg.send, k);
         glide(c.intensity, tg.intensity, k);
@@ -410,11 +465,10 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
     glide(room.damping, target.room.damping, kRoom);
     glide(room.wet, target.room.wet, kRoom);
     for (int i = 0; i < RoomParams::kTaps; ++i) {
-        glide(room.tapGainL[i], target.room.tapGainL[i], kRoom);
-        glide(room.tapGainR[i], target.room.tapGainR[i], kRoom);
-        room.tapDelayL[i] = target.room.tapDelayL[i];
-        room.tapDelayR[i] = target.room.tapDelayR[i];
+        for (int ch = 0; ch < kSpeakers; ++ch) glide(room.tapGain[i][ch], target.room.tapGain[i][ch], kRoom);
+        room.tapDelay[i] = target.room.tapDelay[i];
     }
+    for (int ch = 0; ch < kSpeakers; ++ch) glide(room.lateShare[ch], target.room.lateShare[ch], kRoom);
     glide(current.ambience, target.ambience, k);
     glide(current.master, target.master, k);
     current.drillSpin = target.drillSpin;
@@ -446,7 +500,17 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
         lineGain[i] = std::pow(10.0f, -3.0f * (lineTarget[i] * dt) / std::max(0.1f, room.rt60));
     }
     const float dampCoef = onePoleCoef(room.damping, rate);
-    const float preTarget = std::clamp(room.tapDelayL[0] * rate, 0.004f * rate, 0.08f * rate);
+    float firstTap = 0.08f;
+    for (int i = 0; i < RoomParams::kTaps; ++i) firstTap = std::min(firstTap, room.tapDelay[i]);
+    const float preTarget = std::clamp(firstTap * rate, 0.004f * rate, 0.08f * rate);
+    // Late tail per speaker: decorrelated mixes of the delay lines (stereo:
+    // the even and the odd lines; 5.1: rows of an 8 x 8 Hadamard matrix),
+    // weighted by where the tail comes from.
+    std::array<float, kSpeakers> lateScale{};
+    for (int c = 0; c < nSpk; ++c) {
+        lateScale[c] = std::sqrt(std::max(0.0f, room.lateShare[c]) * (nSpk == 2 ? 2.0f : 1.0f));
+    }
+    const float ambienceShare = std::sqrt(2.0f / float(nSpk));
 
     const int erLen = int(erBuf.size());
     auto erRead = [&](float delay) {
@@ -458,16 +522,23 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
     };
 
     for (int n = 0; n < frames; ++n) {
-        float dryL = 0.0f, dryR = 0.0f, bus = 0.0f;
+        float dry[kSpeakers] = {};
+        float bus = 0.0f, lfe = 0.0f;
         for (int i = 0; i < kBeds; ++i) {
             const BedParams& c = current.beds[i];
             const bool drill = Bed(i) == Bed::Drill && (beds[i].spin > 0.001f || current.drillSpin > 0.0f);
-            const bool audible = drill || c.gainL + c.gainR + c.send > 1e-4f;
+            float level = c.send;
+            for (int ch = 0; ch < nSpk; ++ch) level += c.gain[ch];
+            const bool audible = drill || level > 1e-4f;
             if (!audible) continue;
             const float x = bedMuffle[i].process(bedSample(i, beds[i], c.intensity, current.drillSpin), bedCoef[i]);
-            dryL += x * c.gainL;
-            dryR += x * c.gainR;
+            float power = 0.0f;
+            for (int ch = 0; ch < nSpk; ++ch) {
+                dry[ch] += x * c.gain[ch];
+                power += c.gain[ch] * c.gain[ch];
+            }
             bus += x * c.send;
+            lfe += x * std::sqrt(power);
         }
         // The cave's own low drone: two beating sines and dark noise.
         {
@@ -478,9 +549,9 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
                                 2.5f * a.f1.low;
             const float swell = 0.6f + 0.4f * std::sin(kTwoPi * 0.043f * a.t);
             const float x = drone * swell * 0.035f * current.ambience * (1.0f - 0.7f * deaf);
-            dryL += x;
-            dryR += x;
+            for (int ch = 0; ch < nSpk; ++ch) dry[ch] += x * ambienceShare;
             bus += x * 0.6f;
+            lfe += x * 1.41f;
         }
         for (Voice& v : voices) {
             if (!v.on) continue;
@@ -489,9 +560,13 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
                 continue;
             }
             const float x = v.muffle.process(shotSample(v), v.coef);
-            dryL += x * v.p.gainL;
-            dryR += x * v.p.gainR;
+            float power = 0.0f;
+            for (int ch = 0; ch < nSpk; ++ch) {
+                dry[ch] += x * v.p.gain[ch];
+                power += v.p.gain[ch] * v.p.gain[ch];
+            }
             bus += x * v.p.send;
+            lfe += x * std::sqrt(power);
             v.t += dt;
             static const float kLength[] = {7.0f, 2.5f, 0.5f, 0.3f, 0.45f, 0.08f, 0.3f, 3.0f, 1.4f};
             if (v.t > kLength[int(v.p.kind)] * (v.p.kind == Shot::Blast ? std::max(1.0f, v.p.size) : 1.0f)) {
@@ -499,14 +574,17 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
             }
         }
 
-        // Early reflections off the nearest walls.
+        // Early reflections: the echoes the reverb rays found, each from its direction.
         erBuf[erPos] = bus;
-        float erL = 0.0f, erR = 0.0f;
+        float er[kSpeakers] = {};
         for (int i = 0; i < RoomParams::kTaps; ++i) {
-            tapL[i] += std::clamp(room.tapDelayL[i] * rate - tapL[i], -0.05f, 0.05f);
-            tapR[i] += std::clamp(room.tapDelayR[i] * rate - tapR[i], -0.05f, 0.05f);
-            erL += erRead(tapL[i]) * room.tapGainL[i];
-            erR += erRead(tapR[i]) * room.tapGainR[i];
+            tap[i] += std::clamp(room.tapDelay[i] * rate - tap[i], -0.05f, 0.05f);
+            const Gains& g = room.tapGain[i];
+            float any = 0.0f;
+            for (int ch = 0; ch < nSpk; ++ch) any += g[ch];
+            if (any < 1e-5f) continue;
+            const float e = erRead(tap[i]);
+            for (int ch = 0; ch < nSpk; ++ch) er[ch] += e * g[ch];
         }
         preDelay += std::clamp(preTarget - preDelay, -0.05f, 0.05f);
         const float late_in = erRead(preDelay);
@@ -526,41 +604,60 @@ void AudioMixer::Impl::renderBlock(float* out, int frames) {
             x[i] = lineDamp[i].lp(d, dampCoef) * lineGain[i];
             sum += x[i];
         }
-        float lateL = 0.0f, lateR = 0.0f;
         for (int i = 0; i < kLines; ++i) {
             const float y = x[i] - 0.25f * sum;
             lines[i][linePos[i]] = y + late_in * ((i & 1) ? 0.3f : -0.3f);
             linePos[i] = (linePos[i] + 1) % int(lines[i].size());
-            if (i & 1) {
-                lateR += x[i];
-            } else {
-                lateL += x[i];
-            }
         }
-        float L = dryL + erL + lateL * room.wet;
-        float R = dryR + erR + lateR * room.wet;
+        float spk[kSpeakers] = {};
+        for (int ch = 0; ch < nSpk; ++ch) {
+            float late = 0.0f;
+            if (nSpk == 2) {
+                for (int i = ch; i < kLines; i += 2) late += x[i];
+            } else {
+                const int row = ch + 1;
+                for (int i = 0; i < kLines; ++i) {
+                    const int b = row & i;
+                    const bool odd = ((b ^ (b >> 1) ^ (b >> 2)) & 1) != 0;  // parity of three bits
+                    late += odd ? -x[i] : x[i];
+                }
+            }
+            spk[ch] = dry[ch] + er[ch] + late * lateScale[ch] * room.wet;
+        }
 
         // Ears ringing: everything muffled and ducked, a high whine on top.
         deaf *= 1.0f - dt / 2.5f;
         if (deaf > 0.002f) {
             const float c = onePoleCoef(20000.0f * (1.0f - deaf) * (1.0f - deaf) + 350.0f, rate);
-            L = masterMuffleL.process(L, c) * (1.0f - 0.5f * deaf);
-            R = masterMuffleR.process(R, c) * (1.0f - 0.5f * deaf);
+            for (int ch = 0; ch < nSpk; ++ch) spk[ch] = masterMuffle[ch].process(spk[ch], c) * (1.0f - 0.5f * deaf);
+            lfe *= 1.0f - 0.5f * deaf;
             whinePhase += kTwoPi * 3900.0f * dt;
             if (whinePhase > kTwoPi) whinePhase -= kTwoPi;
             const float whine = std::sin(whinePhase) * 0.05f * deaf * std::sqrt(deaf);
-            L += whine;
-            R += whine;
+            spk[FL] += whine;
+            spk[FR] += whine;
         } else {
-            masterMuffleL.a.y = masterMuffleL.b.y = L;
-            masterMuffleR.a.y = masterMuffleR.b.y = R;
+            for (int ch = 0; ch < nSpk; ++ch) masterMuffle[ch].a.y = masterMuffle[ch].b.y = spk[ch];
         }
-        out[2 * n] = softClip(L * current.master);
-        out[2 * n + 1] = softClip(R * current.master);
+        const float m = current.master;
+        if (nSpk == 2) {
+            out[2 * n] = softClip(spk[FL] * m);
+            out[2 * n + 1] = softClip(spk[FR] * m);
+        } else {
+            lfeFilter.process(lfe);
+            float* o = out + 6 * n;
+            o[0] = softClip(spk[FL] * m);
+            o[1] = softClip(spk[FR] * m);
+            o[2] = softClip(spk[FC] * m);
+            o[3] = softClip(lfeFilter.low * 0.5f * m);
+            o[4] = softClip(spk[SL] * m);
+            o[5] = softClip(spk[SR] * m);
+        }
     }
 }
 
-AudioMixer::AudioMixer(float sampleRate) : impl_(new Impl(sampleRate)), rate_(sampleRate) {}
+AudioMixer::AudioMixer(float sampleRate, Layout layout)
+    : impl_(new Impl(sampleRate, layout)), rate_(sampleRate), layout_(layout) {}
 AudioMixer::~AudioMixer() { delete impl_; }
 
 void AudioMixer::setParams(const MixParams& p) {
@@ -622,18 +719,27 @@ void AudioMixer::render(float* out, int frames) {
         pendingDeafen_ = 0.0f;
     }
     float peak = 0.0f;
+    const int ch = channels();
     for (int done = 0; done < frames;) {
         const int n = std::min(64, frames - done);
-        impl_->renderBlock(out + 2 * done, n);
+        impl_->renderBlock(out + ch * done, n);
         done += n;
     }
-    for (int i = 0; i < 2 * frames; ++i) peak = std::max(peak, std::fabs(out[i]));
+    for (int i = 0; i < ch * frames; ++i) peak = std::max(peak, std::fabs(out[i]));
     float prev = peak_.load();
     while (peak > prev && !peak_.compare_exchange_weak(prev, peak)) {
     }
 }
 
 // ---------------------------------------------------------------------------
+
+int defaultDeviceChannels() {
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
+    SDL_AudioSpec spec{};
+    int frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &frames)) return 0;
+    return spec.channels;
+}
 
 AudioOutput::~AudioOutput() { close(); }
 
@@ -643,7 +749,7 @@ bool AudioOutput::open(AudioMixer& mixer) {
         return false;
     }
     mixer_ = &mixer;
-    SDL_AudioSpec spec{SDL_AUDIO_F32, 2, int(mixer.sampleRate())};
+    SDL_AudioSpec spec{SDL_AUDIO_F32, mixer.channels(), int(mixer.sampleRate())};
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &AudioOutput::callback, this);
     if (!stream_) {
         std::fprintf(stderr, "No sound: could not open an audio device: %s\n", SDL_GetError());
@@ -662,30 +768,44 @@ void AudioOutput::close() {
 
 void AudioOutput::callback(void* user, SDL_AudioStream* stream, int additional, int /*total*/) {
     auto* self = static_cast<AudioOutput*>(user);
-    const int frames = additional / int(2 * sizeof(float));
+    const int ch = self->mixer_->channels();
+    const int frames = additional / int(ch * sizeof(float));
     if (frames <= 0) return;
-    self->buffer_.resize(size_t(frames) * 2);
+    self->buffer_.resize(size_t(frames) * size_t(ch));
     self->mixer_->render(self->buffer_.data(), frames);
     if (self->muted_) std::fill(self->buffer_.begin(), self->buffer_.end(), 0.0f);
-    SDL_PutAudioStreamData(stream, self->buffer_.data(), frames * int(2 * sizeof(float)));
+    SDL_PutAudioStreamData(stream, self->buffer_.data(), frames * int(ch * sizeof(float)));
 }
 
-bool writeWav(const char* path, const std::vector<float>& interleaved, int sampleRate) {
+bool writeWav(const char* path, const std::vector<float>& interleaved, int sampleRate, int channels) {
     FILE* f = std::fopen(path, "wb");
     if (!f) return false;
     const uint32_t dataBytes = uint32_t(interleaved.size() * 2);
     auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
     auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+    // More than two channels: WAVE_FORMAT_EXTENSIBLE with the 5.1 speaker
+    // mask (FL FR FC LFE SL SR), so players route them right.
+    const bool ext = channels > 2;
+    const uint32_t fmtBytes = ext ? 40u : 16u;
     std::fwrite("RIFF", 1, 4, f);
-    u32(36 + dataBytes);
+    u32(20 + fmtBytes + dataBytes);
     std::fwrite("WAVEfmt ", 1, 8, f);
-    u32(16);
-    u16(1);
-    u16(2);
+    u32(fmtBytes);
+    u16(ext ? 0xFFFEu : 1u);
+    u16(uint16_t(channels));
     u32(uint32_t(sampleRate));
-    u32(uint32_t(sampleRate) * 4);
-    u16(4);
+    u32(uint32_t(sampleRate) * uint32_t(channels) * 2u);
+    u16(uint16_t(channels * 2));
     u16(16);
+    if (ext) {
+        u16(22);
+        u16(16);
+        u32(0x60Fu);
+        // KSDATAFORMAT_SUBTYPE_PCM
+        const uint8_t guid[16] = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                                  0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+        std::fwrite(guid, 1, 16, f);
+    }
     std::fwrite("data", 1, 4, f);
     u32(dataBytes);
     std::vector<int16_t> pcm(interleaved.size());
