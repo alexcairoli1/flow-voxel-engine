@@ -118,3 +118,13 @@ Chain reach scales with the radius. Charges of both kinds count towards the 16.
   bricks average about 3190 against 2217 on main. Almost all of the extra is
   the bigger gas blasts (with the sand switched off: 2699 at frame 30, main
   2206); sand adds about 5%.
+
+## Pictures (cloud software renderer)
+
+The crystal pictures use a test build with clusters in half the 4 m cells
+(the game has 3.5%), so one is in view.
+
+![Crystal growth](images/crystals-sand/crystal-growth.jpg)
+![Crystal clusters](images/crystals-sand/crystal-clusters.jpg)
+![Big charge](images/crystals-sand/big-charge.jpg)
+![Sand falling into the crater](images/crystals-sand/sand-falling.jpg)
