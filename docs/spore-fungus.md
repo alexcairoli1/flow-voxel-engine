@@ -90,7 +90,11 @@ Each frame the engine reads back the gas cell at the player's head
   where they started (charges are dropped).
 
 Roughly: a thin haze takes a minute or more before it starts to hurt; a thick
-cloud hurts within seconds and kills in about half a minute. The vehicle's
+cloud hurts within seconds and kills in about half a minute. Measured
+(lavapipe, real speed, standing a metre from a cocoon just dug open): spores
+reach the head after about 12 s, the air is at 13% after 37 s, and the lungs
+pass 35% and health starts to go after about 55 s; it only gets worse as the
+fungus spreads (about 60 voxels a minute from one 0.6 m hole at first). The vehicle's
 cab is sealed and filtered: nothing gets in while driving.
 
 On screen (`march.comp`, `applyBreath`, from the `playerBreath` vec4 the CPU

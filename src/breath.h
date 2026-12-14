@@ -13,9 +13,9 @@
 class Lungs {
 public:
     struct Tuning {
-        float breatheIn = 0.07f;    // spore load gained per second per unit of cloud (0..1)
+        float breatheIn = 0.08f;    // spore load gained per second per unit of cloud (0..1)
         float clear = 0.012f;       // load lost per second in clean air
-        float thinAir = 0.03f;      // cloud thinner than this counts as clean air
+        float thinAir = 0.01f;      // cloud thinner than this counts as clean air
         float harmFrom = 0.35f;     // load at which health starts to go
         float harm = 0.09f;         // health lost per second per unit of load above harmFrom
         float heal = 0.015f;        // health regained per second while the load is under healBelow

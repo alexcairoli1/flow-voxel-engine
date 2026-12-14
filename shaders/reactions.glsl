@@ -169,13 +169,13 @@ const float CRYSTAL_SEED_REACH = 0.4;
 // 65536) it may spread onto rock, moss or cocoon shell next to it that also
 // has open air beside it, grow a puffball in the air above it, and breathe
 // spores into the air. Flame or lava touching it burns it.
-// SPORE_SPREAD 2600: a patch's edge creeps about a metre a minute.
-const uint SPORE_SPREAD = 4000u;
+// SPORE_SPREAD: a patch's edge creeps about a metre a minute.
+const uint SPORE_SPREAD = 5000u;
 const uint SPORE_CAP_GROW = 2500u;
 const float SPORE_CAP_DENSITY = 0.22;  // share of spore floor that can carry a puffball
-const uint SPORE_EMIT_CHANCE = 45000u;  // of 65536, per look at awake flesh
-const uint SPORE_EMIT_FLESH = 6u;       // spores added (of 255 in an 80 cm cell)
-const uint SPORE_EMIT_CAP = 20u;        // a puffball, every look
+const uint SPORE_EMIT_CHANCE = 55000u;  // of 65536, per look at awake flesh
+const uint SPORE_EMIT_FLESH = 12u;      // spores added (of 255 in an 80 cm cell)
+const uint SPORE_EMIT_CAP = 30u;        // a puffball, every look
 const uint SPORE_CELL_CAP = 230u;       // no more breathed into a cell this thick
 const uint SPORE_BURN = 40000u;         // chance a look at burning fungus burns it away
 // The cloud: drifts down slowly (spores are a little heavier than air) and

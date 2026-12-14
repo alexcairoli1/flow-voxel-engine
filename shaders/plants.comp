@@ -233,15 +233,20 @@ void sporeTick(ivec3 p, uint m, uint roll, uint rng) {
     }
     if (roll >= SPORE_SPREAD) return;
     // Spread to a neighbour: a face, or a step up or down beside it (rough
-    // floor and walls), chosen at random; it must be open to the air too.
-    uint pick = (rng >> 20) % 14u;
-    ivec3 d = pick < 6u ? FACES[pick] : FACES[2u + ((pick - 6u) >> 1)] + ivec3(0, (pick & 1u) == 0u ? 1 : -1, 0);
-    ivec3 q = p + d;
-    uint n = matAt(q);
-    if (!bareRock(n) && n != MAT_MOSS && n != MAT_COCOON && n != MAT_MUD) return;
-    if (openFace(q, rng) < 0) return;
-    setMat(q, MAT_SPORE, false);
-    refreshLight(q >> 2);
+    // floor and walls), the first that will take it from a random start:
+    // rock, moss, mud or cocoon shell, open to the air itself.
+    uint start = (rng >> 20) % 14u;
+    for (uint k = 0u; k < 14u; ++k) {
+        uint pick = (start + k) % 14u;
+        ivec3 d = pick < 6u ? FACES[pick] : FACES[2u + ((pick - 6u) >> 1)] + ivec3(0, (pick & 1u) == 0u ? 1 : -1, 0);
+        ivec3 q = p + d;
+        uint n = matAt(q);
+        if (!bareRock(n) && n != MAT_MOSS && n != MAT_COCOON && n != MAT_MUD) continue;
+        if (openFace(q, rng) < 0) continue;
+        setMat(q, MAT_SPORE, false);
+        refreshLight(q >> 2);
+        return;
+    }
 }
 
 // Length a vine strand may grow to, set by its column.
