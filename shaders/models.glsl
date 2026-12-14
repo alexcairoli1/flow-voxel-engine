@@ -1,7 +1,9 @@
 // Voxel models: characters, creatures and props (src/voxel_model.h), drawn by
-// march.comp after the terrain. Included by march.comp after the lighting
-// helpers (sampleLight, spotLights, ambientFloor, boxIntersect,
-// faceEdgeDistance).
+// march.comp after the terrain, and by the asset editor's model_view.comp.
+// traceModels needs boxIntersect; applyModels (march only) also needs the
+// lighting helpers (sampleLight, spotLights, ambientFloor, faceEdgeDistance,
+// hash01). Define MODELS_BINDING first to put the buffer elsewhere, and
+// MODELS_NO_APPLY to leave applyModels out.
 //
 // A model is a set of parts, each a small grid of palette indices that moves
 // rigidly with one bone. For every part the CPU sends the transform from
@@ -29,7 +31,11 @@ struct ModelPart {
     uvec4 info;  // x: size (x | y << 10 | z << 20); y: first voxel word; z: tint seed
 };
 
-layout(binding = 30, std430) readonly buffer Models {
+#ifndef MODELS_BINDING
+#define MODELS_BINDING 30
+#endif
+
+layout(binding = MODELS_BINDING, std430) readonly buffer Models {
     uvec4 modelCount;  // x: instances
     ModelInstance modelInstances[MAX_MODEL_INSTANCES];
     ModelPart modelParts[MAX_MODEL_PARTS];
@@ -42,17 +48,30 @@ uint modelVoxel(uint base, ivec3 c, ivec3 size) {
     return (modelVoxels[base + (idx >> 2u)] >> ((idx & 3u) * 8u)) & 0xffu;
 }
 
-void applyModels(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout vec3 surfaceNormal) {
+struct ModelHit {
+    bool found;
+    float t;         // distance along rd
+    uint index;      // palette entry (with the model's palette base)
+    uint part;       // into modelParts
+    ivec3 cell;      // the cell hit, in the part's grid
+    vec3 grid;       // the hit point in grid space
+    vec3 localN;     // grid-space normal (0 when the ray starts inside)
+};
+
+// The nearest model voxel along the ray closer than maxT.
+ModelHit traceModels(vec3 ro, vec3 rd, float maxT) {
+    ModelHit h;
+    h.found = false;
+    h.t = maxT;
+    h.index = 0u;
+    h.part = 0u;
+    h.cell = ivec3(0);
+    h.grid = vec3(0.0);
+    h.localN = vec3(0.0);
     uint count = min(modelCount.x, MAX_MODEL_INSTANCES);
-    if (count == 0u) return;
+    if (count == 0u) return h;
     vec3 invRd = 1.0 / rd;
-    float best = distT;
-    uint hitIndex = 0u;
-    uint hitPart = 0u;
-    ivec3 hitCell = ivec3(0);
-    vec3 hitGrid = vec3(0.0);
-    vec3 hitLocalN = vec3(0.0);
-    bool found = false;
+    float best = maxT;
     for (uint m = 0u; m < count; ++m) {
         ModelInstance inst = modelInstances[m];
         vec2 box = boxIntersect(ro, invRd, inst.lo.xyz, inst.hi.xyz);
@@ -84,13 +103,14 @@ void applyModels(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout v
                 if (t > best) break;
                 if (modelVoxel(part.info.y, c, size) != 0u) {
                     best = t;
-                    found = true;
-                    hitIndex = modelVoxel(part.info.y, c, size) + inst.info.z;
-                    hitPart = pi;
-                    hitCell = c;
-                    hitGrid = gro + grd * t;
-                    hitLocalN = vec3(0.0);
-                    if (axis >= 0) hitLocalN[axis] = -float(stepDir[axis]);
+                    h.found = true;
+                    h.t = t;
+                    h.index = modelVoxel(part.info.y, c, size) + inst.info.z;
+                    h.part = pi;
+                    h.cell = c;
+                    h.grid = gro + grd * t;
+                    h.localN = vec3(0.0);
+                    if (axis >= 0) h.localN[axis] = -float(stepDir[axis]);
                     break;
                 }
                 if (tMax.x < tMax.y && tMax.x < tMax.z) {
@@ -107,7 +127,19 @@ void applyModels(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout v
             }
         }
     }
-    if (!found) return;
+    return h;
+}
+
+#ifndef MODELS_NO_APPLY
+void applyModels(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout vec3 surfaceNormal) {
+    ModelHit h = traceModels(ro, rd, distT);
+    if (!h.found) return;
+    float best = h.t;
+    uint hitIndex = h.index;
+    uint hitPart = h.part;
+    ivec3 hitCell = h.cell;
+    vec3 hitGrid = h.grid;
+    vec3 hitLocalN = h.localN;
 
     ModelPart part = modelParts[hitPart];
     // Grid normal to world: rows of the inverse transform, transposed.
@@ -131,3 +163,4 @@ void applyModels(vec3 ro, vec3 rd, inout float distT, inout vec3 colour, inout v
     distT = best;
     surfaceNormal = wn;
 }
+#endif
