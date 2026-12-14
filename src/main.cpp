@@ -97,6 +97,7 @@ struct Options {
     std::string audioWav;         // headless: write the sound to this .wav
     std::string loadingShot;      // headless: save loading screen frames while the engine starts
     bool mute = false;
+    std::string speakers = "auto";  // auto, stereo or 5.1
     // Voxel models to place: path, and where (metres) and facing (degrees) if given.
     struct ModelSpawn {
         std::string path;
@@ -168,6 +169,8 @@ void printUsage() {
         "  --audio-wav PATH    headless: render the sound (30 frames per second) into a .wav\n"
         "  --loading-shot PATH headless: save the loading screen as the engine starts (PATH plus _1, _2, ...)\n"
         "  --mute              start with the sound off (F2 toggles it in the window)\n"
+        "  --speakers S        auto, stereo or 5.1 (default auto: 5.1 when the sound device has 6 or more\n"
+        "                      channels; headless: stereo unless 5.1 is asked for, the .wav gets 6 channels)\n"
         "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge or beacon,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
@@ -245,6 +248,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--prepass") o.prepass = true;
         else if (a == "--no-prepass") o.prepass = false;
         else if (a == "--mute") o.mute = true;
+        else if (a == "--speakers") o.speakers = next();
         else if (a == "--audio-wav") o.audioWav = next();
         else if (a == "--loading-shot") o.loadingShot = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
@@ -989,10 +993,10 @@ int runHeadless(const Options& o) {
 
     Tools tools(engine.voxelSize());
     tools.showCrosshair = false;
-    audio::AudioMixer mixer(48000.0f);
+    audio::AudioMixer mixer(48000.0f, o.speakers == "5.1" ? audio::Layout::Surround51 : audio::Layout::Stereo);
     Soundscape soundscape(mixer, engine.voxelSize());
     std::vector<float> wav;
-    std::vector<float> block(1600 * 2);
+    std::vector<float> block(size_t(1600 * mixer.channels()));
     uint64_t gasBlasts = 0;
     double worstTick = 0.0;
     int worstTickFrame = 0;
@@ -1009,7 +1013,7 @@ int runHeadless(const Options& o) {
     double brickSum = 0.0;
     uint32_t bricksAtWorst = 0, gasTilesAtWorst = 0;
 
-    double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
+    double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0, sumAudio = 0, maxAudio = 0;
     int counted = 0;
     double worstGpuFrame = 0.0, worstStream = 0.0, worstWall = 0.0, sumMoveFrames = 0.0;
     int worstGpuFrameAt = 0, worstWallAt = 0, gpuFramesOver10 = 0, moveFrames = 0;
@@ -1217,6 +1221,8 @@ int runHeadless(const Options& o) {
             sumGas += s.gasMs;
             sumLight += s.lightMs;
             sumMarch += s.marchMs;
+            sumAudio += s.audioMs;
+            maxAudio = std::max(maxAudio, s.audioMs);
             for (int k = 0; k < FrameStats::kFlowParts; ++k) {
                 flowSum[k] += s.flowParts[k];
                 flowMax[k] = std::max(flowMax[k], s.flowParts[k]);
@@ -1286,15 +1292,32 @@ int runHeadless(const Options& o) {
                 static_cast<unsigned long long>(gasBlasts));
     if (!o.audioWav.empty()) {
         const auto& p = soundscape.params();
-        std::printf("Sound: room RT60 %.2f s, mean free path %.1f m, open %.0f%%; %d sounding cells; peak %.2f\n",
-                    p.room.rt60, p.room.size, p.room.openness * 100.0f, soundscape.emitterCount(), mixer.takePeak());
+        std::printf("Sound (%s): room RT60 %.2f s, mean free path %.1f m, open %.0f%%, wet %.2f; %d sounding cells; "
+                    "peak %.2f\n",
+                    audio::layoutName(mixer.layout()), p.room.rt60, p.room.size, p.room.openness * 100.0f, p.room.wet,
+                    soundscape.emitterCount(), mixer.takePeak());
+        std::printf("  behind rock: %d cells, %d with a way round the air (%.1f corners on average)\n",
+                    soundscape.hiddenCount(), soundscape.pathCount(), soundscape.averageTurns());
+        std::printf("  late tail from  FL %.2f  FR %.2f  C %.2f  SL %.2f  SR %.2f\n", p.room.lateShare[audio::FL],
+                    p.room.lateShare[audio::FR], p.room.lateShare[audio::FC], p.room.lateShare[audio::SL],
+                    p.room.lateShare[audio::SR]);
+        std::printf("  echoes (ms):");
+        for (int k = 0; k < audio::RoomParams::kTaps; ++k) {
+            float g = 0.0f;
+            for (float v : p.room.tapGain[k]) g += v * v;
+            if (g > 0.0f) std::printf(" %.1f", p.room.tapDelay[k] * 1000.0f);
+        }
+        std::printf("\n");
         static const char* kBedNames[] = {"water flow", "water fall", "lava", "boil", "vent", "fire", "drill"};
         for (int b = 0; b < audio::kBeds; ++b) {
             const auto& bp = p.beds[b];
-            std::printf("  %-10s gain L %.3f R %.3f  send %.3f  cutoff %5.0f Hz  intensity %.2f\n", kBedNames[b], bp.gainL,
-                        bp.gainR, bp.send, bp.cutoff, bp.intensity);
+            std::printf("  %-10s gain FL %.3f FR %.3f C %.3f SL %.3f SR %.3f  send %.3f  cutoff %5.0f Hz  intensity %.2f\n",
+                        kBedNames[b], bp.gain[audio::FL], bp.gain[audio::FR], bp.gain[audio::FC], bp.gain[audio::SL],
+                        bp.gain[audio::SR], bp.send, bp.cutoff, bp.intensity);
         }
-        if (audio::writeWav(o.audioWav.c_str(), wav, 48000)) std::printf("Saved %s\n", o.audioWav.c_str());
+        if (audio::writeWav(o.audioWav.c_str(), wav, 48000, mixer.channels())) {
+            std::printf("Saved %s\n", o.audioWav.c_str());
+        }
     }
     std::printf("Slowest flow tick (liquid + gas, edits included): %.2f ms at frame %d\n", worstTick, worstTickFrame);
     {
@@ -1331,7 +1354,9 @@ int runHeadless(const Options& o) {
         }
         std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
                     counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
-                    (sumSim + sumGas + sumLight + sumMarch) / counted);
+                    (sumSim + sumGas + sumLight + sumMarch + sumAudio) / counted);
+        std::printf("Sound probe (reverb rays, bounces, ways round corners): average %.3f ms, worst %.3f ms\n",
+                    sumAudio / counted, maxAudio);
     }
     if (settled > 0) {
         std::printf("After light settled (%d frames): liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, "
@@ -1467,7 +1492,14 @@ int runWindowed(const Options& o) {
     bool running = true;
     bool needResize = true;  // the window may have changed size while loading
     Tools tools(engine->voxelSize());
-    audio::AudioMixer mixer(48000.0f);
+    // 5.1 when asked for, or (auto) when the sound device runs 6 or more
+    // channels (Windows: Sound settings, speaker setup 5.1).
+    const int deviceChannels = audio::defaultDeviceChannels();
+    const audio::Layout layout =
+        o.speakers == "5.1" || (o.speakers == "auto" && deviceChannels >= 6) ? audio::Layout::Surround51
+                                                                             : audio::Layout::Stereo;
+    std::printf("Sound: %s (the device has %d channels)\n", audio::layoutName(layout), deviceChannels);
+    audio::AudioMixer mixer(48000.0f, layout);
     Soundscape soundscape(mixer, engine->voxelSize());
     audio::AudioOutput speaker;
     speaker.open(mixer);
