@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(FlowVoxelEngine LANGUAGES CXX)
+project(FlowVoxelEngine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,9 +29,17 @@ add_executable(fve
     src/physics.cpp
     src/voxel_model.cpp
     src/creatures.cpp
+    src/loading_screen.cpp
+    third_party/pl_mpeg/pl_mpeg.c
 )
 
-target_include_directories(fve PRIVATE src)
+target_include_directories(fve PRIVATE src third_party/pl_mpeg)
+# pl_mpeg (MPEG-1 decoder for the loading screen's video) is someone else's code: no warnings from it.
+if(MSVC)
+    set_source_files_properties(third_party/pl_mpeg/pl_mpeg.c PROPERTIES COMPILE_OPTIONS "/W0")
+else()
+    set_source_files_properties(third_party/pl_mpeg/pl_mpeg.c PROPERTIES COMPILE_OPTIONS "-w")
+endif()
 target_link_libraries(fve PRIVATE Vulkan::Vulkan SDL3::SDL3)
 
 if(FVE_PROFILE AND Tracy_FOUND)
@@ -71,6 +79,7 @@ add_dependencies(fve fve_shaders)
 # copy the compiled shaders next to it.
 add_custom_command(TARGET fve POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/shaders" "$<TARGET_FILE_DIR:fve>/shaders")
-# Test voxel models (tools/make_test_models.py) next to the exe too.
+# Assets next to the exe too: the loading screen's video, the test voxel
+# models (tools/make_test_models.py).
 add_custom_command(TARGET fve POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets" "$<TARGET_FILE_DIR:fve>/assets")
