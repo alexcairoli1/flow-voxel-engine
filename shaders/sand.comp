@@ -291,7 +291,7 @@ void main() {
     uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
     if (isHot(m)) atomicAdd(sharedHot[cell], 1u);
     if (m == MAT_BEACON) atomicAdd(sharedBeacon[cell], 1u);
-    if (isCrystal(m)) atomicAdd(sharedCrystal[cell], 1u);
+    if (glowCount(m) != 0u) atomicAdd(sharedCrystal[cell], glowCount(m));
     if (m == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
     barrier();
     if (lid < 8u) {

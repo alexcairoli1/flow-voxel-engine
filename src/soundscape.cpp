@@ -29,6 +29,8 @@ float reflectance(uint32_t material) {
     case 16: case 17: case 18: case 19: case 20: case 21: case 22: return 0.95f;  // crystal
     case 23: return 0.55f;       // sand
     case 24: return 0.50f;       // mud
+    case 25: return 0.70f;       // cocoon shell
+    case 26: return 0.45f;       // spore fungus
     default: return 0.85f;       // rough rock, magma, vents
     }
 }

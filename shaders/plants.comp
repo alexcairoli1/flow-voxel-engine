@@ -26,7 +26,13 @@
 //       of CRYSTAL_CLUSTER_M around a centre set per 4 m cell);
 //     lit crust starts spikes into the open air in front of it, and a lit
 //       spike's tip grows on along its way to a length set per spike;
-//     a spike with nothing at its base shatters.
+//     a spike with nothing at its base shatters;
+//   and spore fungus (sporeTick), which needs no light: flesh with open air
+//     beside it (a cocoon broken open) is awake: it spreads onto rock, moss
+//     and cocoon shell beside it that are open to the air too, grows
+//     puffballs on floors, and breathes spores into the gas grid's spore
+//     image (waking its gas tile); flame or lava burns it to basalt. Sealed
+//     in its shell it does nothing.
 //   A crystal change refreshes its light cell's emission at once and counts
 //   as a material change, so the light around it updates.
 //   Changes mark the chunk as kept, and new plant voxels mark their brick and
@@ -35,7 +41,8 @@
 //   pc.camFwd.xyz, window voxels), hang dead vines from its cave ceilings,
 //   one invocation per voxel column. Runs before stored chunks are put back,
 //   so kept terrain (with burnt or living vines) wins. Also seeds dormant
-//   crystal clusters on floors and ceilings (crust and a few short spikes).
+//   crystal clusters on floors and ceilings (crust and a few short spikes),
+//   and nests of cocoons on cave floors (seedCocoons).
 //
 // Plants are materials, so they stream, save and dig like the rest of the
 // terrain. Fungi and vines stand in air voxels: the miner walks through them
@@ -56,8 +63,10 @@ layout(binding = 10, std430) buffer ActiveList {
     uint materialChanges;
 };
 layout(binding = 11) uniform sampler3D lightTex;
+layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 24, std430) buffer Dirty { uint dirty[]; };
+layout(binding = 33, rgba8) uniform image3D sporeImg;
 
 const ivec3 UP = ivec3(0, 1, 0);
 const ivec3 FACES[6] = ivec3[6](ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1),
@@ -97,7 +106,7 @@ void refreshLight(ivec3 lc) {
         uint m = imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r;
         if (isHot(m)) hot++;
         if (m == MAT_BEACON) beacon++;
-        if (isCrystal(m)) crystal++;
+        crystal += int(glowCount(m));
         if (m == MAT_AIR) air++;
     }
     imageStore(lightInit, pL(lc), cellLightSourceAt(lc, float(hot), float(beacon), float(crystal), float(air)));
@@ -163,6 +172,78 @@ void crystalTick(ivec3 p, uint m, uint roll, uint rng) {
     }
 }
 
+// Breathes `amount` spores into gas cell gc (after the gas tick: its r
+// channel is current) and wakes its tile for the next tick. Two invocations
+// adding to one cell may lose one of the two puffs: it is only a puff.
+void breathe(ivec3 gc, uint amount) {
+    vec4 sp = imageLoad(sporeImg, pL(gc));
+    uint now = uint(sp.r * 255.0 + 0.5);
+    if (now >= SPORE_CELL_CAP) return;
+    sp.r = float(min(now + amount, 255u)) / 255.0;
+    imageStore(sporeImg, pL(gc), sp);
+    ivec3 td = gasTileDims();
+    uint tiles = uint(td.x * td.y * td.z);
+    atomicOr(gasChanged[(1u - pc.misc.y) * tiles + gasTileIndex(gc >> 3)], CHANGED_BIT);
+}
+
+// An open face of p (air, no water), the first found from a random start,
+// or -1 if it has none (sealed).
+int openFace(ivec3 p, uint rng) {
+    for (int k = 0; k < 6; ++k) {
+        int f = int((rng + uint(k)) % 6u);
+        if (emptyAir(p + FACES[f])) return f;
+    }
+    return -1;
+}
+
+// One look at spore fungus voxel p (flesh, puffball or shell).
+void sporeTick(ivec3 p, uint m, uint roll, uint rng) {
+    if (m == MAT_COCOON) return;  // the shell only holds it in
+    if (m == MAT_SPORE_CAP) {
+        uint below = matAt(p - UP);
+        vec4 gas = texelFetch(gasTex, pL(p >> 2), 0) * 255.0;
+        if (below != MAT_SPORE || gas.a >= float(PLANT_FLAME_MIN) || isHot(matAt(p + UP))) {
+            setMat(p, MAT_AIR, false);
+            refreshLight(p >> 2);
+            return;
+        }
+        breathe(p >> 2, SPORE_EMIT_CAP);
+        return;
+    }
+    // Flesh. Sealed in (or drowned): asleep.
+    int f = openFace(p, rng >> 8);
+    if (f < 0) return;
+    ivec3 airCell = (p + FACES[f]) >> 2;
+    bool burn = texelFetch(gasTex, pL(airCell), 0).a * 255.0 >= float(PLANT_FLAME_MIN);
+    for (int k = 0; k < 6 && !burn; ++k) burn = isHot(matAt(p + FACES[k]));
+    if (burn) {
+        if (roll < SPORE_BURN) {
+            setMat(p, MAT_BASALT, false);
+            refreshLight(p >> 2);
+        }
+        return;
+    }
+    if ((rng & 0xffffu) < SPORE_EMIT_CHANCE) breathe(airCell, SPORE_EMIT_FLESH);
+    ivec3 w = worldVoxel(p);
+    // Puffballs on floors, set per voxel.
+    if (FACES[f] == UP && hash01(w + ivec3(17, 4, 9)) < SPORE_CAP_DENSITY && roll < SPORE_CAP_GROW) {
+        setMat(p + UP, MAT_SPORE_CAP, true);
+        refreshLight((p + UP) >> 2);
+        return;
+    }
+    if (roll >= SPORE_SPREAD) return;
+    // Spread to a neighbour: a face, or a step up or down beside it (rough
+    // floor and walls), chosen at random; it must be open to the air too.
+    uint pick = (rng >> 20) % 14u;
+    ivec3 d = pick < 6u ? FACES[pick] : FACES[2u + ((pick - 6u) >> 1)] + ivec3(0, (pick & 1u) == 0u ? 1 : -1, 0);
+    ivec3 q = p + d;
+    uint n = matAt(q);
+    if (!bareRock(n) && n != MAT_MOSS && n != MAT_COCOON && n != MAT_MUD) return;
+    if (openFace(q, rng) < 0) return;
+    setMat(q, MAT_SPORE, false);
+    refreshLight(q >> 2);
+}
+
 // Length a vine strand may grow to, set by its column.
 int vineMaxLen(ivec3 p) {
     ivec3 w = worldVoxel(p);
@@ -184,6 +265,10 @@ void growTick() {
         uint m = imageLoad(materialImg, pV(p)).r;
         if (isCrystal(m)) {
             crystalTick(p, m, roll, r);
+            continue;
+        }
+        if (isSporeFungus(m)) {
+            sporeTick(p, m, roll, nextRandom(rng));
             continue;
         }
         if (!bareRock(m) && !isPlant(m)) continue;
@@ -343,9 +428,77 @@ void seedDeadVines() {
     }
 }
 
+// --- Cocoons -----------------------------------------------------------------
+// A nest is 1-4 pods round an anchor near the middle of a chunk (32^3
+// voxels), wholly inside that chunk, so every column of it decides the same
+// nest from the same voxels whatever order the columns run in and whichever
+// box the chunk comes in. Anything this pass writes (dead vines, cocoon)
+// counts as open; crystal (rock turned to crust) as solid.
+bool nestSolid(uint m) { return m != MAT_AIR && !isThinPlant(m) && !isSporeFungus(m); }
+
+// Highest floor in column (x, z) between y0 and y1 (window voxels): the
+// first open voxel, going down, with solid under it and no water in it.
+// Returns its y, or -1.
+int nestFloor(int x, int z, int y0, int y1) {
+    for (int y = y1; y > y0; --y) {
+        ivec3 p = ivec3(x, y, z);
+        if (!nestSolid(imageLoad(materialImg, pV(p)).r) && imageLoad(waterA, pV(p)).r == 0u &&
+            nestSolid(imageLoad(materialImg, pV(p - UP)).r)) {
+            return y;
+        }
+    }
+    return -1;
+}
+
+void seedCocoons(int x, int z, ivec3 base, ivec3 size) {
+    // Chunks of this column inside the box (boxes are whole chunks).
+    for (int cy = base.y >> 5; cy < (base.y + size.y) >> 5; ++cy) {
+        ivec3 chunkLo = ivec3(x & ~31, cy * 32, z & ~31);
+        ivec3 wc = worldVoxel(chunkLo) >> 5;  // world chunk
+        if (hash01(wc + ivec3(7717, 31, 4099)) >= COCOON_NEST_CELLS) continue;
+        // Anchor column near the middle, then its floor (room above for a pod).
+        ivec3 a = chunkLo + ivec3(12 + int(hash01(wc + ivec3(1, 2, 3)) * 8.0), 0, 12 + int(hash01(wc + ivec3(3, 2, 1)) * 8.0));
+        int floorY = nestFloor(a.x, a.z, chunkLo.y + 1, chunkLo.y + 18);
+        if (floorY < 0) continue;
+        int pods = 1 + int(hash01(wc + ivec3(5, 5, 5)) * 3.99);
+        for (int i = 0; i < pods; ++i) {
+            ivec3 hi = wc * 8 + ivec3(i, 11 * i, 3);
+            float rx = 2.4 + hash01(hi + ivec3(1, 0, 0)) * 1.6;  // voxels (0.5-0.8 m)
+            float ry = rx * (1.2 + hash01(hi + ivec3(0, 1, 0)) * 0.35);
+            ivec2 off = i == 0 ? ivec2(0) : ivec2(hash01(hi + ivec3(0, 0, 1)) * 13.0 - 6.0, hash01(hi + ivec3(2, 0, 2)) * 13.0 - 6.0);
+            int px = a.x + off.x, pz = a.z + off.y;
+            // This column must be within the pod's reach before scanning for its floor.
+            if (abs(x - px) > int(rx) + 1 || abs(z - pz) > int(rx) + 1) continue;
+            int fy = nestFloor(px, pz, max(floorY - 6, chunkLo.y + 1), min(floorY + 6, chunkLo.y + 31 - int(ry * 2.0)));
+            if (fy < 0) continue;
+            // An upright egg, a quarter sunk in the floor, narrowing upward;
+            // the outer 1.6 voxels are shell, the rest fungus.
+            float cyf = float(fy) + ry * 0.75;
+            float tilt = (hash01(hi + ivec3(4, 4, 4)) - 0.5) * 0.5;
+            for (int y = fy - 1; y <= int(cyf + ry) + 1 && y < chunkLo.y + 32; ++y) {
+                ivec3 p = ivec3(x, y, z);
+                vec3 d = vec3(float(x - px) + 0.5 - tilt * (float(y) - cyf), float(y) + 0.5 - cyf, float(z - pz) + 0.5);
+                float taper = 1.0 - 0.22 * clamp(d.y / ry, -1.0, 1.0);
+                vec3 r = vec3(rx * taper, ry, rx * taper);
+                if (length(d / r) >= 1.0) continue;
+                uint m = imageLoad(materialImg, pV(p)).r;
+                if (nestSolid(m) || imageLoad(waterA, pV(p)).r != 0u) continue;
+                bool inner = length(d / max(r - 1.6, vec3(0.6))) < 1.0;
+                imageStore(materialImg, pV(p), uvec4(inner ? MAT_SPORE : MAT_COCOON));
+            }
+        }
+    }
+}
+
 void main() {
     if (pc.misc.x == 1u) {
         seedDeadVines();
+        ivec3 size = ivec3(pc.camFwd.xyz);
+        uint i = gl_GlobalInvocationID.x;
+        if (i < uint(size.x * size.z)) {
+            ivec3 base = ivec3(pc.camPos.xyz);
+            seedCocoons(base.x + int(i) % size.x, base.z + int(i) / size.x, base, size);
+        }
     } else {
         growTick();
     }

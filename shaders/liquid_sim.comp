@@ -512,7 +512,7 @@ void main() {
     uint cell = uint((local.x >> 2) + 2 * ((local.y >> 2) + 2 * (local.z >> 2)));
     if (isHot(hz.mat)) atomicAdd(sharedHot[cell], 1u);
     if (hz.mat == MAT_BEACON) atomicAdd(sharedBeacon[cell], 1u);
-    if (isCrystal(hz.mat)) atomicAdd(sharedCrystal[cell], 1u);
+    if (glowCount(hz.mat) != 0u) atomicAdd(sharedCrystal[cell], glowCount(hz.mat));
     if (hz.mat == MAT_AIR) atomicAdd(sharedAir[cell], 1u);
     barrier();
     // Same rule as light_init.comp: a cell emits if it holds something hot

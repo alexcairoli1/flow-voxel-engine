@@ -12,6 +12,11 @@
 //   g: toxic gas  heavier than air: sinks and pools in low pockets
 //   b: explosive  lighter than air: collects in ceiling pockets, ignites
 //   a: fire       a burning front; lights the cave and fades in a few ticks
+// and, in a second image (sporeImg), the spore cloud the spore fungus
+// breathes out (plants.comp adds it): it hangs in the air, drifts down a
+// little, spreads slowly and settles out over minutes. Dense spores catch
+// fire and carry a flash fire through the cloud. Its two channels take
+// turns like gasA and gasB: pass 0 reads r and writes g, pass 1 the other way.
 // A cell is open if at least a tenth of its voxels are air (lightInit.a,
 // kept up to date by the liquid simulation as lava moves).
 //
@@ -30,6 +35,7 @@ layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
 layout(binding = 13, rgba8) uniform image3D gasA;
 layout(binding = 14, rgba8) uniform image3D gasB;
 layout(binding = 15, r32ui) uniform uimage3D gasEmit;
+layout(binding = 33, rgba8) uniform image3D sporeImg;
 layout(binding = 16, std430) buffer GasChanged { uint gasChanged[]; };
 layout(binding = 17, std430) buffer GasActiveList {
     uint groupsX;
@@ -43,7 +49,7 @@ const uint GAS_CAP = 255u;
 const uint GAS_VISIBLE = 4u;
 const int TILE = 10;
 shared uint gtile[TILE * TILE * TILE];  // packed rgba amounts, r in the low byte
-shared uint ftile[TILE * TILE * TILE];  // bit 0 open, bit 1 hot
+shared uint ftile[TILE * TILE * TILE];  // bit 0 open, bit 1 hot, bit 2 spores to clear, bits 8-15 spores
 shared uint sharedActivity;
 shared uint sharedAny;
 shared uint sharedVisible;
@@ -59,6 +65,25 @@ uvec4 gas(ivec3 t) {
 }
 bool open(ivec3 t) { return (ftile[tileIndex(t)] & 1u) != 0u; }
 bool hot(ivec3 t) { return (ftile[tileIndex(t)] & 2u) != 0u; }
+uint spore(ivec3 t) { return (ftile[tileIndex(t)] >> 8) & 0xffu; }
+
+// lean() and diffuse() for the spores.
+int leanSpore(ivec3 lower) {
+    ivec3 upper = lower + ivec3(0, 1, 0);
+    if (!open(lower) || !open(upper)) return 0;
+    int l = int(spore(lower));
+    int u = int(spore(upper));
+    int f = (l - u - SPORE_LEAN) / int(SPORE_SINK_DIV);
+    if (f > 0) return min(f, min(l / 2, 255 - u));
+    if (f < 0) return -min(-f, min(u / 2, 255 - l));
+    return 0;
+}
+int diffuseSpore(uint a, ivec3 b) {
+    if (!open(b)) return 0;
+    uint sb = spore(b);
+    if (max(a, sb) < GAS_MIN_DIFFUSE) return 0;
+    return (int(a) - int(sb)) / int(SPORE_DIFFUSE_DIV);
+}
 
 const ivec3 UP = ivec3(0, 1, 0);
 const ivec3 FACES6[6] = ivec3[6](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(0, 0, 1),
@@ -126,7 +151,10 @@ void main() {
             uvec4 u = uvec4(v * 255.0 + 0.5);
             packed = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
             vec4 li = imageLoad(lightInit, pL(g));
-            flags = (li.a > 0.1 ? 1u : 0u) | (li.r > 0.2 ? 2u : 0u);
+            vec4 sp = imageLoad(sporeImg, pL(g));
+            uint s = uint((pass == 0u ? sp.r : sp.g) * 255.0 + 0.5);
+            bool other = (pass == 0u ? sp.g : sp.r) > 0.0;  // the channel this pass writes still holds spores
+            flags = (li.a > 0.1 ? 1u : 0u) | (li.r > 0.2 ? 2u : 0u) | (s << 8) | (other ? 4u : 0u);
         }
         gtile[i] = packed;
         ftile[i] = flags;
@@ -138,6 +166,8 @@ void main() {
     ivec3 g = origin + local;
     uvec4 before = gas(t);
     ivec4 result = ivec4(0);
+    uint sporeBefore = spore(t);
+    int sporeAfter = int(sporeBefore);
 
     // Consume new gas every pass-1 tick, open cell or not, so it never piles up.
     uint emitted = 0u;
@@ -152,8 +182,10 @@ void main() {
             result.g = int(before.g) - lean(t, 1, -TOXIC_LEAN, TOXIC_SINK_DIV) + lean(t - UP, 1, -TOXIC_LEAN, TOXIC_SINK_DIV);
             result.b = int(before.b) - lean(t, 2, FIRE_GAS_LEAN, FIRE_GAS_RISE_DIV) + lean(t - UP, 2, FIRE_GAS_LEAN, FIRE_GAS_RISE_DIV);
             result.a = int(before.a);
+            sporeAfter = int(sporeBefore) - leanSpore(t) + leanSpore(t - UP);
         } else {
             ivec3 outflow = ivec3(0);
+            int sporeOut = 0;
             uint neighbourFire = 0u;
             for (int i = 0; i < 6; ++i) {
                 ivec3 n = t + FACES6[i];
@@ -164,7 +196,9 @@ void main() {
                 outflow.x += diffuse(before.r, n, 0, STEAM_DIFFUSE_DIV);
                 outflow.y += diffuse(before.g, n, 1, TOXIC_DIFFUSE_DIV);
                 outflow.z += diffuse(before.b, n, 2, FIRE_GAS_DIFFUSE_DIV);
+                sporeOut += diffuseSpore(sporeBefore, n);
             }
+            sporeAfter = int(sporeBefore) - sporeOut;
             result.rgb = ivec3(before.rgb) - outflow;
 
             // New gas from liquids (steam) and vents.
@@ -200,6 +234,20 @@ void main() {
                 result.a = max(int(before.a) - int(FIRE_DECAY), 0);
             }
 
+            // Spores: a dense cloud catches fire from heat or flame next door
+            // and burns off quickly, the flame running on through the cloud.
+            // Otherwise they settle out (lost to the floor and walls) slowly,
+            // a unit at a time at random, so even a thin haze clears.
+            if (sporeAfter >= int(SPORE_IGNITE_MIN) &&
+                (hot(t) || before.a > 0u || neighbourFire >= IGNITE_NEIGHBOUR_FIRE)) {
+                sporeAfter -= min(sporeAfter, int(SPORE_BURN_RATE));
+                result.a = max(result.a, int(SPORE_FLAME));
+                result.r += int(SPORE_BURN_SMOKE);
+            } else if (sporeAfter > 0 &&
+                       hash3(uvec3(g) + uvec3(pc.misc.w * 2654435761u, 31u, 7u)) % SPORE_SETTLE_CHANCE == 0u) {
+                sporeAfter -= 1;
+            }
+
             // Steam away from heat condenses.
             if (!hot(t) && result.r > 0 && (pc.misc.w % STEAM_COOL_TICKS) == 0u) {
                 result.r -= 1;
@@ -207,28 +255,35 @@ void main() {
         }
     }
     uvec4 after = uvec4(clamp(result, ivec4(0), ivec4(int(GAS_CAP))));
+    uint sporeNew = uint(clamp(sporeAfter, 0, 255));
 
     if (pass == 0u) {
         imageStore(gasB, pL(g), vec4(after) / 255.0);
     } else {
         imageStore(gasA, pL(g), vec4(after) / 255.0);
     }
+    // The read channel is written back unchanged, so a neighbour's tile
+    // reading this cell in the same pass sees the same value either way.
+    if (sporeNew != 0u || sporeBefore != 0u || (ftile[tileIndex(t)] & 4u) != 0u) {
+        vec2 sp = pass == 0u ? vec2(sporeBefore, sporeNew) : vec2(sporeNew, sporeBefore);
+        imageStore(sporeImg, pL(g), vec4(sp / 255.0, 0.0, 0.0));
+    }
 
     // Face bits: a cell on that face changed. Only then can the neighbour
     // across it have anything new to do (every rule looks one cell across),
     // so gas_list wakes neighbours on these alone. Waking every neighbour
     // that held gas kept about as many idle tiles awake as busy ones.
-    if (any(notEqual(after, before))) {
+    if (any(notEqual(after, before)) || sporeNew != sporeBefore) {
         atomicOr(sharedActivity, 1u);
         uint faces = (local.x == 7 ? FACE_POS_X : 0u) | (local.x == 0 ? FACE_NEG_X : 0u) |
                      (local.y == 7 ? FACE_POS_Y : 0u) | (local.y == 0 ? FACE_NEG_Y : 0u) |
                      (local.z == 7 ? FACE_POS_Z : 0u) | (local.z == 0 ? FACE_NEG_Z : 0u);
         if (faces != 0u) atomicOr(sharedFaces, faces);
     }
-    if (after.r + after.g + after.b + after.a != 0u) atomicOr(sharedAny, 1u);
+    if (after.r + after.g + after.b + after.a + sporeNew != 0u) atomicOr(sharedAny, 1u);
     if (after.a != 0u) sharedFire = 1u;
     // Only tiles with gas thick enough to see are flagged for the fog walk.
-    if (max(max(after.r, after.g), max(after.b, after.a)) >= GAS_VISIBLE) sharedVisible = 1u;
+    if (max(max(after.r, after.g), max(max(after.b, after.a), sporeNew)) >= GAS_VISIBLE) sharedVisible = 1u;
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
