@@ -307,6 +307,11 @@ const uint MAX_CHARGES = 16u;
 // SPOT_SHADOW_RES^2 distances, stacked in one image (binding 27).
 const uint MAX_SPOTS = 3u;
 const int SPOT_SHADOW_RES = 256;
+// Beacons near the camera, found each frame by beacon_list.comp from the
+// light cells that glow blue, for the march's traced shadows: at most
+// MAX_BEACONS, within BEACON_LIST_M metres (a box of light cells).
+const uint MAX_BEACONS = 64u;
+const float BEACON_LIST_M = 24.0;
 
 struct Edit {
     vec4 posRadius;  // centre in voxels, radius in voxels

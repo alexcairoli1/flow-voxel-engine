@@ -78,6 +78,7 @@ struct Options {
     bool noXray = false;
     bool classic = false;  // old lighting: no horror darkness or dust
     bool noDust = false, noMotes = false;
+    bool abB = false;  // draw with the march's A/B variant B (--ab b)
     bool prepass = false;  // --prepass: start rays where the march prepass says (off by default: slower on the 3070)
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
@@ -159,6 +160,7 @@ void printUsage() {
         "  --no-xray           the sonar wave does not show what is behind the rock\n"
         "  --classic           the old lighting: lava glow carries far, no dust in the air (F3 toggles)\n"
         "  --no-dust, --no-motes   horror lighting without the dust in the air or the motes (for measuring)\n"
+        "  --ab a|b            draw with the ray march's A/B variant (default a; b: without traced shadows; F4 flips)\n"
         "  --prepass               march prepass on (same image; off by default, slower on the RTX 3070; F6 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
@@ -188,7 +190,7 @@ void printUsage() {
         "          K place a test model (miner, hound, fungus in turn) in front of you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
         "          turns the view\n"
-        "          M micro-voxels on/off, G gas fog on/off, F3 horror lighting on/off, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
+        "          M micro-voxels on/off, G gas fog on/off, F3 horror lighting on/off, F4 A/B shader variant, Tab release mouse, F1 stats overlay, F11 fullscreen, Esc quit\n"
         "Tools:    1 pickaxe, 2 drill, 3 charges, 4 light beacon; left mouse uses the tool (hold to keep swinging or drilling,\n"
         "          click to place a charge or beacon); right mouse or X sets off every charge;\n"
         "          beacons glow blue and show on the sonar map, the pickaxe knocks them down\n");
@@ -249,6 +251,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--classic") o.classic = true;
         else if (a == "--no-dust") o.noDust = true;
         else if (a == "--no-motes") o.noMotes = true;
+        else if (a == "--ab") o.abB = std::string(next()) == "b";
         else if (a == "--prepass") o.prepass = true;
         else if (a == "--no-prepass") o.prepass = false;
         else if (a == "--mute") o.mute = true;
@@ -426,6 +429,7 @@ struct ViewEffects {
     bool sonarXray = true;
     bool horror = true;  // dark caves, dust in the beams (F3)
     bool noDust = false, noMotes = false;
+    bool abB = false;  // the march's A/B variant B (F4)
     bool prepass = false;  // F6
 };
 
@@ -643,6 +647,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.horror = fx.horror;
     s.noDust = fx.noDust;
     s.noMotes = fx.noMotes;
+    s.abVariantB = fx.abB;
     s.prepass = fx.prepass;
     return s;
 }
@@ -964,6 +969,7 @@ int runHeadless(const Options& o) {
     fx.horror = !o.classic;
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
+    fx.abB = o.abB;
     fx.prepass = o.prepass;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
@@ -1543,8 +1549,11 @@ int runWindowed(const Options& o) {
     fx.horror = !o.classic;
     fx.noDust = o.noDust;
     fx.noMotes = o.noMotes;
+    fx.abB = o.abB;
     fx.prepass = o.prepass;
     const float microOn = o.microM;
+    // A/B testing: the march's GPU time, smoothed, for each variant (F4).
+    double abMarchMs[2] = {0.0, 0.0};
     bool showStats = true;
     bool fullscreen = false;
     bool running = true;
@@ -1657,6 +1666,7 @@ int runWindowed(const Options& o) {
                 }
                 if (e.key.key == SDLK_F2) speaker.setMuted(!speaker.muted());
                 if (e.key.key == SDLK_F3) fx.horror = !fx.horror;
+                if (e.key.key == SDLK_F4) fx.abB = !fx.abB;
                 if (e.key.key == SDLK_F5) saveRequested = true;
                 if (e.key.key == SDLK_F6) fx.prepass = !fx.prepass;
                 if (e.key.key == SDLK_N) map.open = !map.open;
@@ -1946,6 +1956,11 @@ int runWindowed(const Options& o) {
         }
 
         timer.tick(now, freq);
+        {
+            const double m = engine->stats().marchMs;
+            double& avg = abMarchMs[fx.abB ? 1 : 0];
+            if (m > 0.0) avg = avg > 0.0 ? avg * 0.97 + m * 0.03 : m;
+        }
         if (now - lastTitle > freq / 2) {
             const FrameStats& s = engine->stats();
             char title[256];
@@ -1959,8 +1974,9 @@ int runWindowed(const Options& o) {
 
             if (showStats) {
                 char l1[128], l2[128], l3[128], l4[128], l5[192];
-                std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS",
-                              1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs());
+                std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS   F4 A/B: %c  MARCH A %.2f  B %.2f",
+                              1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs(),
+                              fx.abB ? 'B' : 'A', abMarchMs[0], abMarchMs[1]);
                 std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f  MARCH %.2f  TOTAL %.2f",
                               s.simMs, s.gasMs, s.lightMs, s.marchMs, s.gpuTotalMs);
                 char lightState[32];

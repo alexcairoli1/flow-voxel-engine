@@ -50,7 +50,8 @@ enum Binding : uint32_t {
     BindMarchStart = 29,
     BindModels = 30,
     BindSoundField = 31,
-    BindingCount = 32,
+    BindSunShadow = 32,
+    BindingCount = 33,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -69,6 +70,7 @@ const char* kShaderFiles[] = {
     "gas_seed.comp.spv",
     "nearby.comp.spv",          "spot_shadow.comp.spv",
     "plants.comp.spv",
+    "beacon_list.comp.spv",    "march_b.comp.spv",          "sun_shadow.comp.spv",
     "occupancy_near.comp.spv",  "march_pre.comp.spv",
     "sand.comp.spv",
 };
@@ -129,7 +131,11 @@ constexpr VkDeviceSize kVehicleOffset = kChargesOffset + kMaxCharges * 16;  // t
 constexpr VkDeviceSize kSpotsOffset = kVehicleOffset + 32;  // uvec4 count, then three vec4 per spot
 constexpr uint32_t kMaxSpots = 3;                            // MAX_SPOTS in common.glsl
 constexpr uint32_t kSpotShadowRes = 256;                     // SPOT_SHADOW_RES
-constexpr VkDeviceSize kEditBufferBytes = kSpotsOffset + 16 + kMaxSpots * 48;
+constexpr uint32_t kSunMapRes = 768;                         // SUN_MAP_RES (shaders/sun.glsl)
+constexpr VkDeviceSize kBeaconsOffset = kSpotsOffset + 16 + kMaxSpots * 48;  // uvec4 count, then a vec4 each
+constexpr uint32_t kMaxBeacons = 64;                                          // MAX_BEACONS
+constexpr float kBeaconListM = 24.0f;                                         // BEACON_LIST_M
+constexpr VkDeviceSize kEditBufferBytes = kBeaconsOffset + 16 + kMaxBeacons * 16;
 
 // The model buffer (binding 30), laid out as in shaders/models.glsl: count,
 // instances (48 bytes), parts (64 bytes), palettes (16 bytes an entry), then
@@ -250,7 +256,7 @@ Engine::~Engine() {
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
                           &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_,
-                          &soundField_}) {
+                          &soundField_, &sunShadow_}) {
         gpu_.destroyImage(*img);
     }
     gpu_.destroyBuffer(gasChanged_);
@@ -273,7 +279,7 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_, &soundField_}) {
+          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_, &soundField_, &sunShadow_}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -309,6 +315,7 @@ void Engine::createResources() {
     soundField_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_SFLOAT, light, clearable);
     spotShadow_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, {kSpotShadowRes, kSpotShadowRes * kMaxSpots, 1},
                                    storage);
+    sunShadow_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, {kSunMapRes, kSunMapRes, 1}, storage);
     gasChanged_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * 2 * sizeof(uint32_t),
                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     gasActiveList_ = gpu_.createBuffer(16 + VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
@@ -361,7 +368,7 @@ void Engine::createResources() {
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
         for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &soundField_}) {
+                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &soundField_, &sunShadow_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -450,7 +457,7 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 17 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 18 * 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * 2},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
@@ -567,6 +574,7 @@ void Engine::writeDescriptors() {
     storageImage(BindSonarMap, sonarMap_);
     storageBuffer(BindNearby, nearbyBuffer_);
     storageImage(BindSpotShadow, spotShadow_);
+    storageImage(BindSunShadow, sunShadow_);
     storageImage(BindBrickNear, brickNear_);
     storageImage(BindMarchStart, marchStart_);
     storageBuffer(BindModels, models_);
@@ -1430,6 +1438,9 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             d[11] = std::cos(l.innerAngle);
         }
         vkCmdUpdateBuffer(cmd, edits_.buffer, kSpotsOffset, sizeof(gs), &gs);
+        // The beacon list is found again each frame (beacon_list.comp).
+        const uint32_t noBeacons[4] = {0u, 0u, 0u, 0u};
+        vkCmdUpdateBuffer(cmd, edits_.buffer, kBeaconsOffset, sizeof(noBeacons), noBeacons);
         if (info[0] > 0) {
             vkCmdUpdateBuffer(cmd, edits_.buffer, kChargesOffset, info[0] * 16, centres);
         }
@@ -1567,12 +1578,35 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         map.sonar[3] = camera.position[1] + mapView_.cutAbove;
         dispatch(cmd, MapView, map, groups((config_.renderWidth + 1) / 2, 8), groups((config_.renderHeight + 1) / 2, 8), 1);  // 2x2 pixels a ray
     } else {
+        if (!camera.abVariantB) {
+            // The beacons near the camera, for the traced shadows.
+            PushConstants list = pc;
+            const int reach = int(std::ceil(kBeaconListM / config_.voxelSize / 4.0f));
+            int size[3];
+            for (int i = 0; i < 3; ++i) {
+                const int c = int(std::floor(camera.position[i] / 4.0f));
+                const int lo = std::max(0, c - reach);
+                const int hi = std::min(dims_[i] / 4, c + reach + 1);
+                size[i] = std::max(0, hi - lo);
+                list.camPos[i] = float(lo);
+                list.camFwd[i] = float(size[i]);
+            }
+            if (size[0] > 0 && size[1] > 0 && size[2] > 0) {
+                dispatch(cmd, BeaconList, list, groups(uint32_t(size[0]), 4), groups(uint32_t(size[1]), 4),
+                         groups(uint32_t(size[2]), 4));
+            }
+        }
+        if (!camera.abVariantB && config_.world == 1) {
+            // The sun's shadow map over the sinkhole, for the shafts of sun.
+            dispatch(cmd, SunShadow, pc, kSunMapRes / 8, kSunMapRes / 8, 1);
+        }
         if (!spots_.empty()) {
             // Shadow maps for the spot lights, then the march.
             dispatch(cmd, SpotShadow, pc, kSpotShadowRes / 8, kSpotShadowRes / 8,
                      uint32_t(std::min<size_t>(spots_.size(), kMaxSpots)));
             computeBarrier(cmd);
         }
+        computeBarrier(cmd);
         if (camera.prepass) {
             // Where each block of rays can start (march_pre.comp): bricks near
             // anything, then one brick walk per block corner.
@@ -1586,7 +1620,8 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
                      groups(groups(config_.renderHeight, kMarchBlock) + 1, 8), 1);
             computeBarrier(cmd);
         }
-        dispatch(cmd, March, pc, groups(config_.renderWidth, 8), groups(config_.renderHeight, 8), 1);
+        dispatch(cmd, camera.abVariantB ? MarchB : March, pc, groups(config_.renderWidth, 8),
+                 groups(config_.renderHeight, 8), 1);
     }
     if (overlayLines_ > 0) {
         computeBarrier(cmd);
