@@ -25,12 +25,16 @@ something, and that something is food too.
   long eyeless head and two small pits that catch the light. It runs a grazer
   down, kills it with a crunch and a squeal, and feeds for a few seconds
   while the rest scatter (some freeze flat instead).
+![The stalker feeding in beacon light](images/ecology/stalker-feeding.jpg)
+
 - Then it hunts **you**. It keeps out of the lamp: it creeps closer while
   you look away, clicking now and then so you can tell where it is, and when
   the lamp's beam finds it, it freezes for half a second and bolts back into
   the dark. Three times caught and it gives up. If it reaches you unseen, it
   strikes: a shriek, the lamp dies for a moment and you are thrown back. Then
   it is gone, and no other comes for a few minutes.
+![Caught in the lamp beam, it bolts back into the dark](images/ecology/stalker-in-the-beam.jpg)
+
 - **Beacons are safe.** It will not come within about 4 m of one, and it
   never strikes within 5 m: it waits at the edge of the light. But the light
   grows moss, the moss brings grazers, and the grazers bring it back.
@@ -44,8 +48,10 @@ back to bare rock and knock fungi and vines off, in a 45 cm patch about 8
 strokes a second, each stroke a little off the last. Nothing else is
 touched. Every stroke raises a puff of spores (dust in the air) that drifts
 through the lamp beam, and it sounds like bristles dragged over rock.
-Scrubbing a patch clean starves the grazers there, and so keeps the stalker
-away; or leave a patch to lure the herd somewhere else.
+Moss creeps back in from the edges of a scraped patch (and seeds again) while
+the beacon still shines on it, so clear the whole patch, or take the beacon
+away, to starve the grazers there and so keep the stalker away; or leave a
+patch to lure the herd somewhere else.
 
 ![Before and after scraping](images/ecology/scrape.jpg)
 

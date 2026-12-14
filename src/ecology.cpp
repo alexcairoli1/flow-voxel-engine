@@ -153,62 +153,73 @@ VoxelModel makeGrazer() {
     return b.finish();
 }
 
-// The stalker: a lean, pale hunter on long limbs, a metre at the shoulder,
-// with a long eyeless head, a dark jaw and two faint pits that catch light.
+// The stalker: a lean, grey-pale hunter on long jointed limbs, under a metre
+// at the shoulder, hunched forward, with a long low eyeless head, a dark
+// jaw full of teeth and two small pits that catch the light.
 VoxelModel makeStalker() {
     Builder b;
     b.model.name = "stalker";
-    enum : uint8_t { SKIN = 1, SKIN2, DARK, MOUTH, TOOTH, EYE, SPINE, CLAW };
-    b.colour(SKIN, 150, 146, 140);
-    b.colour(SKIN2, 120, 116, 112);
-    b.colour(DARK, 58, 54, 52);
-    b.colour(MOUTH, 92, 20, 18);
-    b.colour(TOOTH, 198, 188, 166);
-    b.colour(EYE, 255, 176, 92, 230);
-    b.colour(SPINE, 86, 82, 80);
-    b.colour(CLAW, 40, 36, 34);
-    // Body: a narrow belly, a deeper chest, ribs down the sides, a spine.
-    b.box("body", -2, 11, -9, 2, 15, 7, [](int x, int y, int z) -> uint8_t {
-        if (std::abs(x) == 2 && (y == 11 || y == 15)) return 0;
-        if (std::abs(x) == 2 && z > -4 && z < 6 && (z & 1) == 0) return SKIN2;  // ribs
-        return y == 11 ? SKIN2 : SKIN;
-    });
-    b.box("body", -3, 10, 2, 3, 16, 7, [](int x, int y, int z) -> uint8_t {
+    enum : uint8_t { SKIN = 1, SKIN2, DARK, MOUTH, TOOTH, EYE, SPINE, CLAW, SKIN3 };
+    b.colour(SKIN, 112, 106, 100);
+    b.colour(SKIN2, 86, 81, 77);
+    b.colour(SKIN3, 128, 121, 112);
+    b.colour(DARK, 44, 40, 38);
+    b.colour(MOUTH, 78, 15, 13);
+    b.colour(TOOTH, 176, 166, 146);
+    b.colour(EYE, 255, 150, 70, 140);
+    b.colour(SPINE, 64, 60, 58);
+    b.colour(CLAW, 30, 27, 25);
+    auto mottled = [](int x, int y, int z) -> uint8_t {
+        const uint32_t h = hashi(x, y, z) & 15u;
+        return h < 3 ? SKIN2 : (h == 3 ? SKIN3 : SKIN);
+    };
+    // Body: hips low, shoulders high, rounded, ribs down the sides.
+    b.box("body", -3, 8, -8, 3, 13, 6, [&](int x, int y, int z) -> uint8_t {
         const int ax = std::abs(x);
-        if (ax == 3 && (y == 10 || y == 16)) return 0;
-        if (ax == 3 && (z & 1) == 1) return SKIN2;
-        return (hashi(x, y, z) & 7) == 0 ? SKIN2 : SKIN;
+        const int top = 12 + (z > -2 ? 1 : 0);
+        if (y > top) return 0;
+        if (ax == 3 && (y == 8 || y == top)) return 0;
+        if (ax == 3 && z > -3 && z < 6 && (z & 1) == 0) return SKIN2;  // ribs
+        return y == 8 ? SKIN2 : mottled(x, y, z);
     });
-    b.box("body", 0, 16, -8, 0, 17, 6, [](int, int y, int z) -> uint8_t {
-        if (y == 17 && (z & 1) == 0) return 0;
-        return SPINE;
+    b.box("body", -2, 13, -1, 2, 14, 6, mottled);  // the hunched shoulders
+    b.box("body", 0, 13, -7, 0, 15, 5, [](int, int y, int z) -> uint8_t {
+        if (y == 13 && z > -2) return 0;
+        if (y == 15 && (z & 1) != 0) return 0;
+        return y == 15 || z < -1 ? SPINE : 0;
     });
-    b.box("neck", -1, 13, 8, 1, 15, 10, SKIN);
-    b.box("head", -2, 12, 11, 2, 16, 18, [](int x, int y, int z) -> uint8_t {
+    b.box("neck", -1, 10, 7, 1, 13, 9, mottled);
+    b.box("head", -2, 9, 10, 2, 13, 18, [&](int x, int y, int z) -> uint8_t {
         const int ax = std::abs(x);
-        if (y == 16 && (ax == 2 || z > 15)) return 0;
-        if (y == 12 && z >= 14) return MOUTH;              // the jaw's gap
-        if (y == 13 && z >= 14) return ax == 2 ? TOOTH : MOUTH;
-        if (z == 18 && y >= 14) return 0;
-        if (ax == 2 && y == 15 && z == 13) return EYE;     // pits that catch light
-        return (hashi(x, y, z) & 3) == 0 ? SKIN2 : SKIN;
+        if (y == 13 && (ax == 2 || z > 14)) return 0;
+        if (z == 18 && (y >= 12 || ax == 2)) return 0;
+        if (y == 9 && z >= 13) return ax == 2 ? TOOTH : MOUTH;  // the jaw's gap
+        if (ax == 2 && y == 12 && z == 12) return EYE;           // pits that catch light
+        if (ax == 2 && y == 11 && z == 12) return DARK;
+        return mottled(x, y, z);
     });
-    b.box("head", -1, 11, 13, 1, 11, 17, [](int x, int, int z) -> uint8_t {  // lower jaw
+    b.box("head", -1, 8, 12, 1, 8, 17, [](int x, int, int z) -> uint8_t {  // lower jaw
         return (z & 1) == 0 && std::abs(x) == 1 ? TOOTH : DARK;
     });
-    // Long thin limbs ending in claws.
+    // Jointed limbs: a thigh from the body, a shin that bends, long claws.
     const struct {
-        const char* name;
-        int x, z, top;
-    } legs[] = {{"leg.front.L", -3, 5, 11}, {"leg.front.R", 3, 5, 11}, {"leg.back.L", -3, -8, 11}, {"leg.back.R", 3, -8, 11}};
+        const char* upper;
+        const char* lower;
+        int x, z, shinZ;
+    } legs[] = {{"leg.front.L", "leg.front.lower.L", -5, 3, 4},
+                {"leg.front.R", "leg.front.lower.R", 4, 3, 4},
+                {"leg.back.L", "leg.back.lower.L", -5, -7, -8},
+                {"leg.back.R", "leg.back.lower.R", 4, -7, -8}};
     for (const auto& l : legs) {
-        const int out = l.x < 0 ? -1 : 1;
-        b.box(l.name, l.x + out, 6, l.z, l.x + out, l.top, l.z + 1, SKIN2);
-        b.box(l.name, l.x + out, 1, l.z + (l.z > 0 ? 0 : 1), l.x + out, 5, l.z + (l.z > 0 ? 0 : 1), SKIN2);
-        b.box(l.name, l.x + out, 0, l.z - 1, l.x + out, 0, l.z + 2, CLAW);
+        b.box(l.upper, l.x, 5, l.z, l.x + 1, 11, l.z + 1, mottled);
+        b.box(l.lower, l.x, 1, l.shinZ, l.x + 1, 4, l.shinZ + 1, SKIN2);
+        b.box(l.lower, l.x, 0, l.shinZ - 1, l.x + 1, 0, l.shinZ + 2, CLAW);
+        b.box(l.lower, l.x, 0, l.shinZ + 3, l.x + 1, 0, l.shinZ + 3, [&](int x, int, int) -> uint8_t {
+            return (x & 1) == 0 ? CLAW : 0;
+        });
     }
-    b.box("tail", 0, 12, -17, 0, 13, -10, [](int, int y, int z) -> uint8_t {
-        if (z < -14 && y == 13) return 0;
+    b.box("tail", 0, 9, -17, 0, 10, -9, [](int, int y, int z) -> uint8_t {
+        if (z < -13 && y == 10) return 0;
         return SKIN2;
     });
     return b.finish();
@@ -246,7 +257,7 @@ void Ecology::newCreature(Kind kind, const float feet[3], float yaw) {
         c.state = State::Wander;
     } else {
         c.body.halfWidth = 0.3f;
-        c.body.height = 1.15f;
+        c.body.height = 1.0f;
         c.body.stepUp = 0.5f;
         c.state = State::Hunt;
     }
