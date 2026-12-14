@@ -5,13 +5,13 @@
 #include <array>
 #include <vector>
 
-// The player's digging and blasting tools: pickaxe, drill and charges with a
-// remote detonator, and light beacons to mark the way. Works in metres and seconds; hands the engine edits in
+// The player's digging and blasting tools: pickaxe, drill, charges and big
+// plastic charges with a remote detonator, and light beacons to mark the way. Works in metres and seconds; hands the engine edits in
 // voxels. The terrain changes on the GPU (shaders/edit.comp); fire reaching a
 // charge, or another charge going off nearby, sets it off too.
 class Tools {
 public:
-    enum class Tool { Pickaxe, Drill, Charge, Beacon };
+    enum class Tool { Pickaxe, Drill, Charge, Beacon, BigCharge };
 
     // Reach, size and pace of each tool (metres, seconds).
     struct Tuning {
@@ -24,6 +24,7 @@ public:
         float drillInterval = 1.0f / 30.0f;
         float chargeReach = 6.0f;
         float blastRadius = 2.4f;
+        float bigBlastRadius = 4.6f;  // the big plastic charge: about 7 times the rock
         float chainReach = 1.6f;     // times blastRadius: other charges this close go off
         float chainDelay = 0.1f;
         float detonateStagger = 0.12f;  // remote detonation fires charges this far apart
@@ -46,7 +47,7 @@ public:
 
     // Scripted actions for headless tests, in metres.
     void digAt(Engine& engine, const float position[3], float radius);
-    bool placeCharge(const float position[3]);
+    bool placeCharge(const float position[3], bool big = false);
     // A beacon post standing up from the air voxel at position.
     void placeBeacon(Engine& engine, const float position[3], uint32_t direction = 2);
 
@@ -54,7 +55,7 @@ public:
 
     // What the tools did, for the sound system (positions in metres).
     struct SoundEvent {
-        enum Kind { Pick, DrillBite, ChargePlaced, Blast, Detonator } kind;
+        enum Kind { Pick, DrillBite, ChargePlaced, Blast, Detonator, BigBlast } kind;
         float position[3];
     };
     std::vector<SoundEvent> takeSoundEvents() { return std::move(soundEvents_); }
@@ -76,12 +77,15 @@ private:
         int id;
         float position[3];  // metres
         double fuseAt;      // when it goes off; < 0 while waiting for the detonator
+        bool big;           // the big plastic charge
     };
 
     void queueDig(Engine& engine, const float centre[3], float radius, uint32_t chance);
 
     Tuning tuning_;
     float voxelSize_;
+    float radiusOf(const Charge& c) const { return c.big ? tuning_.bigBlastRadius : tuning_.blastRadius; }
+
     Tool tool_ = Tool::Pickaxe;
     double nextSwing_ = 0.0;
     float drillTimer_ = 0.0f;

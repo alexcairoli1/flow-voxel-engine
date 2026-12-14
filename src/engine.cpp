@@ -72,6 +72,7 @@ const char* kShaderFiles[] = {
     "plants.comp.spv",
     "beacon_list.comp.spv",    "march_b.comp.spv",          "sun_shadow.comp.spv",
     "occupancy_near.comp.spv",  "march_pre.comp.spv",
+    "sand.comp.spv",
 };
 constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
 
@@ -1092,6 +1093,12 @@ void Engine::recordFlowTick(VkCommandBuffer cmd, PushConstants& pc, uint32_t sta
     waterCur_ ^= 1u;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[waterCur_], 0,
                             nullptr);
+    // Sand and mud fall, on the same bricks (woken by digs, blasts, water and
+    // their own moves), reading and writing the liquids' result.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[Sand]);
+    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pc);
+    vkCmdDispatchIndirect(cmd, activeList_.buffer, 0);
+    computeBarrier(cmd);
 
     if (stampQuery != UINT32_MAX) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, stampQuery + QuerySim);
@@ -1372,7 +1379,9 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         const size_t n = std::min<size_t>(pendingEdits_.size(), kMaxCpuEdits);
         for (size_t i = 0; i < n; ++i) {
             const EditRequest& e = pendingEdits_[i];
-            editSeed_ = editSeed_ * 1664525u + 1013904223u;
+            // The octants of a big blast (2..8 follow 1) share one seed, so
+            // their ragged edges meet.
+            if (!(e.kind == EditRequest::Blast && e.direction > 1)) editSeed_ = editSeed_ * 1664525u + 1013904223u;
             upload.push_back({{e.centre[0] - float(origin_[0]), e.centre[1] - float(origin_[1]),
                                e.centre[2] - float(origin_[2]), e.radius},
                               {uint32_t(e.kind), editSeed_, std::clamp(e.chance, 1u, 255u), e.direction}});
@@ -1388,7 +1397,7 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         float centres[kMaxCharges * 4] = {};
         for (uint32_t i = 0; i < info[0]; ++i) {
             for (int k = 0; k < 3; ++k) centres[i * 4 + k] = charges_[i].centre[k] - float(origin_[k]);
-            centres[i * 4 + 3] = charges_[i].blink;
+            centres[i * 4 + 3] = charges_[i].blink + (charges_[i].big ? 2.0f : 0.0f);
         }
         vkCmdUpdateBuffer(cmd, edits_.buffer, kChargeInfoOffset, sizeof(info), info);
         const float vehicle[8] = {vehicle_.position[0] - float(origin_[0]), vehicle_.position[1] - float(origin_[1]),
@@ -1806,10 +1815,12 @@ std::vector<Engine::Source> Engine::findSources() {
     return out;
 }
 
-std::array<uint64_t, 16> Engine::materialCounts() {
+std::array<uint64_t, 64> Engine::materialCounts(int find, std::vector<std::array<float, 3>>* where,
+                                                std::vector<uint8_t>* volume) {
     const uint32_t w = uint32_t(dims_[0]), h = uint32_t(dims_[1]), d = uint32_t(dims_[2]);
-    std::array<uint64_t, 16> out{};
+    std::array<uint64_t, 64> out{};
     const uint32_t slab = 32;
+    if (volume) volume->assign(size_t(w) * h * d, 0);
     GpuBuffer mats = gpu_.createBuffer(VkDeviceSize(w) * h * slab, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     for (uint32_t z0 = 0; z0 < d; z0 += slab) {
         gpu_.immediate([&](VkCommandBuffer cmd) {
@@ -1820,7 +1831,20 @@ std::array<uint64_t, 16> Engine::materialCounts() {
             vkCmdCopyImageToBuffer(cmd, material_.image, VK_IMAGE_LAYOUT_GENERAL, mats.buffer, 1, &region);
         });
         const auto* m = static_cast<const uint8_t*>(mats.mapped);
-        for (uint64_t i = 0; i < uint64_t(w) * h * slab; ++i) ++out[m[i] & 15u];
+        for (uint64_t i = 0; i < uint64_t(w) * h * slab; ++i) {
+            ++out[m[i] & 63u];
+            if (!volume && !(where && int(m[i]) == find && out[m[i]] % 97 == 1)) continue;
+            // Stored (ring) position back to the window and the world.
+            const int s[3] = {int(i % w), int((i / w) % h), int(z0 + i / (uint64_t(w) * h))};
+            int win[3];
+            for (int a = 0; a < 3; ++a) win[a] = ((s[a] - ring_[a]) % dims_[a] + dims_[a]) % dims_[a];
+            if (volume) (*volume)[size_t(win[0]) + size_t(w) * (size_t(win[1]) + size_t(h) * size_t(win[2]))] = m[i];
+            if (where && int(m[i]) == find && out[m[i]] % 97 == 1) {
+                std::array<float, 3> p{};
+                for (int a = 0; a < 3; ++a) p[size_t(a)] = float(win[a] + origin_[a]) * voxelSize();
+                where->push_back(p);
+            }
+        }
     }
     gpu_.destroyBuffer(mats);
     return out;

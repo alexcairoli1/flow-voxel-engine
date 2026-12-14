@@ -26,6 +26,9 @@ float reflectance(uint32_t material) {
     case 3: return 0.75f;        // lava
     case 11: return 0.55f;       // moss
     case 10: return 0.90f;       // beacon
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: return 0.95f;  // crystal
+    case 23: return 0.55f;       // sand
+    case 24: return 0.50f;       // mud
     default: return 0.85f;       // rough rock, magma, vents
     }
 }
@@ -385,6 +388,7 @@ void Soundscape::update(Engine& engine, Tools& tools, const Listener& l, float d
             break;
         }
         case Tools::SoundEvent::Blast: queue(Shot::Blast, ev.position, 2.2f, 1.0f, true); break;
+        case Tools::SoundEvent::BigBlast: queue(Shot::Blast, ev.position, 3.2f, 2.2f, true); break;
         }
     }
     // Burning gas that blew out rock (the first of them this tick).

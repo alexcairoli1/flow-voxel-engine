@@ -69,17 +69,32 @@ const uint SMOKE_PER_BURN_DIV = 3u;  // burnt gas leaves some vapour behind
 // --- Digging and blasting -----------------------------------------------------
 // Explosive gas burning this much in one tick (dense gas) blows out rock, 1 in
 // N cells per tick, as a blast of radius GAS_BLAST_MIN_R + burnt * GAS_BLAST_R_PER.
-const uint GAS_BLAST_MIN_BURN = 64u;
-const uint GAS_BLAST_CHANCE = 6u;
-const float GAS_BLAST_MIN_R = 2.5;      // voxels
-const float GAS_BLAST_R_PER = 1.0 / 48.0;
-// Chance (of 255) that a gas blast breaks a rock voxel inside its radius: gas
-// cracks and enlarges a pocket rather than cratering it.
-const uint GAS_BLAST_BREAK = 150u;
+// A dense pocket going up blows its space out by a metre or two all round
+// (it was 0.5-0.9 m, 1 cell in 6, cracking 60% of the rock).
+const uint GAS_BLAST_MIN_BURN = 40u;
+const uint GAS_BLAST_CHANCE = 3u;
+const float GAS_BLAST_MIN_R = 4.5;      // voxels (0.9 m)
+const float GAS_BLAST_R_PER = 1.0 / 16.0;  // + 6 voxels at the full burn rate: up to 2.1 m
+// Chance (of 255) that a gas blast breaks a breakable voxel inside its radius:
+// a little ragged, so the pocket's walls come out torn rather than round.
+const uint GAS_BLAST_BREAK = 225u;
+const uint GAS_BLAST_DUST = 60u;
 // Charges: the blast sets the air alight this far out (times its radius) and
 // raises this much dust (drawn with the steam).
 const float BLAST_FIRE_REACH = 1.6;
 const uint BLAST_DUST = 90u;
+
+// --- Sand and mud (sand.comp) -------------------------------------------------
+// Sand falls a voxel a tick (6 m/s at 20 cm) into open space below, whole
+// columns at once within a brick, and slides down a slope steeper than 45
+// degrees. Mud clings to rock beside it; unheld, it drops in clumps (1 in
+// MUD_DROP_CHANCE ticks per column) and keeps steep sides (slides 1 in
+// MUD_SLIDE_CHANCE). Water beside it (WET_MIN) makes it slump like sand.
+const uint MUD_DROP_CHANCE = 3u;
+const uint MUD_SLIDE_CHANCE = 10u;
+const uint MUD_WET_MIN = 24u;
+// Sinking through water is slower: 1 in N ticks.
+const uint SAND_SINK_CHANCE = 2u;
 
 // --- Plants (plants.comp) -----------------------------------------------------
 // Moss, fungi and vines live only in a beacon's cold blue light. Each tick
@@ -122,3 +137,28 @@ const float DEAD_VINE_PATCHES = 0.15;
 const float DEAD_VINE_DENSITY = 0.06;
 const int DEAD_VINE_MIN_LEN = 2;
 const int DEAD_VINE_MAX_LEN = 11;
+
+// --- Crystals (plants.comp) ---------------------------------------------------
+// Purple crystals glow (CRYSTAL_LIGHT, common.glsl) and grow where other
+// light falls on them: the light's green part (beacons, lava, daylight; their
+// own purple light has none), from CRYSTAL_LIGHT_MIN, ramping to FULL.
+// Chances are of 65536 per look, like the plants'.
+const float CRYSTAL_LIGHT_MIN = 0.02;
+const float CRYSTAL_LIGHT_FULL = 0.25;
+// Crust spreads over the rock face from crust beside it, within a cluster.
+const uint CRYSTAL_SPREAD = 6000u;
+// Spikes start from lit crust into the open air in front of it, and grow
+// a voxel at a time along their way to a length set per spike.
+const uint SPIKE_START = 6000u;
+const uint SPIKE_GROW = 14000u;
+const float SPIKE_STRANDS = 0.32;  // share of crust voxels that can start a spike
+const int SPIKE_MIN_LEN = 2;
+const int SPIKE_MAX_LEN = 12;
+// Clusters: crust spreads only within CRYSTAL_CLUSTER_M of a cluster's
+// centre (cells of 4 m, one cluster at most per cell).
+const float CRYSTAL_CLUSTER_M = 1.2;
+// Seeds the generator puts in cave walls: share of 4 m cells with a
+// dormant cluster (a patch of crust and a few short spikes, glowing faintly).
+const float CRYSTAL_SEED_CELLS = 0.035;
+// A seed is the middle of its cluster (this share of the radius); light grows the rest.
+const float CRYSTAL_SEED_REACH = 0.4;

@@ -32,9 +32,10 @@ bool overlapsSolid(const Nearby& w, float vs, const Box& box) {
 } // namespace
 
 bool solidMaterial(uint8_t cell) {
-    const uint8_t m = cell & 15u;
+    const uint8_t m = cell & 63u;
     // Air (with or without water), lava, and the plants that stand in air
-    // (fungi 12, vines 13, dead vines 14) are not solid.
+    // (fungi 12, vines 13, dead vines 14) are not solid. Crystals, sand and
+    // mud are.
     return m != 0 && m != 3 && (m < 12 || m > 14);
 }
 
@@ -45,7 +46,7 @@ float clearDistance(const Nearby& world, float vs, const float from[3], const fl
         const int y = int(std::floor((from[1] + dir[1] * d) / vs));
         const int z = int(std::floor((from[2] + dir[2] * d) / vs));
         // Lava stops it too: a camera or a vehicle placed in lava is no good.
-        if ((world.at(x, y, z) & 15u) != 0) return std::max(0.0f, d - 0.3f);
+        if ((world.at(x, y, z) & 63u) != 0) return std::max(0.0f, d - 0.3f);
     }
     return maxDistance;
 }
@@ -119,8 +120,8 @@ bool moveBody(Body& b, const Nearby& w, float vs, float dt) {
     const int x = int(std::floor(b.pos[0] / vs)), z = int(std::floor(b.pos[2] / vs));
     for (int y = int(std::floor(b.pos[1] / vs)); y <= int(std::floor((b.pos[1] + b.height) / vs)); ++y) {
         const uint8_t c = w.at(x, y, z);
-        wet += (c & 16u) ? 1 : 0;
-        b.inLava = b.inLava || (c & 15u) == 3;
+        wet += (c & 64u) ? 1 : 0;
+        b.inLava = b.inLava || (c & 63u) == 3;
         ++total;
     }
     b.water = total > 0 ? float(wet) / float(total) : 0.0f;
