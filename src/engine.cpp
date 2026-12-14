@@ -1404,8 +1404,11 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         pendingEdits_.erase(pendingEdits_.begin(), pendingEdits_.begin() + ptrdiff_t(n));
         vkCmdUpdateBuffer(cmd, edits_.buffer, kCpuEditsOffset, upload.size() * sizeof(GpuEdit), upload.data());
         editsThisFrame_ = uint32_t(n);
-        // New space changes the light near the camera.
-        lightWindowFrames_ = std::max(lightWindowFrames_, 90);
+        // New space changes the light near the camera (scraping moss off,
+        // a grazer's bite, opens none: no need to wake the light).
+        if (std::any_of(upload.begin(), upload.end(), [](const GpuEdit& g) { return g.info[0] != uint32_t(EditRequest::Scrub); })) {
+            lightWindowFrames_ = std::max(lightWindowFrames_, 90);
+        }
     }
     {
         uint32_t info[4] = {uint32_t(std::min<size_t>(charges_.size(), kMaxCharges)), crosshair_ ? 1u : 0u, 0u, 0u};
