@@ -18,6 +18,7 @@ const uint AUD_WEIGHT = 9u;
 const uint AUD_STRIDE = 12u;     // uints per cell
 
 const uint AUDIO_RAYS = 128u;
+const uint AUDIO_BOUNCES = 4u;   // surfaces each reverb ray visits
 const uint AUDIO_QUERIES = 16u;
 const uint AUDIO_MAX_EMITTERS = 512u;
 const int AUDIO_WINDOW = 13;     // coarse cells across around the listener (83 m at 20 cm voxels)

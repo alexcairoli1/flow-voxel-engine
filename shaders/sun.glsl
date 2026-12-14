@@ -1,5 +1,5 @@
 // The sun over the sinkhole (march.comp, sun_shadow.comp). Needs common.glsl
-// and, for the shadow map, binding 31.
+// and, for the shadow map, binding 32.
 //
 // High in the north-east sky (+x east, +z north), so its light reaches down
 // the hole's south-west wall and part of the garden.

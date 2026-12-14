@@ -53,7 +53,7 @@ left the window (`exitT`), or -1 if it ran out of steps.
   it is lit. 24 samples per 2x2 pixels (like the dust), out to 90 m, closer
   together near the camera. They read a sun shadow map instead of sending
   rays: `sun_shadow.comp` traces 768 x 768 rays down the sun's direction over
-  the hole each frame (16 cm texels, r32f, binding 31). Rays per sample were
+  the hole each frame (16 cm texels, r32f, binding 32). Rays per sample were
   about twice the whole march's cost on lavapipe; the map costs a small
   fraction of that.
 

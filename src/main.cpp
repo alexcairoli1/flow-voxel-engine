@@ -20,6 +20,7 @@
 #include "creatures.h"
 #include "physics.h"
 #include "gpu.h"
+#include "loading_screen.h"
 #include "profile.h"
 #include "swapchain.h"
 #include "soundscape.h"
@@ -89,8 +90,15 @@ struct Options {
     std::vector<ScriptEvent> script;
     std::vector<int> snapFrames;  // headless: also save these frames
     int snapEvery = 0;            // headless: also save every Nth frame
+    // Headless: circle around (x, z) at radius r and height y, facing the
+    // middle, one turn every `period` frames from frame `from` (the loading
+    // screen's flyover; see tools/make_loading_video.sh).
+    bool orbit = false;
+    float orbitArgs[6] = {};  // x, z, radius, y, period frames, start frame
     std::string audioWav;         // headless: write the sound to this .wav
+    std::string loadingShot;      // headless: save loading screen frames while the engine starts
     bool mute = false;
+    std::string speakers = "auto";  // auto, stereo or 5.1
     // Voxel models to place: path, and where (metres) and facing (degrees) if given.
     struct ModelSpawn {
         std::string path;
@@ -158,8 +166,13 @@ void printUsage() {
         "  --beacon F:x,y,z    headless: place a blue light beacon standing up from x,y,z at frame F (repeatable)\n"
         "  --snap F            headless: also save frame F, named after --screenshot plus _fF (repeatable)\n"
         "  --snap-every N      headless: also save every Nth frame (for making videos)\n"
+        "  --orbit x,z,r,y,period[,start]   headless: circle (x, z) at radius r and height y metres, facing\n"
+        "                      the middle (pitch from --camera), one turn every `period` frames from frame `start`\n"
         "  --audio-wav PATH    headless: render the sound (30 frames per second) into a .wav\n"
+        "  --loading-shot PATH headless: save the loading screen as the engine starts (PATH plus _1, _2, ...)\n"
         "  --mute              start with the sound off (F2 toggles it in the window)\n"
+        "  --speakers S        auto, stereo or 5.1 (default auto: 5.1 when the sound device has 6 or more\n"
+        "                      channels; headless: stereo unless 5.1 is asked for, the .wav gets 6 channels)\n"
         "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge or beacon,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
@@ -238,8 +251,24 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--prepass") o.prepass = true;
         else if (a == "--no-prepass") o.prepass = false;
         else if (a == "--mute") o.mute = true;
+        else if (a == "--speakers") o.speakers = next();
         else if (a == "--audio-wav") o.audioWav = next();
+        else if (a == "--loading-shot") o.loadingShot = next();
         else if (a == "--snap-every") o.snapEvery = std::atoi(next());
+        else if (a == "--orbit") {
+            // parseCamera reads five values; the sixth (start frame) is optional.
+            const std::string v = next();
+            float first[5] = {};
+            const size_t last = v.rfind(',');
+            int commas = int(std::count(v.begin(), v.end(), ','));
+            if (!parseCamera(commas >= 5 ? v.substr(0, last) : v, first)) {
+                std::fprintf(stderr, "Bad value for --orbit (want x,z,radius,y,period[,start])\n");
+                std::exit(2);
+            }
+            for (int i = 0; i < 5; ++i) o.orbitArgs[i] = first[i];
+            o.orbitArgs[5] = commas >= 5 ? float(std::atof(v.substr(last + 1).c_str())) : 0.0f;
+            o.orbit = true;
+        }
         else if (a == "--validation") o.validation = true;
         else if (a == "--trace") o.trace = true;
         else if (a == "--vsync") o.vsync = true;
@@ -622,6 +651,41 @@ std::string shaderDirectory() {
     return std::string(base != nullptr ? base : "./") + "shaders";
 }
 
+// The loading screen's flyover (copied next to the exe by the build).
+std::string loadingVideoPath() {
+    const char* base = SDL_GetBasePath();
+    return std::string(base != nullptr ? base : "./") + "assets/loading/sinkhole.mpg";
+}
+
+// Where each loading step sits on the progress bar (0..1), roughly by how
+// long it takes on an RTX 3070 laptop with a cold shader cache.
+constexpr float kLoadMemory = 0.0f, kLoadShaders = 0.04f, kLoadWorld = 0.30f, kLoadSound = 0.86f,
+                kLoadLight = 0.88f;
+
+// Turns the engine's startup reports into the loading screen's text.
+void reportLoad(LoadingScreen& screen, const Options& o, LoadStep step, int done, int total) {
+    const float f = total > 0 ? float(done) / float(total) : 0.0f;
+    char detail[96];
+    switch (step) {
+    case LoadStep::Memory:
+        std::snprintf(detail, sizeof(detail), "VOLUMES FOR A %.0f X %.0f M WINDOW OF %.0f CM VOXELS", o.extentM,
+                      o.world == 1 && !o.heightGiven ? 128.0f : o.heightM, o.voxelCm);
+        screen.setStatus("RESERVING GPU MEMORY", detail, kLoadMemory + f * (kLoadShaders - kLoadMemory));
+        break;
+    case LoadStep::Shaders:
+        std::snprintf(detail, sizeof(detail), "%d OF %d GPU PASSES READY", done, total);
+        screen.setStatus("COMPILING SHADERS", detail, kLoadShaders + f * (kLoadWorld - kLoadShaders));
+        break;
+    case LoadStep::World:
+        std::snprintf(detail, sizeof(detail), "ROCK, WATER, LAVA, GAS AND PLANTS   %d OF %d COLUMNS", done, total);
+        screen.setStatus(!o.loadPath.empty() ? "LOADING THE SAVED WORLD"
+                         : o.world == 1      ? "CARVING THE SINKHOLE"
+                                             : "GENERATING THE CAVES",
+                         detail, kLoadWorld + f * (kLoadSound - kLoadWorld));
+        break;
+    }
+}
+
 std::string assetDirectory() {
     const char* base = SDL_GetBasePath();
     return std::string(base != nullptr ? base : "./") + "assets";
@@ -827,7 +891,36 @@ int runHeadless(const Options& o) {
     // Unbuffered, so a run that stops shows exactly where.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Gpu gpu(nullptr, o.validation);
+    // --loading-shot: the loading screen, fed by the engine's startup reports,
+    // saved when the bar passes a few marks (the window shows the same).
+    std::unique_ptr<LoadingScreen> loading;
+    const uint64_t loadStart = SDL_GetPerformanceCounter();
+    auto loadSeconds = [&]() {
+        return double(SDL_GetPerformanceCounter() - loadStart) / double(SDL_GetPerformanceFrequency());
+    };
+    int loadingShots = 0;
+    float nextMark = 0.0f;
+    auto saveLoading = [&]() {
+        const std::string path = o.loadingShot.substr(0, o.loadingShot.rfind('.')) + "_" +
+                                 std::to_string(++loadingShots) + ".ppm";
+        loading->saveFrame(path, o.width, o.height, loadSeconds() + 3.0 * loadingShots);
+        std::printf("Saved %s (%.0f%%, %.2f s)\n", path.c_str(), loading->progress() * 100.0f, loadSeconds());
+    };
+    if (!o.loadingShot.empty()) {
+        loading = std::make_unique<LoadingScreen>(gpu, shaderDirectory(), loadingVideoPath());
+        loading->setTitle("FLOW VOXEL ENGINE", o.world == 1 ? "THE JUNGLE SINKHOLE" : "THE CAVES");
+        loading->setStatus("STARTING UP", "", 0.0f);
+    }
     EngineConfig config;
+    if (loading) {
+        config.onLoadProgress = [&](LoadStep step, int done, int total) {
+            reportLoad(*loading, o, step, done, total);
+            if (loading->progress() >= nextMark) {
+                saveLoading();
+                nextMark = loading->progress() < 0.2f ? 0.2f : loading->progress() + 0.3f;
+            }
+        };
+    }
     config.voxelSize = o.voxelCm / 100.0f;
     config.extent = o.extentM;
     config.height = o.heightM;
@@ -845,6 +938,13 @@ int runHeadless(const Options& o) {
     printWorld(gpu, engine, o);
     FlyCamera cam;
     startWorld(cam, engine, o);
+    if (loading) {
+        engine.setLoadProgress(nullptr);
+        loading->setStatus("SETTLING LIGHT", "LAVA, DAYLIGHT AND BEACONS SPREAD THEIR LIGHT THROUGH THE CAVES",
+                           kLoadLight + 0.5f * (1.0f - kLoadLight));
+        saveLoading();
+        std::printf("Engine started in %.2f s\n", loadSeconds());
+    }
     if (o.listSources) {
         const char* names[] = {"", "", "", "", "inlet", "", "lava vent", "toxic vent", "explosive vent", "seep"};
         const float vs = engine.voxelSize();
@@ -899,10 +999,10 @@ int runHeadless(const Options& o) {
 
     Tools tools(engine.voxelSize());
     tools.showCrosshair = false;
-    audio::AudioMixer mixer(48000.0f);
+    audio::AudioMixer mixer(48000.0f, o.speakers == "5.1" ? audio::Layout::Surround51 : audio::Layout::Stereo);
     Soundscape soundscape(mixer, engine.voxelSize());
     std::vector<float> wav;
-    std::vector<float> block(1600 * 2);
+    std::vector<float> block(size_t(1600 * mixer.channels()));
     uint64_t gasBlasts = 0;
     double worstTick = 0.0;
     int worstTickFrame = 0;
@@ -919,7 +1019,7 @@ int runHeadless(const Options& o) {
     double brickSum = 0.0;
     uint32_t bricksAtWorst = 0, gasTilesAtWorst = 0;
 
-    double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0;
+    double sumSim = 0, sumGas = 0, sumLight = 0, sumMarch = 0, sumAudio = 0, maxAudio = 0;
     int counted = 0;
     double worstGpuFrame = 0.0, worstStream = 0.0, worstWall = 0.0, sumMoveFrames = 0.0;
     int worstGpuFrameAt = 0, worstWallAt = 0, gpuFramesOver10 = 0, moveFrames = 0;
@@ -940,6 +1040,14 @@ int runHeadless(const Options& o) {
             cam.x = along[0];
             cam.y = along[1];
             cam.z = along[2];
+        }
+        if (o.orbit) {
+            const float* ob = o.orbitArgs;
+            const float turn = 6.28318531f * float(std::max(0, frame - int(ob[5]))) / std::max(1.0f, ob[4]);
+            cam.x = ob[0] + std::sin(turn) * ob[2];
+            cam.z = ob[1] + std::cos(turn) * ob[2];
+            cam.y = ob[3];
+            cam.yaw = turn + 3.14159265f;  // facing the middle
         }
         const uint64_t frameStart = SDL_GetPerformanceCounter();
         if (std::find(o.pings.begin(), o.pings.end(), frame) != o.pings.end()) {
@@ -1080,7 +1188,7 @@ int runHeadless(const Options& o) {
             wav.insert(wav.end(), block.begin(), block.end());
         }
         const bool snapNow = std::find(o.snapFrames.begin(), o.snapFrames.end(), frame) != o.snapFrames.end() ||
-                             (o.snapEvery > 0 && frame % o.snapEvery == 0);
+                             (o.snapEvery > 0 && frame % o.snapEvery == 0 && frame >= (o.orbit ? int(o.orbitArgs[5]) : 0));
         if (!o.screenshot.empty() && snapNow) {
             const std::string path = o.screenshot.substr(0, o.screenshot.rfind('.')) + "_f" + std::to_string(frame) + ".ppm";
             engine.saveScreenshot(path);
@@ -1119,6 +1227,8 @@ int runHeadless(const Options& o) {
             sumGas += s.gasMs;
             sumLight += s.lightMs;
             sumMarch += s.marchMs;
+            sumAudio += s.audioMs;
+            maxAudio = std::max(maxAudio, s.audioMs);
             for (int k = 0; k < FrameStats::kFlowParts; ++k) {
                 flowSum[k] += s.flowParts[k];
                 flowMax[k] = std::max(flowMax[k], s.flowParts[k]);
@@ -1188,15 +1298,32 @@ int runHeadless(const Options& o) {
                 static_cast<unsigned long long>(gasBlasts));
     if (!o.audioWav.empty()) {
         const auto& p = soundscape.params();
-        std::printf("Sound: room RT60 %.2f s, mean free path %.1f m, open %.0f%%; %d sounding cells; peak %.2f\n",
-                    p.room.rt60, p.room.size, p.room.openness * 100.0f, soundscape.emitterCount(), mixer.takePeak());
+        std::printf("Sound (%s): room RT60 %.2f s, mean free path %.1f m, open %.0f%%, wet %.2f; %d sounding cells; "
+                    "peak %.2f\n",
+                    audio::layoutName(mixer.layout()), p.room.rt60, p.room.size, p.room.openness * 100.0f, p.room.wet,
+                    soundscape.emitterCount(), mixer.takePeak());
+        std::printf("  behind rock: %d cells, %d with a way round the air (%.1f corners on average)\n",
+                    soundscape.hiddenCount(), soundscape.pathCount(), soundscape.averageTurns());
+        std::printf("  late tail from  FL %.2f  FR %.2f  C %.2f  SL %.2f  SR %.2f\n", p.room.lateShare[audio::FL],
+                    p.room.lateShare[audio::FR], p.room.lateShare[audio::FC], p.room.lateShare[audio::SL],
+                    p.room.lateShare[audio::SR]);
+        std::printf("  echoes (ms):");
+        for (int k = 0; k < audio::RoomParams::kTaps; ++k) {
+            float g = 0.0f;
+            for (float v : p.room.tapGain[k]) g += v * v;
+            if (g > 0.0f) std::printf(" %.1f", p.room.tapDelay[k] * 1000.0f);
+        }
+        std::printf("\n");
         static const char* kBedNames[] = {"water flow", "water fall", "lava", "boil", "vent", "fire", "drill"};
         for (int b = 0; b < audio::kBeds; ++b) {
             const auto& bp = p.beds[b];
-            std::printf("  %-10s gain L %.3f R %.3f  send %.3f  cutoff %5.0f Hz  intensity %.2f\n", kBedNames[b], bp.gainL,
-                        bp.gainR, bp.send, bp.cutoff, bp.intensity);
+            std::printf("  %-10s gain FL %.3f FR %.3f C %.3f SL %.3f SR %.3f  send %.3f  cutoff %5.0f Hz  intensity %.2f\n",
+                        kBedNames[b], bp.gain[audio::FL], bp.gain[audio::FR], bp.gain[audio::FC], bp.gain[audio::SL],
+                        bp.gain[audio::SR], bp.send, bp.cutoff, bp.intensity);
         }
-        if (audio::writeWav(o.audioWav.c_str(), wav, 48000)) std::printf("Saved %s\n", o.audioWav.c_str());
+        if (audio::writeWav(o.audioWav.c_str(), wav, 48000, mixer.channels())) {
+            std::printf("Saved %s\n", o.audioWav.c_str());
+        }
     }
     std::printf("Slowest flow tick (liquid + gas, edits included): %.2f ms at frame %d\n", worstTick, worstTickFrame);
     {
@@ -1233,7 +1360,9 @@ int runHeadless(const Options& o) {
         }
         std::printf("Average over %d frames: liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, total %.2f ms\n",
                     counted, sumSim / counted, sumGas / counted, sumLight / counted, sumMarch / counted,
-                    (sumSim + sumGas + sumLight + sumMarch) / counted);
+                    (sumSim + sumGas + sumLight + sumMarch + sumAudio) / counted);
+        std::printf("Sound probe (reverb rays, bounces, ways round corners): average %.3f ms, worst %.3f ms\n",
+                    sumAudio / counted, maxAudio);
     }
     if (settled > 0) {
         std::printf("After light settled (%d frames): liquid %.2f ms, gas %.2f ms, light %.2f ms, march %.2f ms, "
@@ -1297,6 +1426,15 @@ int runWindowed(const Options& o) {
     };
     VkExtent2D render = renderSize(swapchain->extent());
 
+    // The loading screen shows from here until the light has settled, so the
+    // window is never black while the engine starts.
+    const uint64_t openedAt = SDL_GetPerformanceCounter();
+    auto loading = std::make_unique<LoadingScreen>(*gpu, shaderDirectory(), loadingVideoPath());
+    loading->setTitle("FLOW VOXEL ENGINE", o.world == 1 ? "THE JUNGLE SINKHOLE" : "THE CAVES");
+    loading->setStatus("STARTING UP", "", 0.0f);
+    auto presenter = std::make_unique<LoadingPresenter>(*gpu, *swapchain, *loading, window);
+    presenter->pump(true);
+
     EngineConfig config;
     config.voxelSize = o.voxelCm / 100.0f;
     config.extent = o.extentM;
@@ -1311,11 +1449,17 @@ int runWindowed(const Options& o) {
     config.lightWindowCells = std::max(8, int(o.lightWindowM / (o.voxelCm / 100.0f) / 4.0f));
     config.plantSpeed = o.plantSpeed;
     config.streamChunksPerFrame = o.streamChunks;
+    config.onLoadProgress = [&](LoadStep step, int done, int total) {
+        reportLoad(*loading, o, step, done, total);
+        presenter->pump();
+    };
     auto engine = std::make_unique<Engine>(*gpu, config);
     printWorld(*gpu, *engine, o);
 
     FlyCamera cam;
     startWorld(cam, *engine, o);
+    loading->setStatus("OPENING SOUND", "", kLoadSound);
+    presenter->pump(true);
 
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = gpu->commandPool();
@@ -1355,13 +1499,31 @@ int runWindowed(const Options& o) {
     bool showStats = true;
     bool fullscreen = false;
     bool running = true;
-    bool needResize = false;
+    bool needResize = true;  // the window may have changed size while loading
     Tools tools(engine->voxelSize());
-    audio::AudioMixer mixer(48000.0f);
+    // 5.1 when asked for, or (auto) when the sound device runs 6 or more
+    // channels (Windows: Sound settings, speaker setup 5.1).
+    const int deviceChannels = audio::defaultDeviceChannels();
+    const audio::Layout layout =
+        o.speakers == "5.1" || (o.speakers == "auto" && deviceChannels >= 6) ? audio::Layout::Surround51
+                                                                             : audio::Layout::Stereo;
+    std::printf("Sound: %s (the device has %d channels)\n", audio::layoutName(layout), deviceChannels);
+    audio::AudioMixer mixer(48000.0f, layout);
     Soundscape soundscape(mixer, engine->voxelSize());
     audio::AudioOutput speaker;
     speaker.open(mixer);
     speaker.setMuted(o.mute);
+    // From here the game's own loop runs; the loading screen stays in front
+    // of it while the light spreads (lava, daylight), then fades out.
+    engine->setLoadProgress(nullptr);
+    loading->setStatus("SETTLING LIGHT", "LAVA, DAYLIGHT AND BEACONS SPREAD THEIR LIGHT THROUGH THE CAVES", kLoadLight);
+    presenter.reset();
+    bool loadingPhase = true;
+    int loadingFrames = 0;
+    int lightStepsAtStart = -1;
+    double fadeStarted = -1.0;
+    const uint64_t loadingStart = SDL_GetPerformanceCounter();
+    const double loadSeconds = double(loadingStart - openedAt) / double(SDL_GetPerformanceFrequency());
     bool sonarPinged = false;
     bool saveRequested = false, loadRequested = false;
     MapViewState map;
@@ -1393,6 +1555,10 @@ int runWindowed(const Options& o) {
         FVE_ZONE("Frame");
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (loadingPhase && e.type != SDL_EVENT_QUIT && e.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
+                !(e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE)) {
+                continue;  // no controls behind the loading screen
+            }
             switch (e.type) {
             case SDL_EVENT_QUIT: running = false; break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: needResize = true; break;
@@ -1480,7 +1646,7 @@ int runWindowed(const Options& o) {
         {
             const float vs = engine->voxelSize();
             const Nearby& near = engine->nearby();
-            const float k = map.open ? 0.0f : 1.0f;
+            const float k = map.open || loadingPhase ? 0.0f : 1.0f;
             const float fwd = k * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]);
             const float side = k * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]);
             if (flyPressed && avatar.mode != Avatar::Mode::Drive) {
@@ -1651,6 +1817,30 @@ int runWindowed(const Options& o) {
         engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, fx), time,
                             ticks);
 
+        if (loadingPhase) {
+            // Until the light has settled (or a few seconds have gone), the
+            // loading screen is drawn instead of the game, then fades to black.
+            const double since = double(now - loadingStart) / double(freq);
+            const FrameStats& ls = engine->stats();
+            ++loadingFrames;
+            if (loadingFrames > 2) {
+                if (lightStepsAtStart < 0 && ls.lightStepsLeft > 0) lightStepsAtStart = ls.lightStepsLeft;
+                const float settled = lightStepsAtStart > 0
+                                          ? 1.0f - float(ls.lightStepsLeft) / float(lightStepsAtStart)
+                                          : 1.0f;
+                loading->setStatus("SETTLING LIGHT",
+                                   "LAVA, DAYLIGHT AND BEACONS SPREAD THEIR LIGHT THROUGH THE CAVES",
+                                   kLoadLight + (1.0f - kLoadLight) * std::clamp(settled, 0.0f, 1.0f));
+                const bool ready = (ls.lightStepsLeft == 0 && ls.pendingChunks == 0) || since > 6.0;
+                if (ready && fadeStarted < 0.0) {
+                    loading->setStatus("READY", "", 1.0f);
+                    fadeStarted = since;
+                }
+            }
+            if (fadeStarted >= 0.0) loading->setFade(float(std::min(1.0, (since - fadeStarted) / 0.35)));
+            loading->record(cmd, slot, swapchain->extent().width, swapchain->extent().height,
+                            double(now - start) / double(freq));
+        }
         VkImage target = swapchain->image(imageIndex);
         imageLayoutBarrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1660,8 +1850,14 @@ int runWindowed(const Options& o) {
         blit.srcOffsets[1] = {int32_t(render.width), int32_t(render.height), 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[1] = {int32_t(swapchain->extent().width), int32_t(swapchain->extent().height), 1};
-        vkCmdBlitImage(cmd, engine->output().image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        if (loadingPhase) {
+            blit.srcOffsets[1] = blit.dstOffsets[1];
+            vkCmdBlitImage(cmd, loading->output().image, VK_IMAGE_LAYOUT_GENERAL, target,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        } else {
+            vkCmdBlitImage(cmd, engine->output().image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        }
         imageLayoutBarrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
@@ -1688,6 +1884,12 @@ int runWindowed(const Options& o) {
         present.pImageIndices = &imageIndex;
         VkResult presented = vkQueuePresentKHR(gpu->queue(), &present);
         slot = (slot + 1) % kSlots;
+        if (loadingPhase && fadeStarted >= 0.0 &&
+            double(now - loadingStart) / double(freq) - fadeStarted >= 0.35) {
+            loadingPhase = false;
+            loading.reset();  // waits for the GPU once
+            std::printf("Loaded in %.1f s\n", double(now - start) / double(freq) + loadSeconds);
+        }
         if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
             needResize = true;
         } else if (presented != VK_SUCCESS) {
@@ -1767,6 +1969,7 @@ int runWindowed(const Options& o) {
         vkDestroySemaphore(gpu->device(), imageAvailables[i], nullptr);
         vkDestroyFence(gpu->device(), fences[i], nullptr);
     }
+    loading.reset();
     engine.reset();
     swapchain.reset();
     gpu.reset();
@@ -1787,6 +1990,8 @@ int main(int argc, char** argv) {
     int result = 1;
     try {
         result = options.headless ? runHeadless(options) : runWindowed(options);
+    } catch (const LoadCancelled&) {
+        result = 0;  // the window was closed while loading
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Fatal: %s\n", ex.what());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Flow Voxel Engine", ex.what(), nullptr);

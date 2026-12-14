@@ -70,7 +70,7 @@ layout(binding = 11) uniform sampler3D lightTex;
 layout(binding = 18) uniform sampler3D gasTex;
 layout(binding = 25, r8ui) uniform readonly uimage3D sonarMap;
 layout(binding = 27, r32f) uniform readonly image2D spotShadow;
-layout(binding = 31, r32f) uniform readonly image2D sunShadow;
+layout(binding = 32, r32f) uniform readonly image2D sunShadow;
 // Prepass (march_pre.comp): how far rays at the corners of each 8x8 pixel
 // block can go before they near anything. Used when pc.misc.y bit 5 is set.
 layout(binding = 29, r32f) uniform readonly image2D marchStart;
