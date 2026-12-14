@@ -77,6 +77,8 @@ float massOf(uint m) {
     case MAT_FUNGUS: return 0.05;
     case MAT_VINE: return 0.03;
     case MAT_DEAD_VINE: return 0.02;
+    case MAT_SAND: return 0.8;
+    case MAT_MUD: return 0.9;
     default: return 1.0;  // rock, lava, vents, springs, seeps
     }
 }
@@ -91,7 +93,9 @@ float reflectanceOf(uint m) {
     case MAT_LAVA: return 0.75;
     case MAT_MOSS: return 0.55;
     case MAT_BEACON: return 0.90;
-    default: return 0.85;  // rough rock, magma, vents
+    case MAT_SAND: return 0.55;
+    case MAT_MUD: return 0.50;
+    default: return isCrystal(m) ? 0.95 : 0.85;  // rough rock, magma, vents
     }
 }
 

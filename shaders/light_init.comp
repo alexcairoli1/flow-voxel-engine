@@ -25,6 +25,7 @@ void main() {
     }
     int lava = 0;
     int beacon = 0;
+    int crystal = 0;
     int air = 0;
     for (int z = 0; z < 4; ++z) {
         for (int y = 0; y < 4; ++y) {
@@ -32,13 +33,14 @@ void main() {
                 uint m = imageLoad(materialImg, pV(c * 4 + ivec3(x, y, z))).r;
                 if (isHot(m)) lava++;
                 if (m == MAT_BEACON) beacon++;
+                if (isCrystal(m)) crystal++;
                 if (m == MAT_AIR) air++;
             }
         }
     }
     // A lava cell needs some air in it (an exposed surface) to emit; beacons
     // always do (they come back with kept chunks).
-    imageStore(lightInit, pL(c), cellLightSourceAt(c, float(lava), float(beacon), float(air)));
+    imageStore(lightInit, pL(c), cellLightSourceAt(c, float(lava), float(beacon), float(crystal), float(air)));
     imageStore(lightA, pL(c), vec4(0.0));
     imageStore(lightB, pL(c), vec4(0.0));
     imageStore(soundField, pL(c), vec4(10000.0));

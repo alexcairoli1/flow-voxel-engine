@@ -28,17 +28,37 @@ add_executable(fve
     src/crash_report.cpp
     src/physics.cpp
     src/voxel_model.cpp
+    src/model_gpu.cpp
     src/creatures.cpp
     src/loading_screen.cpp
+    src/editor/edit_model.cpp
+    src/editor/editor.cpp
+    src/editor/editor_app.cpp
+    src/editor/model_viewer.cpp
     third_party/pl_mpeg/pl_mpeg.c
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_sdl3.cpp
+    third_party/imgui/backends/imgui_impl_vulkan.cpp
 )
 
-target_include_directories(fve PRIVATE src third_party/pl_mpeg)
-# pl_mpeg (MPEG-1 decoder for the loading screen's video) is someone else's code: no warnings from it.
+target_include_directories(fve PRIVATE src third_party/pl_mpeg third_party/imgui third_party/imgui/backends)
+# pl_mpeg (MPEG-1 decoder for the loading screen's video) and Dear ImGui (the
+# asset editor's panels, v1.91.9b) are someone else's code: no warnings from them.
+set(FVE_THIRD_PARTY_SOURCES
+    third_party/pl_mpeg/pl_mpeg.c
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_sdl3.cpp
+    third_party/imgui/backends/imgui_impl_vulkan.cpp)
 if(MSVC)
-    set_source_files_properties(third_party/pl_mpeg/pl_mpeg.c PROPERTIES COMPILE_OPTIONS "/W0")
+    set_source_files_properties(${FVE_THIRD_PARTY_SOURCES} PROPERTIES COMPILE_OPTIONS "/W0")
 else()
-    set_source_files_properties(third_party/pl_mpeg/pl_mpeg.c PROPERTIES COMPILE_OPTIONS "-w")
+    set_source_files_properties(${FVE_THIRD_PARTY_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 target_link_libraries(fve PRIVATE Vulkan::Vulkan SDL3::SDL3)
 

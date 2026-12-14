@@ -179,7 +179,13 @@ Gpu::Gpu(SDL_Window* window, bool validation) {
         }
     }
 
+    // Dynamic rendering (core in 1.3, so every device here has it): the asset
+    // editor's panels (Dear ImGui) draw into an image without a render pass.
+    VkPhysicalDeviceVulkan13Features features13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    features13.dynamicRendering = VK_TRUE;
+
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    deviceInfo.pNext = &features13;
     deviceInfo.queueCreateInfoCount = 1;
     deviceInfo.pQueueCreateInfos = &queueInfo;
     deviceInfo.pEnabledFeatures = &features;

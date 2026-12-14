@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu.h"
+#include "model_gpu.h"
 #include "voxel_model.h"
 
 #include <array>
@@ -190,13 +191,6 @@ struct VehicleView {
     bool lights = true;
 };
 
-// A voxel model in the world (see voxel_model.h): which model (from
-// Engine::addModel) and, per part, its model-voxel to world-voxel transform
-// (partTransforms).
-struct ModelInstanceView {
-    int model = 0;
-    std::vector<Mat34> parts;
-};
 
 // A change to the terrain, carried out on the GPU at the start of the next
 // flow tick. Positions and sizes are in voxels.
@@ -208,8 +202,8 @@ struct EditRequest {
     // Share of the voxels inside the radius removed this time, 1..255 (255:
     // all). The drill takes small bites so it advances steadily.
     uint32_t chance = 255;
-    // Beacon only: the way the post grows from the centre voxel,
-    // 0..5 = +x -x +y -y +z -z.
+    // Beacon: the way the post grows from the centre voxel, 0..5 = +x -x +y
+    // -y +z -z. Blast: which octant of a big blast this is (1..8; 0 whole).
     uint32_t direction = 2;
 };
 
@@ -218,6 +212,7 @@ struct ChargeView {
     int id = 0;
     float centre[3] = {};  // voxels
     float blink = 0.0f;    // brightness of its light, 0..1
+    bool big = false;      // the big plastic charge (drawn as a block)
 };
 
 // What the centre of the screen looked at, a frame or two ago.
@@ -306,6 +301,7 @@ public:
     void setLoadProgress(std::function<void(LoadStep, int, int)> fn) { config_.onLoadProgress = std::move(fn); }
     // World voxel at the window's corner.
     const int* windowOrigin() const { return origin_; }
+    const int* dims() const { return dims_; }
 
     // Saves the world (every changed chunk, the window's place, and extra
     // bytes for the game, such as the player) and loads it back; loading
@@ -361,7 +357,11 @@ public:
     };
     WaterStats waterStats();
     // Voxels of each material id in the window. Slow (reads the volume back). For tests.
-    std::array<uint64_t, 16> materialCounts();
+    // Voxels of each material in the window (slow: reads it all back). With
+    // where, also the world voxels (as metres) of material find, every Nth;
+    // with volume, every voxel in window order (x fastest).
+    std::array<uint64_t, 64> materialCounts(int find = -1, std::vector<std::array<float, 3>>* where = nullptr,
+                                            std::vector<uint8_t>* volume = nullptr);
 
     // Terrain edits for the next flow tick (at most 64 a tick; more wait).
     void queueEdit(const EditRequest& edit);
@@ -396,7 +396,9 @@ public:
     // on (at most 32; more are left out).
     int addModel(const VoxelModel& model, std::string& error);
     void setModelInstances(const std::vector<ModelInstanceView>& instances) { modelInstances_ = instances; }
-    int modelCount() const { return int(modelParts_.size()); }
+    int modelCount() const { return modelGpu_.modelCount(); }
+    // Drops every model (ids start again from 0).
+    void clearModels() { modelGpu_.clear(); }
 
     // Up to three spot lights for the next frames (more are ignored).
     void setSpots(const std::vector<SpotLight>& spots) { spots_ = spots; }
@@ -431,6 +433,7 @@ private:
         SunShadow,
         OccNear,
         MarchPre,
+        Sand,
         BounceTrace,
         BounceReduce,
         PassCount
@@ -563,20 +566,8 @@ private:
     Nearby nearby_;
     VehicleView vehicle_;
     // Voxel models (binding 30, shaders/models.glsl).
-    struct ModelPartGpu {
-        uint32_t sizePacked = 0;  // x | y << 10 | z << 20
-        uint32_t firstWord = 0;   // into the voxel words
-        int origin[3] = {};       // model voxel of the grid's first cell
-        float lo[3] = {}, hi[3] = {};  // the grid's box in model voxels
-    };
-    GpuBuffer models_;
-    std::vector<std::vector<ModelPartGpu>> modelParts_;
-    std::vector<float> modelPalette_;      // 4 floats per entry, 256 per model
-    std::vector<uint32_t> modelVoxelWords_;
-    size_t modelUploadedWords_ = 0;        // voxel words already on the GPU
-    size_t modelUploadedPalettes_ = 0;     // models whose palette is on the GPU
+    ModelGpu modelGpu_;
     std::vector<ModelInstanceView> modelInstances_;
-    void uploadModels(VkCommandBuffer cmd);
     std::vector<SpotLight> spots_;
     MapViewState mapView_;
     float scanRadius_ = 0.0f;  // how far the current pulse has mapped (voxels)

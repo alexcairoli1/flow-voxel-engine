@@ -9,6 +9,7 @@ const char* Tools::toolName() const {
     case Tool::Drill: return "DRILL";
     case Tool::Charge: return "CHARGES";
     case Tool::Beacon: return "BEACON";
+    case Tool::BigCharge: return "BIG CHARGE";
     }
     return "";
 }
@@ -24,9 +25,9 @@ void Tools::queueDig(Engine& engine, const float centre[3], float radius, uint32
 
 void Tools::digAt(Engine& engine, const float position[3], float radius) { queueDig(engine, position, radius, 255); }
 
-bool Tools::placeCharge(const float position[3]) {
+bool Tools::placeCharge(const float position[3], bool big) {
     if (charges_.size() >= 16) return false;
-    charges_.push_back({nextId_++, {position[0], position[1], position[2]}, -1.0});
+    charges_.push_back({nextId_++, {position[0], position[1], position[2]}, -1.0, big});
     soundEvents_.push_back({SoundEvent::ChargePlaced, {position[0], position[1], position[2]}});
     return true;
 }
@@ -96,10 +97,11 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             surface(tuning_.drillRadius / vs * 0.5f, centre);
             queueDig(engine, centre, tuning_.drillRadius, tuning_.drillChance);
             soundEvents_.push_back({SoundEvent::DrillBite, {centre[0], centre[1], centre[2]}});
-        } else if (tool_ == Tool::Charge && pressed && distance <= tuning_.chargeReach) {
+        } else if ((tool_ == Tool::Charge || tool_ == Tool::BigCharge) && pressed && distance <= tuning_.chargeReach) {
+            const bool big = tool_ == Tool::BigCharge;
             float centre[3];
-            surface(-1.2f, centre);  // resting on the surface
-            placeCharge(centre);
+            surface(big ? -1.6f : -1.2f, centre);  // resting on the surface
+            placeCharge(centre, big);
         } else if (tool_ == Tool::Beacon && pressed && distance <= tuning_.beaconReach) {
             // The post stands on the face the crosshair is on, growing out of
             // it: up from a floor, down from a ceiling, sideways from a wall.
@@ -124,12 +126,23 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             EditRequest e;
             e.kind = EditRequest::Blast;
             for (int k = 0; k < 3; ++k) e.centre[k] = c.position[k] / vs;
-            e.radius = tuning_.blastRadius / vs;
-            engine.queueEdit(e);
-            soundEvents_.push_back({SoundEvent::Blast, {c.position[0], c.position[1], c.position[2]}});
+            e.radius = radiusOf(c) / vs;
+            e.direction = 0;  // the whole crater in one edit
+            if (c.big) {
+                // Eight edits, one octant of the crater each, so the work
+                // spreads over eight GPU workgroups (edit.comp).
+                for (uint32_t part = 1; part <= 8; ++part) {
+                    e.direction = part;
+                    engine.queueEdit(e);
+                }
+            } else {
+                engine.queueEdit(e);
+            }
+            soundEvents_.push_back({c.big ? SoundEvent::BigBlast : SoundEvent::Blast,
+                                    {c.position[0], c.position[1], c.position[2]}});
             ++detonations_;
+            const float chain = radiusOf(c) * tuning_.chainReach;
             charges_.erase(charges_.begin() + ptrdiff_t(i));
-            const float chain = tuning_.blastRadius * tuning_.chainReach;
             for (Charge& o : charges_) {
                 const float dx = o.position[0] - c.position[0], dy = o.position[1] - c.position[1],
                             dz = o.position[2] - c.position[2];
@@ -151,6 +164,7 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
         // Slow blink while waiting, fast once lit.
         const double period = c.fuseAt >= 0.0 ? 0.12 : 1.0;
         v.blink = std::fmod(now + c.id * 0.37, period) < period * 0.35 ? 1.0f : 0.15f;
+        v.big = c.big;
         views.push_back(v);
     }
     engine.setCharges(views, showCrosshair);

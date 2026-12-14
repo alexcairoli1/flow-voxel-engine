@@ -1,0 +1,189 @@
+#version 460
+// The asset editor's 3D view (src/editor/model_viewer.cpp): one voxel model
+// on a studio floor, lit by a key light with shadows, a fill and a rim. The
+// world unit here is one model voxel; the floor is y = 0 and the model stands
+// on it. Draws the brush (the cell under the mouse, and a ghost of the voxel
+// a paint stroke would add), dims every part but the selected one in solo
+// mode, and leaves the rest of the picture to the editor's panels (ImGui),
+// drawn on top afterwards.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, rgba8) uniform writeonly image2D outImage;
+
+#define MODELS_BINDING 1
+#define MODELS_NO_APPLY
+
+layout(push_constant) uniform Push {
+    vec4 camPos;    // xyz: eye (model voxels); w: tan(fov / 2)
+    vec4 camRight;  // xyz; w: floor grid on (1) or off (0)
+    vec4 camUp;     // xyz; w: time (seconds)
+    vec4 camFwd;    // xyz; w: brush radius (cells)
+    vec4 viewport;  // the free area under the panels, pixels: x, y, width, height
+    ivec4 hover;    // xyz: the cell under the mouse; w: its part (-1: none)
+    ivec4 select;   // x: selected part (-1: none); y: 1 dims the others (solo); z: ghost part (-1: none); w: ghost colour
+    ivec4 ghost;    // xyz: the cell a paint stroke would fill (in the ghost part's grid); w: unused
+} pc;
+
+uint hash3(uvec3 v) {
+    uint h = v.x * 0x8da6b343u ^ v.y * 0xd8163841u ^ v.z * 0xcb1ab31fu;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+float hash01(ivec3 p) { return float(hash3(uvec3(p)) & 0xffffffu) / 16777216.0; }
+
+vec2 boxIntersect(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
+    vec3 t0 = (boxMin - ro) * invDir;
+    vec3 t1 = (boxMax - ro) * invDir;
+    vec3 tNear = min(t0, t1);
+    vec3 tFar = max(t0, t1);
+    return vec2(max(max(tNear.x, tNear.y), tNear.z), min(min(tFar.x, tFar.y), tFar.z));
+}
+
+float faceEdgeDistance(vec3 p, vec3 n) {
+    vec3 f = fract(p);
+    vec3 e = min(f, 1.0 - f);
+    vec3 an = abs(n);
+    return min(an.x > 0.5 ? 1.0 : e.x, min(an.y > 0.5 ? 1.0 : e.y, an.z > 0.5 ? 1.0 : e.z));
+}
+
+#include "models.glsl"
+
+const vec3 KEY_DIR = normalize(vec3(0.55, 0.9, 0.45));
+const vec3 KEY = vec3(1.0, 0.94, 0.86) * 1.15;
+const vec3 FILL_DIR = normalize(vec3(-0.7, 0.35, -0.2));
+const vec3 FILL = vec3(0.45, 0.55, 0.75) * 0.45;
+const vec3 RIM_DIR = normalize(vec3(-0.2, 0.5, -1.0));
+const vec3 SKY = vec3(0.30, 0.34, 0.42);
+const vec3 GROUND = vec3(0.16, 0.14, 0.12);
+
+vec3 background(vec2 uv) {
+    vec3 top = vec3(0.075, 0.085, 0.11);
+    vec3 bottom = vec3(0.025, 0.028, 0.035);
+    return mix(bottom, top, clamp(uv.y, 0.0, 1.0));
+}
+
+float keyShadow(vec3 p) {
+    ModelHit s = traceModels(p + KEY_DIR * 0.02, KEY_DIR, 1e4);
+    return s.found ? 0.0 : 1.0;
+}
+
+// Grid normal to view space: rows of the inverse transform, transposed.
+vec3 partNormal(uint part, vec3 localN, vec3 rd) {
+    ModelPart p = modelParts[part];
+    if (localN == vec3(0.0)) return -rd;
+    return normalize(p.r0.xyz * localN.x + p.r1.xyz * localN.y + p.r2.xyz * localN.z);
+}
+
+vec3 tonemap(vec3 c) {
+    c = c / (1.0 + c * 0.6);
+    return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outImage);
+    if (px.x >= size.x || px.y >= size.y) return;
+
+    // Rays through the free area's middle, so the model sits between the panels.
+    vec2 centre = pc.viewport.xy + pc.viewport.zw * 0.5;
+    float h = max(pc.viewport.w, 1.0);
+    vec2 ndc = (vec2(px) + 0.5 - centre) / (h * 0.5);
+    ndc.y = -ndc.y;
+    vec3 rd = normalize(pc.camFwd.xyz + (pc.camRight.xyz * ndc.x + pc.camUp.xyz * ndc.y) * pc.camPos.w);
+    vec3 ro = pc.camPos.xyz;
+    vec2 uv = vec2(px) / vec2(size);
+
+    vec3 colour = background(1.0 - uv);
+    float tFloor = rd.y < -1e-5 ? -ro.y / rd.y : 1e9;
+    if (ro.y < 0.0) tFloor = 1e9;  // under the floor: no floor
+    ModelHit hit = traceModels(ro, rd, tFloor);
+
+    if (hit.found) {
+        vec3 n = partNormal(hit.part, hit.localN, rd);
+        vec3 p = ro + rd * hit.t;
+        vec4 pal = modelPalette[min(hit.index, MAX_MODELS * 256u - 1u)];
+        ModelPart part = modelParts[hit.part];
+        float tint = 0.94 + 0.12 * hash01(hit.cell + ivec3(int(part.info.z), 7, 13));
+        float groove = hit.localN == vec3(0.0) ? 1.0 : 0.78 + 0.22 * smoothstep(0.0, 0.1, faceEdgeDistance(hit.grid, hit.localN));
+        vec3 albedo = pal.rgb * tint;
+        float key = max(dot(n, KEY_DIR), 0.0);
+        if (key > 0.0) key *= keyShadow(p + n * 0.01);
+        vec3 light = KEY * key + FILL * max(dot(n, FILL_DIR), 0.0) + mix(GROUND, SKY, n.y * 0.5 + 0.5) * 0.55;
+        vec3 c = albedo * light * groove;
+        c += vec3(0.5, 0.6, 0.8) * pow(1.0 - max(dot(n, -rd), 0.0), 3.0) * max(dot(n, RIM_DIR), 0.0) * 0.6;
+        c += vec3(0.05) * pow(max(dot(reflect(rd, n), KEY_DIR), 0.0), 16.0) * key;
+        c += albedo * pal.w * 4.0;
+
+        int partIndex = int(hit.part);
+        if (pc.select.x >= 0 && partIndex != pc.select.x && pc.select.y != 0) {
+            float l = dot(c, vec3(0.3, 0.5, 0.2));
+            c = mix(c, vec3(l), 0.85) * 0.35;  // solo: the other parts grey and dark
+        }
+        // The brush: cells under the mouse within the brush radius, edges lit.
+        if (pc.hover.w == partIndex) {
+            float r = pc.camFwd.w;
+            vec3 d = vec3(hit.cell - pc.hover.xyz);
+            if (dot(d, d) <= r * r + 0.01) {
+                float edge = 1.0 - smoothstep(0.03, 0.09, faceEdgeDistance(hit.grid, hit.localN));
+                c = mix(c, vec3(1.0, 0.85, 0.35), 0.25 + 0.6 * edge);
+            }
+        }
+        colour = tonemap(c);
+    } else if (tFloor < 1e8) {
+        vec3 p = ro + rd * tFloor;
+        float dist = length(p.xz);
+        float fade = exp(-dist * 0.012);
+        float shade = keyShadow(p);
+        vec3 c = vec3(0.12, 0.125, 0.135) * (0.35 + 0.65 * shade) * (0.6 + 0.4 * fade);
+        if (pc.camRight.w > 0.5) {
+            // Lines every model voxel (faint) and every world voxel (3 model voxels).
+            // A pixel's footprint on the floor (no fwidth in compute shaders).
+            vec2 g = p.xz;
+            float px1 = tFloor * pc.camPos.w / (h * 0.5);
+            vec2 w = vec2(px1 / max(abs(rd.y), 0.2));
+            vec2 a = abs(fract(g - 0.5) - 0.5) / max(w, vec2(1e-4));
+            float fine = 1.0 - min(min(a.x, a.y), 1.0);
+            vec2 g3 = g / 3.0;
+            vec2 w3 = w / 3.0;
+            vec2 a3 = abs(fract(g3 - 0.5) - 0.5) / max(w3, vec2(1e-4));
+            float coarse = 1.0 - min(min(a3.x, a3.y), 1.0);
+            c += vec3(0.05) * fine * fade + vec3(0.11, 0.12, 0.14) * coarse * fade;
+            // The axes through the model's feet: x red, z blue.
+            float ax = 1.0 - smoothstep(0.0, 1.5 * w.y, abs(g.y));
+            float az = 1.0 - smoothstep(0.0, 1.5 * w.x, abs(g.x));
+            c = mix(c, vec3(0.55, 0.18, 0.16), ax * 0.8 * fade);
+            c = mix(c, vec3(0.16, 0.3, 0.6), az * 0.8 * fade);
+        }
+        colour = mix(colour, pow(c, vec3(1.0 / 2.2)), smoothstep(0.0, 0.25, fade));
+    }
+
+    // The ghost of the voxel a paint stroke would add: a see-through cube.
+    if (pc.select.z >= 0 && pc.select.z < int(MAX_MODEL_PARTS)) {
+        ModelPart gp = modelParts[pc.select.z];
+        vec3 gro = vec3(dot(gp.r0.xyz, ro) + gp.r0.w, dot(gp.r1.xyz, ro) + gp.r1.w, dot(gp.r2.xyz, ro) + gp.r2.w);
+        vec3 grd = vec3(dot(gp.r0.xyz, rd), dot(gp.r1.xyz, rd), dot(gp.r2.xyz, rd));
+        grd = mix(grd, vec3(1e-7), lessThan(abs(grd), vec3(1e-7)));
+        vec3 lo = vec3(pc.ghost.xyz), hi = lo + 1.0;
+        vec2 b = boxIntersect(gro, 1.0 / grd, lo, hi);
+        float limit = hit.found ? hit.t : tFloor;
+        if (b.y >= max(b.x, 0.0) && b.x < limit) {
+            vec3 q = gro + grd * max(b.x, 0.0);
+            vec3 f = min(q - lo, hi - q);
+            float e = min(min(max(f.x, f.y), max(f.y, f.z)), max(f.x, f.z));
+            float edge = 1.0 - smoothstep(0.04, 0.1, e);
+            vec4 pal = modelPalette[uint(max(pc.select.w, 0))];
+            vec3 gc = tonemap(pal.rgb * 1.3 + 0.1);
+            float pulse = 0.5 + 0.5 * sin(pc.camUp.w * 6.0);
+            colour = mix(colour, gc, 0.45 + 0.1 * pulse);
+            colour = mix(colour, vec3(1.0, 0.92, 0.6), edge * 0.8);
+        }
+    }
+
+    imageStore(outImage, px, vec4(colour, 1.0));
+}
