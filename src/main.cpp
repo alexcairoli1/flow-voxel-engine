@@ -1291,9 +1291,50 @@ int runHeadless(const Options& o) {
     if (o.plantStats) {
         vkDeviceWaitIdle(gpu.device());
         std::vector<std::array<float, 3>> where;
-        const std::array<uint64_t, 64> n = engine.materialCounts(o.findMaterial, &where);
-        for (size_t i = 0; i < where.size() && i < 40; ++i) {
-            std::printf("  material %d at %.1f %.1f %.1f m\n", o.findMaterial, where[i][0], where[i][1], where[i][2]);
+        std::vector<uint8_t> volume;
+        const std::array<uint64_t, 64> n =
+            engine.materialCounts(o.findMaterial, &where, o.findMaterial >= 0 ? &volume : nullptr);
+        // Each find, with a camera place that looks at it across open air
+        // (8 m of air ahead on the level, 1 m up), if there is one.
+        const int* dims = engine.dims();
+        const float vs = engine.voxelSize();
+        auto air = [&](int x, int y, int z) {
+            if (x < 0 || y < 0 || z < 0 || x >= dims[0] || y >= dims[1] || z >= dims[2]) return false;
+            return volume[size_t(x) + size_t(dims[0]) * (size_t(y) + size_t(dims[1]) * size_t(z))] == 0;
+        };
+        if (!volume.empty()) {
+            // Finds with nothing under them (for sand and mud: hanging ones).
+            size_t hanging = 0;
+            for (int z = 0; z < dims[2]; ++z)
+                for (int y = 1; y < dims[1]; ++y)
+                    for (int x = 0; x < dims[0]; ++x)
+                        if (volume[size_t(x) + size_t(dims[0]) * (size_t(y) + size_t(dims[1]) * size_t(z))] == o.findMaterial &&
+                            air(x, y - 1, z)) {
+                            if (hanging < 8)
+                                std::printf("  material %d hangs at %.1f %.1f %.1f m\n", o.findMaterial,
+                                            float(x + engine.windowOrigin()[0]) * engine.voxelSize(),
+                                            float(y + engine.windowOrigin()[1]) * engine.voxelSize(),
+                                            float(z + engine.windowOrigin()[2]) * engine.voxelSize());
+                            ++hanging;
+                        }
+            std::printf("  material %d: %zu voxels with air under them\n", o.findMaterial, hanging);
+        }
+        int shown = 0;
+        for (size_t i = 0; i < where.size() && shown < 40; ++i) {
+            const int v[3] = {int(where[i][0] / vs) - engine.windowOrigin()[0], int(where[i][1] / vs) - engine.windowOrigin()[1],
+                              int(where[i][2] / vs) - engine.windowOrigin()[2]};
+            const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (const auto& dd : dirs) {
+                bool open = true;
+                for (int k = 2; k <= 40 && open; ++k) open = air(v[0] + dd[0] * k, v[1] + 5, v[2] + dd[1] * k);
+                if (!open) continue;
+                const float yaw = std::atan2(float(-dd[0]), float(-dd[1])) * 57.29578f;
+                std::printf("  material %d at %.1f %.1f %.1f m: view --camera %.1f,%.1f,%.1f,%.0f,-15\n", o.findMaterial,
+                            where[i][0], where[i][1], where[i][2], where[i][0] + dd[0] * 5.0f, where[i][1] + 1.0f,
+                            where[i][2] + dd[1] * 5.0f, yaw);
+                ++shown;
+                break;
+            }
         }
         std::printf("Plants: moss %llu, fungi %llu, vines %llu, dead vines %llu voxels (beacon %llu)\n",
                     static_cast<unsigned long long>(n[11]), static_cast<unsigned long long>(n[12]),

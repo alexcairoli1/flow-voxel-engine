@@ -1793,10 +1793,12 @@ std::vector<Engine::Source> Engine::findSources() {
     return out;
 }
 
-std::array<uint64_t, 64> Engine::materialCounts(int find, std::vector<std::array<float, 3>>* where) {
+std::array<uint64_t, 64> Engine::materialCounts(int find, std::vector<std::array<float, 3>>* where,
+                                                std::vector<uint8_t>* volume) {
     const uint32_t w = uint32_t(dims_[0]), h = uint32_t(dims_[1]), d = uint32_t(dims_[2]);
     std::array<uint64_t, 64> out{};
     const uint32_t slab = 32;
+    if (volume) volume->assign(size_t(w) * h * d, 0);
     GpuBuffer mats = gpu_.createBuffer(VkDeviceSize(w) * h * slab, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     for (uint32_t z0 = 0; z0 < d; z0 += slab) {
         gpu_.immediate([&](VkCommandBuffer cmd) {
@@ -1809,14 +1811,15 @@ std::array<uint64_t, 64> Engine::materialCounts(int find, std::vector<std::array
         const auto* m = static_cast<const uint8_t*>(mats.mapped);
         for (uint64_t i = 0; i < uint64_t(w) * h * slab; ++i) {
             ++out[m[i] & 63u];
+            if (!volume && !(where && int(m[i]) == find && out[m[i]] % 97 == 1)) continue;
+            // Stored (ring) position back to the window and the world.
+            const int s[3] = {int(i % w), int((i / w) % h), int(z0 + i / (uint64_t(w) * h))};
+            int win[3];
+            for (int a = 0; a < 3; ++a) win[a] = ((s[a] - ring_[a]) % dims_[a] + dims_[a]) % dims_[a];
+            if (volume) (*volume)[size_t(win[0]) + size_t(w) * (size_t(win[1]) + size_t(h) * size_t(win[2]))] = m[i];
             if (where && int(m[i]) == find && out[m[i]] % 97 == 1) {
-                // Stored (ring) position back to the world.
-                const int s[3] = {int(i % w), int((i / w) % h), int(z0 + i / (uint64_t(w) * h))};
                 std::array<float, 3> p{};
-                for (int a = 0; a < 3; ++a) {
-                    const int win = ((s[a] - ring_[a]) % dims_[a] + dims_[a]) % dims_[a];
-                    p[size_t(a)] = float(win + origin_[a]) * voxelSize();
-                }
+                for (int a = 0; a < 3; ++a) p[size_t(a)] = float(win[a] + origin_[a]) * voxelSize();
                 where->push_back(p);
             }
         }

@@ -146,17 +146,17 @@ const int DEAD_VINE_MAX_LEN = 11;
 const float CRYSTAL_LIGHT_MIN = 0.02;
 const float CRYSTAL_LIGHT_FULL = 0.25;
 // Crust spreads over the rock face from crust beside it, within a cluster.
-const uint CRYSTAL_SPREAD = 2500u;
+const uint CRYSTAL_SPREAD = 6000u;
 // Spikes start from lit crust into the open air in front of it, and grow
 // a voxel at a time along their way to a length set per spike.
-const uint SPIKE_START = 2200u;
-const uint SPIKE_GROW = 5000u;
-const float SPIKE_STRANDS = 0.22;  // share of crust voxels that can start a spike
+const uint SPIKE_START = 6000u;
+const uint SPIKE_GROW = 14000u;
+const float SPIKE_STRANDS = 0.32;  // share of crust voxels that can start a spike
 const int SPIKE_MIN_LEN = 2;
-const int SPIKE_MAX_LEN = 9;
+const int SPIKE_MAX_LEN = 12;
 // Clusters: crust spreads only within CRYSTAL_CLUSTER_M of a cluster's
 // centre (cells of 4 m, one cluster at most per cell).
-const float CRYSTAL_CLUSTER_M = 1.6;
+const float CRYSTAL_CLUSTER_M = 1.2;
 // Seeds the generator puts in cave walls: share of 4 m cells with a
 // dormant cluster (a patch of crust and a few short spikes, glowing faintly).
 const float CRYSTAL_SEED_CELLS = 0.035;

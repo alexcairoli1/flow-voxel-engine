@@ -193,6 +193,19 @@ void main() {
     barrier();
     uint total = uint(brickDims().x * brickDims().y * brickDims().z);
     bool arrived = (changed[pc.misc.y * total + brick] & MATERIAL_BIT) != 0u;
+    // The liquids changed a material here this tick (lava drained away, say):
+    // sand resting on the brick's top layer may have lost its support, and
+    // its brick may be asleep, so wake it.
+    if ((changed[(1u - pc.misc.y) * total + brick] & MATERIAL_BIT) != 0u && local.y == 7) {
+        ivec3 q = origin + local;
+        ivec3 above = q + UP;
+        if (inVolume(above) && isGranular(imageLoad(materialImg, pV(above)).r)) {
+            uint m = imageLoad(materialImg, pV(q)).r;
+            if (m == MAT_AIR || isThinPlant(m)) {
+                atomicOr(changed[(1u - pc.misc.y) * total + brickIndex(above >> 3)], CHANGED_BIT);
+            }
+        }
+    }
     if (sharedAnyGranular == 0u && !arrived) return;
 
     if (sharedAnyGranular != 0u) {

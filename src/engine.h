@@ -299,6 +299,7 @@ public:
     void setLoadProgress(std::function<void(LoadStep, int, int)> fn) { config_.onLoadProgress = std::move(fn); }
     // World voxel at the window's corner.
     const int* windowOrigin() const { return origin_; }
+    const int* dims() const { return dims_; }
 
     // Saves the world (every changed chunk, the window's place, and extra
     // bytes for the game, such as the player) and loads it back; loading
@@ -355,8 +356,10 @@ public:
     WaterStats waterStats();
     // Voxels of each material id in the window. Slow (reads the volume back). For tests.
     // Voxels of each material in the window (slow: reads it all back). With
-    // where, also the world voxels (as metres) of material find, every Nth.
-    std::array<uint64_t, 64> materialCounts(int find = -1, std::vector<std::array<float, 3>>* where = nullptr);
+    // where, also the world voxels (as metres) of material find, every Nth;
+    // with volume, every voxel in window order (x fastest).
+    std::array<uint64_t, 64> materialCounts(int find = -1, std::vector<std::array<float, 3>>* where = nullptr,
+                                            std::vector<uint8_t>* volume = nullptr);
 
     // Terrain edits for the next flow tick (at most 64 a tick; more wait).
     void queueEdit(const EditRequest& edit);
