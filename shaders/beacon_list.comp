@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "edits.glsl"
+
+// Finds the beacons near the camera for the march's traced shadows. One
+// invocation per light cell (4^3 voxels) of a box starting at light cell
+// pc.camPos.xyz, pc.camFwd.xyz cells across. A cell that holds a beacon
+// glows blue in the light sources (cellLightSource); its beacon voxels are
+// averaged into one light position and appended to the edit buffer's beacon
+// list (the CPU clears the count each frame).
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
+
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, ivec3(pc.camFwd.xyz)))) return;
+    ivec3 c = ivec3(pc.camPos.xyz) + g;
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, lightDims()))) return;
+    // Lava alone gives at most LAVA_LIGHT.b = 0.36 here; a beacon BEACON_LIGHT.b = 5.
+    if (imageLoad(lightInit, pL(c)).b < 2.5) return;
+    vec3 sum = vec3(0.0);
+    float n = 0.0;
+    for (int j = 0; j < 64; ++j) {
+        ivec3 v = c * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4);
+        if (imageLoad(materialImg, pV(v)).r == MAT_BEACON) {
+            sum += vec3(v) + 0.5;
+            n += 1.0;
+        }
+    }
+    if (n == 0.0) return;
+    uint slot = atomicAdd(beaconInfo.x, 1u);
+    if (slot < MAX_BEACONS) beacons[slot] = vec4(sum / n, n);
+}

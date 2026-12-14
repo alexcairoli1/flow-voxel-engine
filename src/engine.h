@@ -92,6 +92,9 @@ struct CameraState {
     // air that shows the lamp beams, drifting motes (see march.comp).
     bool horror;
     bool noDust = false, noMotes = false;  // leave parts of it out, for measuring
+    // A/B testing: draw with march.comp's variant B (built with AB_B defined;
+    // for now the march without traced shadows), to compare frame times.
+    bool abVariantB = false;
     // Start camera rays where a low-res walk says nothing is nearer
     // (march_pre.comp). The image is the same either way; F6 toggles it.
     // Off by default: on the RTX 3070 it cost more than it saved.
@@ -418,6 +421,9 @@ private:
         NearbyCopy,
         SpotShadow,
         Plants,
+        BeaconList,
+        MarchB,
+        SunShadow,
         OccNear,
         MarchPre,
         PassCount
@@ -535,6 +541,7 @@ private:
     // Sonar map of chunks outside the window (8^3 cells each, compressed).
     std::unordered_map<uint64_t, std::vector<uint8_t>> mapStore_;
     GpuImage sonarMap_;
+    GpuImage sunShadow_;   // r32f, the sun's shadow map over the sinkhole (shaders/sun.glsl)
     GpuImage brickNear_;   // r8ui per brick: it or a neighbour holds something (march prepass)
     GpuImage marchStart_;  // r32f per prepass block corner: where camera rays may start
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
