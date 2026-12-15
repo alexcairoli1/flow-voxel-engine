@@ -198,7 +198,7 @@ void main() {
                 for (int j = 0; j < 64; ++j) {
                     uint m = imageLoad(materialImg, pV(lc * 4 + ivec3(j & 3, (j >> 2) & 3, j >> 4))).r;
                     if (m == MAT_BEACON) beacon++;
-                    if (isCrystal(m)) crystal++;
+                    crystal += int(glowCount(m));
                 }
             }
             imageStore(lightInit, pL(lc), cellLightSourceAt(lc, float(hot), float(beacon), float(crystal), float(air)));

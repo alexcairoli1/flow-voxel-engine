@@ -15,7 +15,7 @@ layout(binding = 6, rgba16f) uniform writeonly image3D lightB;
 layout(binding = 7, rgba16f) uniform writeonly image3D lightInit;
 layout(binding = 31, r32f) uniform writeonly image3D soundField;  // audio_probe.comp: starts unreached
 // Level 0 of the bounce light cache (bounce.glsl): new ground starts with no samples.
-layout(binding = 33, rgba16f) uniform writeonly image3D bounce0;
+layout(binding = 35, rgba16f) uniform writeonly image3D bounce0;
 
 void main() {
     ivec3 c = ivec3(pc.camPos.xyz) / 4 + ivec3(gl_GlobalInvocationID);
@@ -33,7 +33,7 @@ void main() {
                 uint m = imageLoad(materialImg, pV(c * 4 + ivec3(x, y, z))).r;
                 if (isHot(m)) lava++;
                 if (m == MAT_BEACON) beacon++;
-                if (isCrystal(m)) crystal++;
+                crystal += int(glowCount(m));
                 if (m == MAT_AIR) air++;
             }
         }
