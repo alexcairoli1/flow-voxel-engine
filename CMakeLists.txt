@@ -32,9 +32,11 @@ add_executable(fve
     src/model_gpu.cpp
     src/creatures.cpp
     src/loading_screen.cpp
+    src/editor/cloud_import.cpp
     src/editor/edit_model.cpp
     src/editor/editor.cpp
     src/editor/editor_app.cpp
+    src/editor/mesh_import.cpp
     src/editor/model_viewer.cpp
     third_party/pl_mpeg/pl_mpeg.c
     third_party/imgui/imgui.cpp
@@ -43,11 +45,15 @@ add_executable(fve
     third_party/imgui/imgui_widgets.cpp
     third_party/imgui/backends/imgui_impl_sdl3.cpp
     third_party/imgui/backends/imgui_impl_vulkan.cpp
+    third_party/cgltf/cgltf.c
+    third_party/stb/stb_image.c
 )
 
-target_include_directories(fve PRIVATE src third_party/pl_mpeg third_party/imgui third_party/imgui/backends)
-# pl_mpeg (MPEG-1 decoder for the loading screen's video) and Dear ImGui (the
-# asset editor's panels, v1.91.9b) are someone else's code: no warnings from them.
+target_include_directories(fve PRIVATE src third_party/pl_mpeg third_party/imgui third_party/imgui/backends
+                                       third_party/cgltf third_party/stb)
+# pl_mpeg (MPEG-1 decoder for the loading screen's video), Dear ImGui (the
+# asset editor's panels, v1.91.9b), cgltf and stb_image (its mesh import) are
+# someone else's code: no warnings from them.
 set(FVE_THIRD_PARTY_SOURCES
     third_party/pl_mpeg/pl_mpeg.c
     third_party/imgui/imgui.cpp
@@ -55,7 +61,9 @@ set(FVE_THIRD_PARTY_SOURCES
     third_party/imgui/imgui_tables.cpp
     third_party/imgui/imgui_widgets.cpp
     third_party/imgui/backends/imgui_impl_sdl3.cpp
-    third_party/imgui/backends/imgui_impl_vulkan.cpp)
+    third_party/imgui/backends/imgui_impl_vulkan.cpp
+    third_party/cgltf/cgltf.c
+    third_party/stb/stb_image.c)
 if(MSVC)
     set_source_files_properties(${FVE_THIRD_PARTY_SOURCES} PROPERTIES COMPILE_OPTIONS "/W0")
 else()

@@ -26,7 +26,7 @@ March prepass: rays at the corners of each 8x8 pixel block find how far the view
 
 Voxel models: characters, creatures and props made of voxels on bones, from MagicaVoxel `.vox` files or the engine's own `.fvm`, walking with a procedural gait. `fve --creatures` (or K in game) places a test miner, hound and glowing fungus. See [docs/voxel-models.md](docs/voxel-models.md).
 
-Asset editor: `fve --editor` makes voxel models from templates (human, animal, tree, fungus, crate) with proportion sliders, a paint/erase/recolour/fill brush with mirror, a palette with glow, a bone tree and walk/run previews; saved models go in `my-models` and K places them in the game. See [docs/asset-editor.md](docs/asset-editor.md).
+Asset editor: `fve --editor` makes voxel models from templates (human, animal, tree, fungus, crate) with proportion sliders, a paint/erase/recolour/fill brush with mirror, a palette with glow, a bone tree and walk/run previews, and turns a picture into a voxel model with AI (TRELLIS.2 on fal.ai) or any `.glb` mesh; saved models go in `my-models` and K places them in the game. On Windows, double-click `open-editor.bat`. See [docs/asset-editor.md](docs/asset-editor.md).
 
 Loading screen: the window opens straight onto a looping flyover of the sinkhole (rendered by the engine itself) with a progress bar, what is loading now (memory, shaders, world, light) and a tip, then fades into the game once the light has settled. See [docs/loading-screen.md](docs/loading-screen.md).
 
