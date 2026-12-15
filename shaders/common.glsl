@@ -317,9 +317,17 @@ const uint EDIT_GAS_BLAST = 2u;  // burning explosive gas: a weaker, ragged blas
 const uint EDIT_BORE = 3u;       // vehicle drill: removes rock and basalt, breaches magma as lava
 const uint EDIT_BEACON = 4u;     // places a light beacon: a post of up to 3 voxels from the centre
                                  // voxel along direction info.w (0..5: +x -x +y -y +z -z)
-// Every other kind also removes beacons, plants, crystals, sand and mud it reaches.
+const uint EDIT_SCRUB = 5u;      // scrapes plants off: moss back to bare rock, fungi and vines away,
+                                 // nothing else (the scraper tool; a grazer's bite). info.w 1: raise spores
+                                 // (dust in the gas grid that shows in the lamp beam)
+// Every other kind but EDIT_SCRUB also removes beacons, plants, crystals, sand and mud it reaches.
 // A big blast is sent as 8 EDIT_BLAST edits, one per octant of its box
 // (info.w = 1 + octant; 0 = the whole box), so 8 workgroups share the work.
+// The cave creatures' moss ring at the start of the nearby buffer (binding
+// 26): word 0 counts the floor moss samples written, word 1 the moss voxels
+// the growth ticks looked at; then ECO_RING_SIZE entries of 4 words (world
+// voxel xyz, check word). Keep in step with kEcoRingSize in src/engine.cpp.
+const uint ECO_RING_SIZE = 256u;
 const uint MAX_GAS_BLASTS = 256u;
 const uint MAX_CPU_EDITS = 64u;
 const uint MAX_CHARGES = 16u;

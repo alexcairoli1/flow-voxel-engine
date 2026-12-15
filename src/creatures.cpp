@@ -118,4 +118,5 @@ void Creatures::update(Engine& engine, float dt, float time, const float player[
         views.push_back(std::move(view));
     }
     engine.setModelInstances(views);
+    views_ = std::move(views);
 }

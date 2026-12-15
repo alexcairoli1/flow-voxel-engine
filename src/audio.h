@@ -92,6 +92,13 @@ enum class Shot : int {
     Drip,         // a water drop from the ceiling
     Creak,        // the rock settling: a low groan
     Sonar,        // sonar pulse ping
+    Scrape,       // the scraper's wire brush across mossy rock
+    Chitter,      // a grazer: a quick run of tiny clicks
+    Nibble,       // a grazer biting moss: soft crunchy ticks
+    Scurry,       // many small legs on rock
+    Click,        // the stalker finding its way: a train of sharp clicks
+    Screech,      // the stalker striking
+    Crunch,       // the stalker taking a grazer: shell cracking, a squeal
 };
 
 struct ShotParams {

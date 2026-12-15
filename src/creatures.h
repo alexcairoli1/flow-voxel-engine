@@ -27,6 +27,8 @@ public:
     // Moves the walkers (only those inside the collision box around the
     // player; the rest wait) and sends every model's pose to the engine.
     void update(Engine& engine, float dt, float time, const float player[3]);
+    // The poses last sent, for drawing together with the cave creatures.
+    const std::vector<ModelInstanceView>& views() const { return views_; }
 
 private:
     struct Creature {
@@ -42,6 +44,7 @@ private:
     std::vector<VoxelModel> models_;
     std::vector<int> engineIds_;
     std::vector<Creature> list_;
+    std::vector<ModelInstanceView> views_;
     std::mt19937 rng_{1234};
     float uniform(float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng_); }
 };

@@ -21,6 +21,7 @@
 #include "engine.h"
 #include "frame_timer.h"
 #include "creatures.h"
+#include "ecology.h"
 #include "physics.h"
 #include "gpu.h"
 #include "loading_screen.h"
@@ -34,8 +35,8 @@ namespace {
 
 // A scripted tool action for headless tests, at a given frame.
 struct ScriptEvent {
-    enum Kind { Dig, Charge, Detonate, Use, Beacon, BigCharge } kind;
-    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge, 3 beacon, 4 big charge
+    enum Kind { Dig, Charge, Detonate, Use, Beacon, BigCharge, Grazer, Stalker, Scrape } kind;
+    int tool = 0;         // Use: 0 pickaxe, 1 drill, 2 charge, 3 beacon, 4 big charge, 5 scraper
     int holdFrames = 1;   // Use: frames to hold the button
     int frame = 0;
     float position[3] = {};  // metres
@@ -114,6 +115,9 @@ struct Options {
     };
     std::vector<ModelSpawn> models;
     bool creatures = false;      // place the bundled test models in front of the camera
+    bool ecology = true;         // grazers and the stalker (--no-ecology: none)
+    float ecoSpeed = 1.0f;       // --eco-speed: the creatures' timers run this much faster (tests)
+    bool ecoStats = false;       // headless: print the ecology every second
     bool editor = false;         // the asset editor instead of the game
     std::string editPath;        // editor: a model to open
     std::string editorTestDir;   // headless editor self-test output
@@ -187,12 +191,18 @@ void printUsage() {
         "  --mute              start with the sound off (F2 toggles it in the window)\n"
         "  --speakers S        auto, stereo or 5.1 (default auto: 5.1 when the sound device has 6 or more\n"
         "                      channels; headless: stereo unless 5.1 is asked for, the .wav gets 6 channels)\n"
-        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge, beacon or bigcharge,\n"
+        "  --use F:tool[,N]    headless: at frame F aim at the crosshair and use pickaxe, drill, charge, beacon, bigcharge or scraper,\n"
         "                      holding the button for N frames (default 1)\n"
         "  --detonate F        headless: set off every placed charge at frame F (repeatable)\n"
         "  --model PATH[@x,y,z[,yaw]]   place a voxel model (.vox from MagicaVoxel, or .fvm) at x,y,z metres\n"
         "                      facing yaw degrees; without a place, in front of the camera (repeatable)\n"
         "  --creatures         place the test models (miner, hound, glowing fungus) in front of the camera\n"
+        "  --no-ecology        no cave creatures (grazers on the beacon moss, the stalker)\n"
+        "  --eco-speed N       the cave creatures' timers (arrivals, bites, breeding) run N times faster\n"
+        "  --eco-stats         headless: print the cave creatures every second\n"
+        "  --grazer F:x,y,z    headless: a grazer at x,y,z (feet, metres) at frame F (repeatable)\n"
+        "  --stalker F:x,y,z   headless: the stalker at x,y,z at frame F, hunting at once (repeatable)\n"
+        "  --scrape F:x,y,z    headless: scrape plants off round x,y,z at frame F (repeatable)\n"
         "  --model-check PATH  load a model, print its parts and bones, check it saves and loads as .fvm, exit\n"
         "  --model-save PATH   with --model-check: also save the model as .fvm\n"
         "  --editor            open the asset editor (templates, painting, palette, bones, poses); models are\n"
@@ -364,11 +374,15 @@ Options parseOptions(int argc, char** argv) {
         } else if (a == "--also-camera") {
             std::array<float, 5> c{};
             if (parseCamera(next(), c.data())) o.extraCameras.push_back(c);
-        } else if (a == "--dig" || a == "--charge" || a == "--beacon" || a == "--bigcharge") {
+        } else if (a == "--dig" || a == "--charge" || a == "--beacon" || a == "--bigcharge" || a == "--grazer" ||
+                   a == "--stalker" || a == "--scrape") {
             ScriptEvent ev;
             const ScriptEvent::Kind kind = a == "--dig"         ? ScriptEvent::Dig
                                            : a == "--charge"    ? ScriptEvent::Charge
                                            : a == "--bigcharge" ? ScriptEvent::BigCharge
+                                           : a == "--grazer"    ? ScriptEvent::Grazer
+                                           : a == "--stalker"   ? ScriptEvent::Stalker
+                                           : a == "--scrape"    ? ScriptEvent::Scrape
                                                                 : ScriptEvent::Beacon;
             if (!parseScript(next(), kind, ev)) {
                 std::fprintf(stderr, "Bad value for %s (want F:x,y,z)\n", a.c_str());
@@ -386,7 +400,7 @@ Options parseOptions(int argc, char** argv) {
             std::string rest = colon == std::string::npos ? "" : v.substr(colon + 1);
             const size_t comma = rest.find(',');
             const std::string name = rest.substr(0, comma);
-            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : (name == "beacon" ? 3 : (name == "bigcharge" ? 4 : 0)));
+            ev.tool = name == "drill" ? 1 : (name == "charge" ? 2 : (name == "beacon" ? 3 : (name == "bigcharge" ? 4 : (name == "scraper" ? 5 : 0))));
             if (comma != std::string::npos) ev.holdFrames = std::max(1, std::atoi(rest.substr(comma + 1).c_str()));
             o.script.push_back(ev);
         } else if (a == "--detonate") {
@@ -424,6 +438,12 @@ Options parseOptions(int argc, char** argv) {
             o.editorTestDir = next();
         } else if (a == "--creatures") {
             o.creatures = true;
+        } else if (a == "--no-ecology") {
+            o.ecology = false;
+        } else if (a == "--eco-speed") {
+            o.ecoSpeed = std::max(0.01f, float(std::atof(next())));
+        } else if (a == "--eco-stats") {
+            o.ecoStats = true;
         } else if (a == "--model-check") {
             o.modelCheck = next();
         } else if (a == "--model-save") {
@@ -747,6 +767,61 @@ std::vector<std::string> placeableModels() {
 
 // Loads the models asked for on the command line and places them; models
 // without a place go in a row in front of the camera.
+// What the cave creatures know of the player.
+Ecology::Player ecologyPlayer(const FlyCamera& cam, const Avatar& avatar, bool lamp) {
+    Ecology::Player p;
+    p.eye[0] = cam.x;
+    p.eye[1] = cam.y;
+    p.eye[2] = cam.z;
+    float r[3], u[3];
+    cam.basis(p.forward, r, u);
+    if (avatar.mode == Avatar::Mode::Walk) {
+        for (int k = 0; k < 3; ++k) p.feet[k] = avatar.player.pos[k];
+    } else if (avatar.mode == Avatar::Mode::Drive) {
+        for (int k = 0; k < 3; ++k) p.feet[k] = avatar.vehicle.body.pos[k];
+    } else {
+        p.feet[0] = cam.x;
+        p.feet[1] = cam.y - Avatar::kEye;
+        p.feet[2] = cam.z;
+    }
+    p.lamp = lamp && avatar.mode != Avatar::Mode::Drive;
+    p.lampCos = std::cos(0.46f);  // the helmet lamp's outer cone (Avatar::spots)
+    p.lampRangeM = 32.0f;
+    p.onFoot = avatar.mode == Avatar::Mode::Walk;
+    return p;
+}
+
+// The helmet lamp (the first spot when on foot with the lamp on) stutters
+// while the stalker is near.
+std::vector<SpotLight> lampDimmed(std::vector<SpotLight> spots, const Avatar& avatar, bool lamp, float level) {
+    if (lamp && avatar.mode != Avatar::Mode::Drive && !spots.empty()) {
+        for (float& c : spots[0].colour) c *= level;
+    }
+    return spots;
+}
+
+// The stalker's strike knocks the player back.
+void applyShove(Ecology& ecology, Avatar& avatar) {
+    float shove[3];
+    if (!ecology.takeShove(shove) || avatar.mode != Avatar::Mode::Walk) return;
+    for (int k = 0; k < 3; ++k) avatar.player.vel[k] += shove[k];
+    avatar.player.onGround = false;
+}
+
+void playEcologySounds(Ecology& ecology, Soundscape* soundscape) {
+    for (const Ecology::SoundEvent& ev : ecology.takeSoundEvents()) {
+        if (!soundscape) continue;
+        switch (ev.kind) {
+        case Ecology::SoundEvent::Chitter: soundscape->playAt(audio::Shot::Chitter, ev.position, 0.35f); break;
+        case Ecology::SoundEvent::Bite: soundscape->playAt(audio::Shot::Nibble, ev.position, 0.3f); break;
+        case Ecology::SoundEvent::Scurry: soundscape->playAt(audio::Shot::Scurry, ev.position, 0.45f); break;
+        case Ecology::SoundEvent::Click: soundscape->playAt(audio::Shot::Click, ev.position, 0.9f); break;
+        case Ecology::SoundEvent::Screech: soundscape->playAt(audio::Shot::Screech, ev.position, 1.6f); break;
+        case Ecology::SoundEvent::Kill: soundscape->playAt(audio::Shot::Crunch, ev.position, 1.0f); break;
+        }
+    }
+}
+
 void placeModels(Creatures& creatures, Engine& engine, const Options& o, const FlyCamera& cam) {
     std::vector<Options::ModelSpawn> list = o.models;
     if (o.creatures) {
@@ -1023,6 +1098,17 @@ int runHeadless(const Options& o) {
     fx.sonarOrigin[2] = cam.z;
     Creatures creatures;
     placeModels(creatures, engine, o, cam);
+    Ecology ecology(engine.voxelSize());
+    ecology.enabled = o.ecology;
+    ecology.tuning.plantSpeed = float(o.plantSpeed);
+    ecology.tuning.timeScale = o.ecoSpeed;
+    if (o.ecology) {
+        std::string error;
+        if (!ecology.init(engine, error)) {
+            std::fprintf(stderr, "Cave creatures: %s\n", error.c_str());
+            ecology.enabled = false;
+        }
+    }
     Lungs lungs;
     if (o.lungsAt[0] >= 0.0f) lungs.setState(o.lungsAt[0], o.lungsAt[1]);
     Avatar avatar;
@@ -1118,8 +1204,8 @@ int runHeadless(const Options& o) {
         for (const ScriptEvent& ev : o.script) {
             if (ev.kind == ScriptEvent::Use && frame >= ev.frame && frame < ev.frame + ev.holdFrames) {
                 const Tools::Tool kTools[] = {Tools::Tool::Pickaxe, Tools::Tool::Drill, Tools::Tool::Charge,
-                                              Tools::Tool::Beacon, Tools::Tool::BigCharge};
-                tools.select(kTools[std::clamp(ev.tool, 0, 4)]);
+                                              Tools::Tool::Beacon, Tools::Tool::BigCharge, Tools::Tool::Scraper};
+                tools.select(kTools[std::clamp(ev.tool, 0, 5)]);
                 held = true;
                 pressed = pressed || frame == ev.frame;
             }
@@ -1129,8 +1215,14 @@ int runHeadless(const Options& o) {
             if (ev.kind == ScriptEvent::BigCharge) tools.placeCharge(ev.position, true);
             if (ev.kind == ScriptEvent::Beacon) tools.placeBeacon(engine, ev.position);
             if (ev.kind == ScriptEvent::Detonate) tools.detonateAll(time);
+            if (ev.kind == ScriptEvent::Grazer) ecology.spawnGrazer(ev.position);
+            if (ev.kind == ScriptEvent::Stalker) ecology.spawnStalker(ev.position);
+            if (ev.kind == ScriptEvent::Scrape) tools.scrapeAt(engine, ev.position);
             std::printf("frame %4d | %s\n", frame,
                         ev.kind == ScriptEvent::Dig      ? "dig"
+                        : ev.kind == ScriptEvent::Grazer ? "grazer placed"
+                        : ev.kind == ScriptEvent::Stalker ? "stalker placed"
+                        : ev.kind == ScriptEvent::Scrape ? "scrape"
                         : ev.kind == ScriptEvent::Charge ? "charge placed"
                         : ev.kind == ScriptEvent::BigCharge ? "big charge placed"
                         : ev.kind == ScriptEvent::Beacon ? "beacon placed"
@@ -1186,10 +1278,20 @@ int runHeadless(const Options& o) {
         if (tools.detonations() != firedBefore) {
             std::printf("frame %4d | %d charge(s) went off\n", frame, tools.detonations() - firedBefore);
         }
+        ecology.update(engine, creatures.views(), ecologyPlayer(cam, avatar, fx.lamp), tools.soundEvents(), 1.0f / 30.0f,
+                       time);
+        applyShove(ecology, avatar);
+        playEcologySounds(ecology, o.audioWav.empty() ? nullptr : &soundscape);
+        if (o.audioWav.empty()) tools.takeSoundEvents();  // nothing else hears them
+        if (o.ecoStats && frame % 30 == 0) {
+            std::printf("frame %4d | %s\n", frame, ecology.describe().c_str());
+            ecology.printCreatures();
+        }
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
-        engine.setSpots(avatar.spots(cam, engine.voxelSize(), fx.lamp, 1.0f / 30.0f, false));
+        engine.setSpots(lampDimmed(avatar.spots(cam, engine.voxelSize(), fx.lamp, 1.0f / 30.0f, false), avatar, fx.lamp,
+                                   ecology.lampLevel()));
         {
             const float vs = engine.voxelSize();
             const float head[3] = {cam.x / vs, cam.y / vs, cam.z / vs};
@@ -1421,6 +1523,10 @@ int runHeadless(const Options& o) {
         std::printf("Spore fungus: cocoon shell %llu, flesh %llu, puffballs %llu voxels\n",
                     static_cast<unsigned long long>(n[25]), static_cast<unsigned long long>(n[26]),
                     static_cast<unsigned long long>(n[27]));
+    }
+    if (ecology.enabled) {
+        std::printf("%s\n", ecology.describe().c_str());
+        if (o.ecoStats) ecology.printCreatures();
     }
     std::printf("Charges set off: %d (%zu left); gas blasts: %llu\n", tools.detonations(), tools.chargeCount(),
                 static_cast<unsigned long long>(gasBlasts));
@@ -1670,6 +1776,17 @@ int runWindowed(const Options& o) {
     bool breathText = false;
     Creatures creatures;
     placeModels(creatures, *engine, o, cam);
+    Ecology ecology(engine->voxelSize());
+    ecology.enabled = o.ecology;
+    ecology.tuning.plantSpeed = float(o.plantSpeed);
+    ecology.tuning.timeScale = o.ecoSpeed;
+    if (o.ecology) {
+        std::string error;
+        if (!ecology.init(*engine, error)) {
+            std::fprintf(stderr, "Cave creatures: %s\n", error.c_str());
+            ecology.enabled = false;
+        }
+    }
     int nextTestModel = 0;
     std::map<std::string, int> loadedModels;  // model file -> its index in creatures
     bool placeModelPressed = false;
@@ -1730,6 +1847,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_3) tools.select(Tools::Tool::Charge);
                 if (e.key.key == SDLK_4) tools.select(Tools::Tool::Beacon);
                 if (e.key.key == SDLK_5) tools.select(Tools::Tool::BigCharge);
+                if (e.key.key == SDLK_6) tools.select(Tools::Tool::Scraper);
                 if (e.key.key == SDLK_X) detonatePressed = true;
                 if (e.key.key == SDLK_G) fx.gasFog = !fx.gasFog;
                 if (e.key.key == SDLK_M) fx.microM = fx.microM > 0.0f ? 0.0f : (microOn > 0.0f ? microOn : 12.0f);
@@ -1946,6 +2064,12 @@ int runWindowed(const Options& o) {
             tools.update(*engine, nowSeconds, float(dt), held && onFoot, usePressed && mouseCaptured && onFoot);
             usePressed = false;
             detonatePressed = false;
+            if (!loadingPhase) {
+                ecology.update(*engine, creatures.views(), ecologyPlayer(cam, avatar, fx.lamp), tools.soundEvents(),
+                               float(dt), float(nowSeconds));
+                applyShove(ecology, avatar);
+                playEcologySounds(ecology, &soundscape);
+            }
             soundscape.update(*engine, tools, listenerOf(cam), float(dt), sonarPinged);
             sonarPinged = false;
         }
@@ -1980,7 +2104,8 @@ int runWindowed(const Options& o) {
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
 
         const float time = float(double(now - start) / double(freq));
-        engine->setSpots(avatar.spots(cam, engine->voxelSize(), fx.lamp, float(dt), false));
+        engine->setSpots(lampDimmed(avatar.spots(cam, engine->voxelSize(), fx.lamp, float(dt), false), avatar, fx.lamp,
+                                    ecology.lampLevel()));
         {
             // A cough shakes the view a little.
             FlyCamera view = cam;
@@ -2115,7 +2240,7 @@ int runWindowed(const Options& o) {
                     std::snprintf(l5, sizeof(l5), "DRIVING %.1f M/S   W/S THROTTLE  A/D STEER  MOUSE LOOK/AIM  LMB DRILL  E GET OUT",
                                   std::abs(avatar.vehicle.speed));
                 } else {
-                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-5 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
+                    std::snprintf(l5, sizeof(l5), "%s  %s  AIM %s  CHARGES %zu  1-6 TOOL  LMB USE  X BLAST  E DRIVE  V CALL  F %s",
                                   avatar.mode == Avatar::Mode::Fly ? "FLYING" : "ON FOOT", tools.toolName(), aim,
                                   tools.chargeCount(), avatar.mode == Avatar::Mode::Fly ? "WALK" : "FLY");
                 }
@@ -2133,7 +2258,8 @@ int runWindowed(const Options& o) {
                                   cam.x, cam.y, cam.z, s.windowMoves, s.streamMs, s.storedChunks,
                                   double(s.storedBytes) / 1024.0);
                 }
-                engine->setOverlayText({l1, l2, l3, l4, l5, l6});
+                std::string l7 = ecology.enabled ? ecology.describe() : std::string("ecology: off");
+                engine->setOverlayText({l1, l2, l3, l4, l5, l6, l7});
             }
             timer.resetWindow();
             lastTitle = now;
