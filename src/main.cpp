@@ -86,6 +86,7 @@ struct Options {
     bool noDust = false, noMotes = false;
     bool abB = false;  // draw with the march's A/B variant B (--ab b)
     bool prepass = false;  // --prepass: start rays where the march prepass says (off by default: slower on the 3070)
+    bool noBounce = false;   // no bounce light (for comparing)
     float lightWindowM = 76.8f;
     float microM = 12.0f;    // micro-voxel radius in metres, 0 disables
     float sonarRangeM = 40.0f;
@@ -175,6 +176,7 @@ void printUsage() {
         "  --no-dust, --no-motes   horror lighting without the dust in the air or the motes (for measuring)\n"
         "  --ab a|b            draw with the ray march's A/B variant (default a; b: without traced shadows; F4 flips)\n"
         "  --prepass               march prepass on (same image; off by default, slower on the RTX 3070; F6 toggles)\n"
+        "  --no-bounce             no bounce light: lava, beacons and sky light only what the light volume reaches (F8 toggles)\n"
         "  --dig F:x,y,z[,r]   headless: dig a hole of radius r metres (default 0.5) at frame F (repeatable)\n"
         "  --charge F:x,y,z    headless: place a charge at frame F (repeatable)\n"
         "  --find-material N  with --plant-stats: print where (every 97th voxel of) material N is\n"
@@ -209,7 +211,7 @@ void printUsage() {
         "  --edit PATH         open the asset editor with this model (.fvm or .vox)\n"
         "  --editor-test DIR   headless editor self-test: where its screenshots and test model go\n"
         "Controls: WASD move, mouse look, Space/C up/down, Shift fast, L lamp, Q sonar pulse, F5 save, F9 load,\n"
-        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off),\n"
+        "          N sonar map (mouse turns it, wheel zooms, [ and ] move the cut height), F6 march prepass on/off (default off), F8 bounce light on/off,\n"
         "          F fly / walk, E get in or out of the drill vehicle, V bring the vehicle to you,\n"
         "          K place a test model (miner, hound, fungus, then your own from the editor, in turn) in front of you\n"
         "Vehicle:  W/S drive, A/D turn, hold left mouse to drill, mouse up/down aims the drill, mouse left/right\n"
@@ -279,6 +281,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--ab") o.abB = std::string(next()) == "b";
         else if (a == "--prepass") o.prepass = true;
         else if (a == "--no-prepass") o.prepass = false;
+        else if (a == "--no-bounce") o.noBounce = true;
         else if (a == "--mute") o.mute = true;
         else if (a == "--speakers") o.speakers = next();
         else if (a == "--audio-wav") o.audioWav = next();
@@ -475,6 +478,7 @@ struct ViewEffects {
     bool noDust = false, noMotes = false;
     bool abB = false;  // the march's A/B variant B (F4)
     bool prepass = false;  // F6
+    bool bounce = true;   // F8: bounce light
 };
 
 // Sonar pulse: the shell grows at kSonarSpeed until it is 1.4x its range,
@@ -693,6 +697,7 @@ CameraState toCameraState(const FlyCamera& cam, float voxelSize, uint32_t w, uin
     s.noMotes = fx.noMotes;
     s.abVariantB = fx.abB;
     s.prepass = fx.prepass;
+    s.bounce = fx.bounce;
     return s;
 }
 
@@ -1087,6 +1092,7 @@ int runHeadless(const Options& o) {
     fx.noMotes = o.noMotes;
     fx.abB = o.abB;
     fx.prepass = o.prepass;
+    fx.bounce = !o.noBounce;
     fx.sonarOrigin[0] = cam.x;
     fx.sonarOrigin[1] = cam.y;
     fx.sonarOrigin[2] = cam.z;
@@ -1416,9 +1422,9 @@ int runHeadless(const Options& o) {
         }
         if (frame % 30 == 0 || frame == o.frames - 1) {
             std::printf("frame %4d | liquid %.2f ms (%u bricks, %u lava changes) | gas %.2f ms (%u tiles, %u burning) | "
-                        "light %.2f ms (%s) | march %.2f ms | stream %.2f ms | total %.2f ms\n",
+                        "light %.2f ms (%s, bounce %.2f) | march %.2f ms | stream %.2f ms | total %.2f ms\n",
                         frame, s.simMs, s.activeBricks, s.materialChanges, s.gasMs, s.activeGasTiles, s.fireTiles,
-                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.marchMs,
+                        s.lightMs, s.lightStepsLeft > 0 ? "settling" : (s.lightWindow ? "window" : "off"), s.bounceMs, s.marchMs,
                         s.streamMs, s.gpuTotalMs);
             if (!o.waypoints.empty()) {
                 std::printf("           at %.1f, %.1f, %.1f m | window moved %u times, %u chunks to generate, "
@@ -1721,6 +1727,7 @@ int runWindowed(const Options& o) {
     fx.noMotes = o.noMotes;
     fx.abB = o.abB;
     fx.prepass = o.prepass;
+    fx.bounce = !o.noBounce;
     const float microOn = o.microM;
     // A/B testing: the march's GPU time, smoothed, for each variant (F4).
     double abMarchMs[2] = {0.0, 0.0};
@@ -1856,6 +1863,7 @@ int runWindowed(const Options& o) {
                 if (e.key.key == SDLK_F4) fx.abB = !fx.abB;
                 if (e.key.key == SDLK_F5) saveRequested = true;
                 if (e.key.key == SDLK_F6) fx.prepass = !fx.prepass;
+                if (e.key.key == SDLK_F8) fx.bounce = !fx.bounce;
                 if (e.key.key == SDLK_N) map.open = !map.open;
                 if (e.key.key == SDLK_LEFTBRACKET) map.cutAbove = std::max(-200.0f, map.cutAbove - 10.0f);
                 if (e.key.key == SDLK_RIGHTBRACKET) map.cutAbove = std::min(400.0f, map.cutAbove + 10.0f);
@@ -2209,8 +2217,8 @@ int runWindowed(const Options& o) {
                 std::snprintf(l1, sizeof(l1), "%.0f FPS   FRAME %.2f MS   WORST %.2f MS   F4 A/B: %c  MARCH A %.2f  B %.2f",
                               1000.0 / std::max(0.001, timer.averageMs()), timer.averageMs(), timer.worstMs(),
                               fx.abB ? 'B' : 'A', abMarchMs[0], abMarchMs[1]);
-                std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f  MARCH %.2f  TOTAL %.2f",
-                              s.simMs, s.gasMs, s.lightMs, s.marchMs, s.gpuTotalMs);
+                std::snprintf(l2, sizeof(l2), "GPU MS   LIQUID/TICK %.2f  GAS/TICK %.2f  LIGHT %.2f (BOUNCE %.2f)  MARCH %.2f  TOTAL %.2f",
+                              s.simMs, s.gasMs, s.lightMs, s.bounceMs, s.marchMs, s.gpuTotalMs);
                 char lightState[32];
                 if (s.lightStepsLeft > 0) {
                     std::snprintf(lightState, sizeof(lightState), "LIGHT SETTLING %d", s.lightStepsLeft);

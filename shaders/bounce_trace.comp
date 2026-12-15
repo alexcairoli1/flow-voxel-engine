@@ -1,0 +1,220 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "bounce.glsl"
+
+// Bounce light, the sampling pass: one invocation per light cell. A cell
+// near a surface (it holds air and touches rock), when its turn comes,
+// casts one ray from inside its open part, cosine weighted around the way
+// the open space faces, and adds what the ray brings back to its leaf node
+// of the cache:
+//   - lava or magma it hits: their glow;
+//   - rock it hits: the rock's albedo times the light there, which is the
+//     light volume's glow plus the cache's own bounce light at that spot
+//     (looked up through the hierarchy), so one ray a sample carries light
+//     through any number of bounces;
+//   - burning gas it passes through: the flame's glow;
+//   - in the sinkhole, open sky.
+// Cells take turns: near the camera every other frame, farther out less
+// often (the ray budget goes where nodes are big on screen). Cells that are
+// all rock are cleared.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, r8ui) uniform readonly uimage3D materialImg;
+layout(binding = 3, r8ui) uniform readonly uimage3D brickOcc;
+layout(binding = 4, r32ui) uniform readonly uimage3D coarseOcc;
+layout(binding = 7, rgba16f) uniform readonly image3D lightInit;
+layout(binding = 11) uniform sampler3D lightTex;
+layout(binding = 18) uniform sampler3D gasTex;
+layout(binding = 35, rgba16f) uniform image3D bounce0;
+layout(binding = 36, rgba16f) uniform readonly image3D bounce1;
+layout(binding = 37, rgba16f) uniform readonly image3D bounce2;
+layout(binding = 38, rgba16f) uniform readonly image3D bounce3;
+
+const float RAY_RANGE = 320.0;  // voxels (64 m at 20 cm)
+const vec3 FIRE_GLOW = vec3(3.0, 1.2, 0.3) * 0.5;
+
+bool horror() { return (pc.misc.y & 4u) != 0u; }
+vec3 caveLight(vec3 l) { return horror() ? l * l / (l + vec3(1.0)) : l; }
+
+float boxExit(vec3 ro, vec3 invDir, vec3 boxMin, vec3 boxMax) {
+    vec3 t0 = (boxMin - ro) * invDir;
+    vec3 t1 = (boxMax - ro) * invDir;
+    vec3 tFar = max(t0, t1);
+    return min(min(tFar.x, tFar.y), tFar.z);
+}
+
+// First rock (not water) along the ray: returns its distance (1e6 for none
+// within range) and the voxel. Empty coarse cells and bricks in one step.
+float traceSolid(vec3 ro, vec3 rd, float range, out ivec3 hitVoxel, out float tEnd) {
+    vec3 s = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(rd, vec3(0.0)));
+    rd = s * max(abs(rd), vec3(1e-6));
+    vec3 invDir = 1.0 / rd;
+    vec3 dims = vec3(pc.dims.xyz);
+    vec3 t0 = (vec3(0.0) - ro) * invDir, t1 = (dims - ro) * invDir;
+    vec3 tf = max(t0, t1);
+    tEnd = min(min(min(tf.x, tf.y), tf.z), range);
+    float t = 1e-3;
+    ivec3 stepDir = ivec3(sign(rd));
+    hitVoxel = ivec3(0);
+    for (int i = 0; i < 192 && t < tEnd; ++i) {
+        vec3 pos = ro + rd * t;
+        ivec3 v = clamp(ivec3(floor(pos)), ivec3(0), pc.dims.xyz - 1);
+        ivec3 c = v >> 5;
+        if ((imageLoad(coarseOcc, pC(c)).r & OCC_SOLID) == 0u) {
+            t = max(boxExit(ro, invDir, vec3(c * 32), vec3(c * 32 + 32)), t + 0.01) + 1e-3;
+            continue;
+        }
+        ivec3 b = v >> 3;
+        if ((imageLoad(brickOcc, pB(b)).r & OCC_SOLID) == 0u) {
+            t = max(boxExit(ro, invDir, vec3(b * 8), vec3(b * 8 + 8)), t + 0.01) + 1e-3;
+            continue;
+        }
+        ivec3 bMin = b * 8;
+        ivec3 stored = pB(b) * 8 - bMin;
+        ivec3 bMax = bMin + 7;
+        vec3 tMax = (vec3(v) + max(vec3(stepDir), 0.0) - ro) * invDir;
+        vec3 tDelta = abs(invDir);
+        float tEnter = t;
+        for (int k = 0; k < 24; ++k) {
+            if (occFor(imageLoad(materialImg, v + stored).r) == OCC_SOLID) {
+                hitVoxel = v;
+                return tEnter;
+            }
+            int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2) : (tMax.y < tMax.z ? 1 : 2);
+            tEnter = tMax[axis];
+            v[axis] += stepDir[axis];
+            tMax[axis] += tDelta[axis];
+            if (any(lessThan(v, bMin)) || any(greaterThan(v, bMax))) break;
+        }
+        t = max(tEnter, t + 0.01) + 1e-3;
+    }
+    return 1e6;
+}
+
+// The cache's bounce light at a point (voxels), nearest node per level.
+vec3 bounceLookup(vec3 p) {
+    ivec3 c0 = clamp(ivec3(floor(p)) >> 2, ivec3(0), bounceDims(0) - 1);
+    vec4 s0 = imageLoad(bounce0, pBounce(c0, 0));
+    vec4 s1 = imageLoad(bounce1, pBounce(c0 >> 1, 1));
+    vec4 s2 = imageLoad(bounce2, pBounce(c0 >> 2, 2));
+    vec4 s3 = imageLoad(bounce3, pBounce(c0 >> 3, 3));
+    return bounceBlend(s0, s1, s2, s3);
+}
+
+float airAt(ivec3 c) {
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, lightDims()))) return 0.0;
+    return imageLoad(lightInit, pL(c)).a;
+}
+
+float rand(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return float((w >> 22u) ^ w) / 4294967296.0;
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(c, lightDims()))) return;
+    ivec3 world = c + (win.origin.xyz >> 2);
+    uint h = hash3(uvec3(world));
+    // Whose turn it is: every other frame within 16 m, every 4th to 32 m,
+    // every 8th beyond.
+    vec3 centre = vec3(c * 4 + 2);
+    float metres = distance(centre, pc.camPos.xyz) * pc.params.y;
+    uint mask = metres < 16.0 ? 1u : (metres < 32.0 ? 3u : 7u);
+    if (((h + pc.misc.z) & mask) != 0u) return;
+
+    float a = airAt(c);
+    if (a <= 0.0) {
+        imageStore(bounce0, pBounce(c, 0), vec4(0.0));
+        return;
+    }
+    // Open air both here and all around: no surface to light.
+    float ax0 = airAt(c - ivec3(1, 0, 0)), ax1 = airAt(c + ivec3(1, 0, 0));
+    float ay0 = airAt(c - ivec3(0, 1, 0)), ay1 = airAt(c + ivec3(0, 1, 0));
+    float az0 = airAt(c - ivec3(0, 0, 1)), az1 = airAt(c + ivec3(0, 0, 1));
+    if (min(a, min(min(min(ax0, ax1), min(ay0, ay1)), min(az0, az1))) >= 1.0) return;
+
+    uint state = h ^ (pc.misc.z * 0x9e3779b9u);
+    // The way the open space faces: towards the more open neighbours.
+    vec3 n = vec3(ax1 - ax0, ay1 - ay0, az1 - az0);
+    float nl = length(n);
+    n = nl > 0.15 ? n / nl : vec3(0.0);
+
+    // Start in an air voxel of the cell, somewhere near its middle.
+    vec3 ro = centre + (vec3(rand(state), rand(state), rand(state)) - 0.5) * 3.0;
+    bool found = false;
+    for (int i = 0; i < 4; ++i) {
+        ivec3 v = clamp(ivec3(floor(ro)), ivec3(0), pc.dims.xyz - 1);
+        if (occFor(imageLoad(materialImg, pV(v)).r) != OCC_SOLID) {
+            found = true;
+            break;
+        }
+        ro += (nl > 0.15 ? n : normalize(centre - ro + 1e-3)) * 1.0;
+    }
+    if (!found) return;
+
+    // Cosine weighted around n (or uniform where the cell has no clear facing).
+    float u1 = rand(state), u2 = rand(state);
+    vec3 rd;
+    if (nl > 0.15) {
+        float r = sqrt(u1), phi = 6.2831853 * u2;
+        vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+        vec3 b = cross(n, t);
+        rd = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+    } else {
+        float z = 1.0 - 2.0 * u1, r = sqrt(max(0.0, 1.0 - z * z)), phi = 6.2831853 * u2;
+        rd = vec3(r * cos(phi), z, r * sin(phi));
+    }
+
+    ivec3 hv;
+    float tEnd;
+    float t = traceSolid(ro, rd, RAY_RANGE, hv, tEnd);
+    vec3 sampleLight = vec3(0.0);
+    float tGas = min(t, tEnd);
+    if (t < 1e5) {
+        uint m = imageLoad(materialImg, pV(hv)).r;
+        if (isHot(m)) {
+            sampleLight = BOUNCE_LAVA;
+        } else {
+            // Which face was hit: the axis the hit point is farthest out on.
+            vec3 hp = ro + rd * t;
+            vec3 d = hp - (vec3(hv) + 0.5);
+            vec3 ad = abs(d);
+            vec3 hn = ad.x > ad.y && ad.x > ad.z ? vec3(sign(d.x), 0.0, 0.0)
+                                                 : (ad.y > ad.z ? vec3(0.0, sign(d.y), 0.0) : vec3(0.0, 0.0, sign(d.z)));
+            vec3 q = hp + hn * 2.5;
+            vec3 direct = caveLight(texture(lightTex, lightUvw(q)).rgb);
+            sampleLight = bounceAlbedo(m) * (direct + bounceLookup(q));
+        }
+    } else if (sinkholeWorld()) {
+        // Out of the window upwards, or still in the hole's daylit air: sky.
+        vec3 endW = worldPos(ro + rd * tEnd) * pc.params.y;
+        bool sky = (rd.y > 0.0 && ro.y + rd.y * tEnd >= float(pc.dims.y) - 1.0) || dot(skyLight(endW), vec3(1.0)) > 0.0;
+        if (sky) sampleLight = mix(vec3(0.55, 0.62, 0.62), vec3(0.30, 0.40, 0.52), sqrt(max(rd.y, 0.0))) * 0.35;
+    }
+    // Flames along the way (gas lives on the light grid; four samples).
+    if (tGas > 4.0) {
+        float j = rand(state);
+        vec3 fire = vec3(0.0);
+        for (int i = 0; i < 4; ++i) {
+            vec3 p = ro + rd * (tGas * (float(i) + j) / 4.0);
+            float f = texture(gasTex, lightUvw(p)).a;
+            fire += FIRE_GLOW * f * f;
+        }
+        sampleLight += fire * min(tGas / 4.0, 24.0) / 4.0 * 0.25;
+    }
+    // Keep single lucky rays from flashing.
+    float lum = dot(sampleLight, vec3(0.3, 0.5, 0.2));
+    if (lum > 6.0) sampleLight *= 6.0 / lum;
+
+    vec4 prev = imageLoad(bounce0, pBounce(c, 0));
+    float count = prev.a * BOUNCE_CAP0;
+    vec3 mean = bounceMean(prev);
+    count = min(count + 1.0, BOUNCE_CAP0);
+    mean += (sampleLight - mean) / count;
+    float an = count / BOUNCE_CAP0;
+    imageStore(bounce0, pBounce(c, 0), vec4(mean * an, an));
+}

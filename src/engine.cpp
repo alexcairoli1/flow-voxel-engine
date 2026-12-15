@@ -53,7 +53,9 @@ enum Binding : uint32_t {
     BindSunShadow = 32,
     BindSpore = 33,         // spore cloud on the gas grid (r, g take turns like gasA/gasB)
     BindSporeSampler = 34,  // the same, sampled (linear) for fog
-    BindingCount = 35,
+    BindBounce0 = 35,  // 35..38: the bounce light cache's four levels (storage)
+    BindBounceTex0 = 39,  // 39..42: the same, sampled (linear) by the march
+    BindingCount = 43,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -62,7 +64,10 @@ bool isBufferBinding(uint32_t b) {
            b == BindChunkIO || b == BindDirty || b == BindNearby || b == BindModels;
 }
 bool isUniformBinding(uint32_t b) { return b == BindWindow; }
-bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler || b == BindSporeSampler; }
+bool isSamplerBinding(uint32_t b) {
+    return b == BindLightSampler || b == BindGasSampler || b == BindSporeSampler ||
+           (b >= BindBounceTex0 && b < BindBounceTex0 + 4);
+}
 
 const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
@@ -75,6 +80,7 @@ const char* kShaderFiles[] = {
     "beacon_list.comp.spv",    "march_b.comp.spv",          "sun_shadow.comp.spv",
     "occupancy_near.comp.spv",  "march_pre.comp.spv",
     "sand.comp.spv",
+    "bounce_trace.comp.spv",    "bounce_reduce.comp.spv",
 };
 constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
 // The nearby buffer (binding 26, host-visible) holds, in words: the moss
@@ -201,7 +207,8 @@ enum Query : uint32_t {
     QueryMarch = 4,
     QueryStream = 5,
     QueryAudio = 6,
-    QueryCount = 7
+    QueryBounce = 7,  // between the light volume and the bounce light passes
+    QueryCount = 8
 };
 
 } // namespace
@@ -264,7 +271,8 @@ Engine::~Engine() {
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
                           &output_, &gasA_, &gasB_, &gasEmit_, &spore_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_,
-                          &soundField_, &sunShadow_}) {
+                          &soundField_, &sunShadow_, &bounce_[0], &bounce_[1],
+                          &bounce_[2], &bounce_[3]}) {
         gpu_.destroyImage(*img);
     }
     gpu_.destroyBuffer(gasChanged_);
@@ -287,7 +295,8 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_, &spore_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_, &soundField_, &sunShadow_}) {
+          &gasB_, &gasEmit_, &spore_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_, &soundField_, &sunShadow_,
+          &bounce_[0], &bounce_[1], &bounce_[2], &bounce_[3]}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -324,6 +333,12 @@ void Engine::createResources() {
     sonarMap_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, light, storage);
     // Sound (audio_probe.comp): how far sound travels through open cells to the listener.
     soundField_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_SFLOAT, light, clearable);
+    // Bounce light cache: level 0 on the light grid, each level after it half as fine.
+    for (int k = 0; k < 4; ++k) {
+        const VkExtent3D e{light.width >> k, light.height >> k, light.depth >> k};
+        bounce_[k] = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, e,
+                                      clearable | VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
     spotShadow_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, {kSpotShadowRes, kSpotShadowRes * kMaxSpots, 1},
                                    storage);
     sunShadow_ = gpu_.createImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, {kSunMapRes, kSunMapRes, 1}, storage);
@@ -393,6 +408,18 @@ void Engine::createResources() {
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
+        // The bounce cache starts empty (no samples anywhere).
+        for (GpuImage& img : bounce_) {
+            imageLayoutBarrier(cmd, img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_ACCESS_TRANSFER_WRITE_BIT);
+            const VkClearColorValue zero{};
+            const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, img.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+            imageLayoutBarrier(cmd, img.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
     });
 
     resizeOutput(config_.renderWidth, config_.renderHeight);
@@ -468,9 +495,9 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 19 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 23 * 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * 2},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * 2},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -592,6 +619,10 @@ void Engine::writeDescriptors() {
     storageImage(BindMarchStart, marchStart_);
     storageBuffer(BindModels, modelGpu_.buffer());
     storageImage(BindSoundField, soundField_);
+    for (uint32_t k = 0; k < 4; ++k) {
+        storageImage(BindBounce0 + k, bounce_[k]);
+        sampled(BindBounceTex0 + k, bounce_[k]);
+    }
     for (uint32_t b = 0; b < BindingCount; ++b) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = descriptorSets_[0];
@@ -1281,6 +1312,21 @@ void Engine::readAudio(uint32_t slot) {
     }
 }
 
+// Bounce light (shaders/bounce.glsl): cells near surfaces cast their rays
+// into the cache's leaves, then each coarser level pools the one below.
+void Engine::recordBounce(VkCommandBuffer cmd, const PushConstants& base) {
+    PushConstants pc = base;
+    const uint32_t lx = uint32_t(dims_[0] / 4), ly = uint32_t(dims_[1] / 4), lz = uint32_t(dims_[2] / 4);
+    dispatch(cmd, BounceTrace, pc, groups(lx, 4), groups(ly, 4), groups(lz, 4));
+    computeBarrier(cmd);
+    for (uint32_t level = 0; level < 3; ++level) {
+        pc.misc[0] = level;
+        const uint32_t s = level + 1;
+        dispatch(cmd, BounceReduce, pc, groups(lx >> s, 4), groups(ly >> s, 4), groups(lz >> s, 4));
+        computeBarrier(cmd);
+    }
+}
+
 void Engine::recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera) {
     // An even number of ping-pong steps so the result lands in lightA.
     // After generation or an edit: the whole volume until converged. While
@@ -1589,6 +1635,15 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     probeRecorded_[slot] = true;
     recordLight(cmd, pc, camera);
     if (queryPool_ != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryBounce);
+    }
+    if (camera.bounce && !mapView_.open) {
+        PushConstants b = pc;
+        for (int i = 0; i < 3; ++i) b.camPos[i] = camera.position[i];
+        b.misc[1] = camera.horror ? 4u : 0u;
+        recordBounce(cmd, b);
+    }
+    if (queryPool_ != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q + QueryLight);
     }
 
@@ -1607,7 +1662,8 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     pc.params[3] = camera.lamp ? 1.0f : 0.0f;
     pc.misc[0] = uint32_t(std::max(0.0f, camera.sonarRange));
     pc.misc[1] = (camera.gasFog ? 1u : 0u) | (camera.sonarXray ? 2u : 0u) | (camera.horror ? 4u : 0u) |
-                 (camera.noDust ? 8u : 0u) | (camera.noMotes ? 16u : 0u) | (camera.prepass ? 32u : 0u);
+                 (camera.noDust ? 8u : 0u) | (camera.noMotes ? 16u : 0u) | (camera.prepass ? 32u : 0u) |
+                 (camera.bounce ? 64u : 0u);
     pc.dims[3] = int32_t(std::max(0.0f, camera.microRadius));
     for (int i = 0; i < 3; ++i) {
         pc.sonar[i] = camera.sonarOrigin[i];
@@ -1824,6 +1880,7 @@ void Engine::collectStats(uint32_t slot) {
     stats_.audioMs = ms(ts[QueryGas], ts[QueryAudio]);
     stats_.lightMs = ms(ts[QueryAudio], ts[QueryLight]);
     stats_.marchMs = ms(ts[QueryLight], ts[QueryMarch]);
+    stats_.bounceMs = ms(ts[QueryBounce], ts[QueryLight]);
     stats_.gpuTotalMs = ms(ts[QueryStart], ts[QueryMarch]);
     stats_.streamMs = ms(ts[QueryStart], ts[QueryStream]);
     if (flowStamped_[slot]) {

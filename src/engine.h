@@ -100,6 +100,10 @@ struct CameraState {
     // (march_pre.comp). The image is the same either way; F6 toggles it.
     // Off by default: on the RTX 3070 it cost more than it saved.
     bool prepass = false;
+    // Bounce light (shaders/bounce.glsl): a hierarchical irradiance cache
+    // that carries lava, beacon and sky light across big caverns, bouncing
+    // off the rock. F8 toggles it.
+    bool bounce = true;
 };
 
 // A spot light with a shadow map: the helmet lamp, a vehicle headlight.
@@ -120,6 +124,7 @@ struct FrameStats {
     double lightMs = 0.0;
     double audioMs = 0.0;  // the sound probe (rays, bounces, paths round corners)
     double marchMs = 0.0;
+    double bounceMs = 0.0;  // bounce light rays and pooling (part of lightMs)
     double gpuTotalMs = 0.0;
     double streamCpuMs = 0.0;
     // GPU ms of the steps of the last timed flow tick: edits (with the list
@@ -487,6 +492,8 @@ private:
         OccNear,
         MarchPre,
         Sand,
+        BounceTrace,
+        BounceReduce,
         PassCount
     };
 
@@ -518,6 +525,7 @@ private:
     void recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera, uint32_t slot);
     void readAudio(uint32_t slot);
     void readEcology(uint32_t slot);
+    void recordBounce(VkCommandBuffer cmd, const PushConstants& pc);
     void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
@@ -606,6 +614,8 @@ private:
     GpuImage sunShadow_;   // r32f, the sun's shadow map over the sinkhole (shaders/sun.glsl)
     GpuImage brickNear_;   // r8ui per brick: it or a neighbour holds something (march prepass)
     GpuImage marchStart_;  // r32f per prepass block corner: where camera rays may start
+    // Bounce light cache (shaders/bounce.glsl): rgba16f, 80 cm, 1.6, 3.2 and 6.4 m nodes.
+    GpuImage bounce_[4];
     GpuImage spotShadow_;  // r32f, one SPOT_SHADOW_RES square per spot light, stacked in y
     GpuImage soundField_;  // r32f on the light grid: how far sound travels to the listener (audio_probe.comp)
     GpuBuffer nearbyBuffer_;
