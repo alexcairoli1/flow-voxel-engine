@@ -210,6 +210,21 @@ struct ChargeView {
     bool big = false;      // the big plastic charge (drawn as a block)
 };
 
+// The air in one gas cell (0..1 each), as read back a frame or two ago.
+struct AirView {
+    bool valid = false;  // false: the probe was outside the window
+    float steam = 0.0f, toxic = 0.0f, explosive = 0.0f, flame = 0.0f;
+    float spores = 0.0f;  // spore cloud (gas_sim.comp)
+};
+
+// How the player is breathing, for the screen (march.comp draws it): 0..1 each.
+struct BreathView {
+    float exposure = 0.0f;  // spores in the lungs: a yellow-green haze creeps in from the edges
+    float health = 1.0f;    // below 1: the meter shows; low: the view darkens and pulses
+    float down = 0.0f;      // choked: the view fades out
+    float cough = 0.0f;     // a cough this moment: the view shakes and blurs a little
+};
+
 // What the centre of the screen looked at, a frame or two ago.
 struct PickResult {
     bool valid = false;  // false: nothing solid along the ray
@@ -395,6 +410,14 @@ public:
     // Drops every model (ids start again from 0).
     void clearModels() { modelGpu_.clear(); }
 
+    // Where to read the air from (world voxels: the player's head), and what
+    // was read, and how the player breathes (drawn on the screen).
+    void setAirProbe(const float worldVoxel[3]) {
+        for (int i = 0; i < 3; ++i) airProbe_[i] = worldVoxel[i];
+    }
+    const AirView& air() const { return air_; }
+    void setBreath(const BreathView& b) { breath_ = b; }
+
     // Up to three spot lights for the next frames (more are ignored).
     void setSpots(const std::vector<SpotLight>& spots) { spots_ = spots; }
 
@@ -526,7 +549,7 @@ private:
 
     GpuImage material_, waterA_, waterB_, brickOcc_, coarseOcc_;
     GpuImage lightA_, lightB_, lightInit_, output_;
-    GpuImage gasA_, gasB_, gasEmit_;
+    GpuImage gasA_, gasB_, gasEmit_, spore_;
     GpuBuffer audioGrid_, audioProbe_;
     GpuBuffer windowUbo_, chunkIo_, dirty_;
     int origin_[3] = {0, 0, 0};  // world voxel of window (0, 0, 0); multiples of 32
@@ -578,6 +601,10 @@ private:
     std::vector<int> probedCharges_[kFramesInFlight];  // charge ids whose fire each slot reads back
     PickResult pick_;
     std::vector<std::pair<int, float>> chargeFire_;
+    float airProbe_[3] = {-1e9f, -1e9f, -1e9f};
+    bool airProbed_[kFramesInFlight] = {};
+    AirView air_;
+    BreathView breath_;
     uint32_t overlayLines_ = 0;
     VkSampler lightSampler_ = VK_NULL_HANDLE;
 

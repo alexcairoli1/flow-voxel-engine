@@ -18,4 +18,7 @@ layout(binding = 19, std430) buffer Edits {
     vec4 spots[MAX_SPOTS * 3u];
     uvec4 beaconInfo;  // x: beacon count (beacon_list.comp adds to it; the CPU clears it each frame)
     vec4 beacons[MAX_BEACONS];  // xyz: the beacon voxels' middle in a light cell (window voxels)
+    // How the player breathes (main.cpp, BreathView), drawn by march.comp:
+    // x spores in the lungs, y health, z choked (fade out), w a cough now (0..1).
+    vec4 playerBreath;
 };
