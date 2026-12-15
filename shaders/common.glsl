@@ -35,13 +35,18 @@ const uint MAT_SPIKE = 17u;       // 17..22: a crystal spike voxel growing along
 // Granular materials (sand.comp): fall when nothing holds them up.
 const uint MAT_SAND = 23u;        // pours: falls into open space below and slides down slopes
 const uint MAT_MUD = 24u;         // sticky: clings to rock beside it and drops in clumps; wet mud slumps
+// Spore fungus (plants.comp): sealed in alien cocoons; once it meets open air
+// it spreads over the rock and breathes out a spore cloud (gas_sim.comp).
+const uint MAT_COCOON = 25u;      // the cocoon's shell: a hard, ribbed resin; holds the fungus sealed in
+const uint MAT_SPORE = 26u;       // glowing fungus flesh: fills a cocoon, and covers rock it has spread over
+const uint MAT_SPORE_CAP = 27u;   // a puffball on spore-covered floor, in the air voxel above it: not solid to walk
 // Material ids fit in 6 bits (nearby.comp packs them so, with 2 bits of water).
-const uint MAT_COUNT = 25u;
+const uint MAT_COUNT = 28u;
 // MAT_LAVA is liquid: its amount lives in the fluid images like water's.
 // A cell holds water when its material is AIR, lava when it is LAVA.
 
 // Plants that stand in an air voxel: thin, not walls. Sonar reads them as air.
-bool isThinPlant(uint m) { return m >= MAT_FUNGUS && m <= MAT_DEAD_VINE; }
+bool isThinPlant(uint m) { return (m >= MAT_FUNGUS && m <= MAT_DEAD_VINE) || m == MAT_SPORE_CAP; }
 bool isPlant(uint m) { return m >= MAT_MOSS && m <= MAT_DEAD_VINE; }
 
 bool isSpike(uint m) { return m >= MAT_SPIKE && m < MAT_SPIKE + 6u; }
@@ -54,9 +59,11 @@ ivec3 spikeDir(uint m) {
     return v;
 }
 bool isGranular(uint m) { return m == MAT_SAND || m == MAT_MUD; }
+bool isSporeFungus(uint m) { return m >= MAT_COCOON && m <= MAT_SPORE_CAP; }
 // What a pickaxe, drill or blast breaks (sources and granite stay).
 bool isBreakable(uint m) {
-    return m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON || isPlant(m) || isCrystal(m) || isGranular(m);
+    return m == MAT_ROCK || m == MAT_BASALT || m == MAT_BEACON || isPlant(m) || isCrystal(m) || isGranular(m) ||
+           isSporeFungus(m);
 }
 
 bool isHot(uint m) { return m == MAT_LAVA || m == MAT_MAGMA || m == MAT_LAVA_VENT; }
@@ -81,15 +88,28 @@ const vec3 BEACON_LIGHT = vec3(0.10, 0.42, 1.0) * 5.0;
 // from other light (they grow in the green part: plants.comp).
 const vec3 CRYSTAL_LIGHT = vec3(0.55, 0.0, 1.0) * 0.8;
 const float CRYSTAL_GLOW_FULL = 6.0;
+// Light from a cell of spore fungus (flesh and puffballs; up to
+// SPORE_GLOW_FULL voxels): a sickly yellow-green, dim, so a sealed cocoon
+// only shows as a glow leaking through its shell.
+const vec3 SPORE_LIGHT = vec3(0.42, 0.75, 0.10) * 0.3;
+const float SPORE_GLOW_FULL = 40.0;
+// Light sources count crystal and spore voxels in one number: a crystal
+// voxel adds 1, spore flesh 256, a puffball 4 x 256 (they glow most);
+// a cell has 64 voxels.
+uint glowCount(uint m) { return isCrystal(m) ? 1u : m == MAT_SPORE ? 256u : m == MAT_SPORE_CAP ? 1024u : 0u; }
 
 // What a light cell (4x4x4 voxels) gives light propagation, from how many of
 // its voxels are hot, beacon, crystal and air: emission (rgb) and openness (a). Hot
 // voxels emit only with some air in the cell (an exposed surface). Used by
 // light_init, edit and liquid_sim alike.
-vec4 cellLightSource(float hot, float beacon, float crystal, float air) {
+vec4 cellLightSource(float hot, float beacon, float glowers, float air) {
     float lava = hot * step(0.5, air) / 64.0;
+    float crystal = mod(glowers, 256.0);
+    float spore = floor(glowers / 256.0);
     float glow = sqrt(min(crystal / CRYSTAL_GLOW_FULL, 1.0)) * step(0.5, air);
-    return vec4(LAVA_LIGHT * lava + BEACON_LIGHT * min(beacon, 1.0) + CRYSTAL_LIGHT * glow, air / 64.0);
+    float sporeGlow = sqrt(min(spore / SPORE_GLOW_FULL, 1.0)) * step(0.5, air);
+    return vec4(LAVA_LIGHT * lava + BEACON_LIGHT * min(beacon, 1.0) + CRYSTAL_LIGHT * glow + SPORE_LIGHT * sporeGlow,
+                air / 64.0);
 }
 
 // How warm light reads on the thermal views (sonar, map): lava's red light

@@ -51,7 +51,9 @@ enum Binding : uint32_t {
     BindModels = 30,
     BindSoundField = 31,
     BindSunShadow = 32,
-    BindingCount = 33,
+    BindSpore = 33,         // spore cloud on the gas grid (r, g take turns like gasA/gasB)
+    BindSporeSampler = 34,  // the same, sampled (linear) for fog
+    BindingCount = 35,
 };
 
 bool isBufferBinding(uint32_t b) {
@@ -60,7 +62,7 @@ bool isBufferBinding(uint32_t b) {
            b == BindChunkIO || b == BindDirty || b == BindNearby || b == BindModels;
 }
 bool isUniformBinding(uint32_t b) { return b == BindWindow; }
-bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler; }
+bool isSamplerBinding(uint32_t b) { return b == BindLightSampler || b == BindGasSampler || b == BindSporeSampler; }
 
 const char* kShaderFiles[] = {
     "cave_gen.comp.spv",       "occupancy_brick.comp.spv", "occupancy_coarse.comp.spv", "light_init.comp.spv",
@@ -147,7 +149,8 @@ constexpr uint32_t kSunMapRes = 768;                         // SUN_MAP_RES (sha
 constexpr VkDeviceSize kBeaconsOffset = kSpotsOffset + 16 + kMaxSpots * 48;  // uvec4 count, then a vec4 each
 constexpr uint32_t kMaxBeacons = 64;                                          // MAX_BEACONS
 constexpr float kBeaconListM = 24.0f;                                         // BEACON_LIST_M
-constexpr VkDeviceSize kEditBufferBytes = kBeaconsOffset + 16 + kMaxBeacons * 16;
+constexpr VkDeviceSize kBreathOffset = kBeaconsOffset + 16 + kMaxBeacons * 16;  // vec4 playerBreath
+constexpr VkDeviceSize kEditBufferBytes = kBreathOffset + 16;
 
 
 // Per frame slot: the liquid active list header (count, 1, 1, material
@@ -177,9 +180,12 @@ constexpr VkDeviceSize kProbeQueryPathsOffset = kProbeQueriesOffset + kAudioQuer
 constexpr VkDeviceSize kProbeEmittersOffset = kProbeQueryPathsOffset + kAudioQueries * 16;
 constexpr VkDeviceSize kProbeBouncesOffset = kProbeEmittersOffset + kAudioMaxEmitters * 48;
 constexpr VkDeviceSize kProbeBytes = kProbeBouncesOffset + kAudioRays * kAudioBounces * 32;
-// Then the beacon list (count, then a vec4 each) for the cave creatures.
+// Then the beacon list (count, then a vec4 each) for the cave creatures,
+// then the air the player breathes: the gas cell (rgba8) and spore cell
+// (rgba8, r current) at the air probe.
 constexpr uint32_t kReadbackBeacons = kReadbackAudio + uint32_t(kProbeBytes);
-constexpr uint32_t kReadbackBytes = kReadbackBeacons + 16 + kMaxBeacons * 16;
+constexpr uint32_t kReadbackAir = kReadbackBeacons + 16 + kMaxBeacons * 16;
+constexpr uint32_t kReadbackBytes = kReadbackAir + 8;
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
 // Pixels per side of a march prepass block (KBLOCK in march.comp and march_pre.comp).
@@ -257,7 +263,7 @@ Engine::~Engine() {
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
     vkDestroySampler(dev, lightSampler_, nullptr);
     for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                          &output_, &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_,
+                          &output_, &gasA_, &gasB_, &gasEmit_, &spore_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_,
                           &soundField_, &sunShadow_}) {
         gpu_.destroyImage(*img);
     }
@@ -281,7 +287,7 @@ uint64_t Engine::gpuBytes() const {
     uint64_t total = 0;
     for (const GpuImage* img :
          {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_, &output_, &gasA_,
-          &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_, &soundField_, &sunShadow_}) {
+          &gasB_, &gasEmit_, &spore_, &sonarMap_, &spotShadow_, &brickNear_, &marchStart_, &soundField_, &sunShadow_}) {
         total += img->bytes;
     }
     return total + changed_.size + activeList_.size + gasChanged_.size + gasActiveList_.size + edits_.size +
@@ -312,6 +318,9 @@ void Engine::createResources() {
                              clearable | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     gasB_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light, clearable);
     gasEmit_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, light, clearable);
+    // Spores (gas_sim.comp): r and g take turns; sampled for fog; read back at the player.
+    spore_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, light,
+                              clearable | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     sonarMap_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R8_UINT, light, storage);
     // Sound (audio_probe.comp): how far sound travels through open cells to the listener.
     soundField_ = gpu_.createImage(VK_IMAGE_TYPE_3D, VK_FORMAT_R32_SFLOAT, light, clearable);
@@ -370,7 +379,7 @@ void Engine::createResources() {
 
     gpu_.immediate([&](VkCommandBuffer cmd) {
         for (GpuImage* img : {&material_, &waterA_, &waterB_, &brickOcc_, &coarseOcc_, &lightA_, &lightB_, &lightInit_,
-                              &gasA_, &gasB_, &gasEmit_, &sonarMap_, &spotShadow_, &brickNear_, &soundField_, &sunShadow_}) {
+                              &gasA_, &gasB_, &gasEmit_, &spore_, &sonarMap_, &spotShadow_, &brickNear_, &soundField_, &sunShadow_}) {
             imageLayoutBarrier(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -459,9 +468,9 @@ void Engine::createPipelines() {
     VK_CHECK(vkCreatePipelineLayout(dev, &layoutInfo, nullptr, &pipelineLayout_));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 18 * 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 19 * 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * 2},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -565,6 +574,8 @@ void Engine::writeDescriptors() {
     storageBuffer(BindGasChanged, gasChanged_);
     storageBuffer(BindGasActiveList, gasActiveList_);
     sampled(BindGasSampler, gasA_);
+    storageImage(BindSpore, spore_);
+    sampled(BindSporeSampler, spore_);
     storageBuffer(BindEdits, edits_);
     storageBuffer(BindAudioGrid, audioGrid_);
     storageBuffer(BindAudioProbe, audioProbe_);
@@ -1446,6 +1457,8 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         // The beacon list is found again each frame (beacon_list.comp).
         const uint32_t noBeacons[4] = {0u, 0u, 0u, 0u};
         vkCmdUpdateBuffer(cmd, edits_.buffer, kBeaconsOffset, sizeof(noBeacons), noBeacons);
+        const float breath[4] = {breath_.exposure, breath_.health, breath_.down, breath_.cough};
+        vkCmdUpdateBuffer(cmd, edits_.buffer, kBreathOffset, sizeof(breath), breath);
         if (info[0] > 0) {
             vkCmdUpdateBuffer(cmd, edits_.buffer, kChargesOffset, info[0] * 16, centres);
         }
@@ -1475,6 +1488,27 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         }
         vkCmdCopyImageToBuffer(cmd, gasA_.image, VK_IMAGE_LAYOUT_GENERAL, readback_.buffer, uint32_t(regions.size()),
                                regions.data());
+    }
+    // The air at the probe (the player's head), for breathing.
+    airProbed_[slot] = false;
+    {
+        int cell[3];
+        bool inside = true;
+        for (int k = 0; k < 3; ++k) {
+            cell[k] = int(std::floor(airProbe_[k] - float(origin_[k]))) / 4;
+            if (airProbe_[k] < float(origin_[k]) || cell[k] >= dims_[k] / 4) inside = false;
+        }
+        if (inside) {
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageOffset = {physical(cell[0], 0, 4), physical(cell[1], 1, 4), physical(cell[2], 2, 4)};
+            r.imageExtent = {1, 1, 1};
+            r.bufferOffset = VkDeviceSize(slot) * kReadbackBytes + kReadbackAir;
+            vkCmdCopyImageToBuffer(cmd, gasA_.image, VK_IMAGE_LAYOUT_GENERAL, readback_.buffer, 1, &r);
+            r.bufferOffset += 4;
+            vkCmdCopyImageToBuffer(cmd, spore_.image, VK_IMAGE_LAYOUT_GENERAL, readback_.buffer, 1, &r);
+            airProbed_[slot] = true;
+        }
     }
     if (simTicks > 0) {
         VkBufferCopy copies[2] = {{0, VkDeviceSize(slot) * kReadbackBytes, 16},
@@ -1739,6 +1773,15 @@ void Engine::collectStats(uint32_t slot) {
             pick_.normal[i] = p[4 + i];
         }
         pick_.distance = p[7];
+        air_.valid = airProbed_[slot];
+        if (air_.valid) {
+            const uint8_t* a = back + kReadbackAir;
+            air_.steam = float(a[0]) / 255.0f;
+            air_.toxic = float(a[1]) / 255.0f;
+            air_.explosive = float(a[2]) / 255.0f;
+            air_.flame = float(a[3]) / 255.0f;
+            air_.spores = float(a[4]) / 255.0f;
+        }
         chargeFire_.clear();
         for (size_t i = 0; i < probedCharges_[slot].size(); ++i) {
             chargeFire_.push_back({probedCharges_[slot][i], float(back[kReadbackCharges + i * 4 + 3]) / 255.0f});

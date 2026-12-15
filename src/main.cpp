@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "breath.h"
 #include "camera.h"
 #include "crash_report.h"
 #include "engine.h"
@@ -77,6 +78,7 @@ struct Options {
     bool waterStats = false;
     bool plantStats = false;
     int findMaterial = -1;  // --find-material: list where it is (with --plant-stats)
+    float lungsAt[2] = {-1.0f, -1.0f};  // --lungs LOAD,HEALTH: start with spores already breathed in (tests)
     int plantSpeed = 1;
     bool noFog = false;
     bool noXray = false;
@@ -158,6 +160,7 @@ void printUsage() {
         "  --water-stats       headless: at the end, print how much water there is and how much stands in pools\n"
         "  --plant-stats       headless: at the end, count the plant voxels (moss, fungi, vines, dead vines)\n"
         "  --plant-speed N     plant growth steps per flow tick (default 1; 0 stops plants; more for tests)\n"
+        "  --lungs L,H         start with spore load L and health H (0..1), to see the effect on screen\n"
         "  --frames N          frames to run in headless mode (default 120)\n"
         "  --screenshot PATH   save the last headless frame as a .ppm\n"
         "  --camera x,y,z,yaw,pitch   start position in metres and angles in degrees\n"
@@ -265,6 +268,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--list-sources") o.listSources = true;
         else if (a == "--water-stats") o.waterStats = true;
         else if (a == "--plant-stats") o.plantStats = true;
+        else if (a == "--lungs") std::sscanf(next(), "%f,%f", &o.lungsAt[0], &o.lungsAt[1]);
         else if (a == "--find-material") o.findMaterial = std::atoi(next());
         else if (a == "--plant-speed") o.plantSpeed = std::max(0, std::atoi(next()));
         else if (a == "--no-fog") o.noFog = true;
@@ -1099,6 +1103,8 @@ int runHeadless(const Options& o) {
             ecology.enabled = false;
         }
     }
+    Lungs lungs;
+    if (o.lungsAt[0] >= 0.0f) lungs.setState(o.lungsAt[0], o.lungsAt[1]);
     Avatar avatar;
     if (o.startDriving) {
         avatar.bringVehicle(cam, 0.0f);
@@ -1280,6 +1286,12 @@ int runHeadless(const Options& o) {
         VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
         engine.setSpots(lampDimmed(avatar.spots(cam, engine.voxelSize(), fx.lamp, 1.0f / 30.0f, false), avatar, fx.lamp,
                                    ecology.lampLevel()));
+        {
+            const float vs = engine.voxelSize();
+            const float head[3] = {cam.x / vs, cam.y / vs, cam.z / vs};
+            engine.setAirProbe(head);
+            engine.setBreath(lungs.view());
+        }
         engine.recordFrame(cmd, 0,
                            toCameraState(cam, engine.voxelSize(), config.renderWidth, config.renderHeight, fx), time,
                            1);
@@ -1291,6 +1303,18 @@ int runHeadless(const Options& o) {
         gpu.waitFence(fence, ("headless frame " + std::to_string(frame)).c_str());
         VK_CHECK(vkResetFences(gpu.device(), 1, &fence));
         engine.collectStats(0);
+        {
+            const int coughsBefore = lungs.coughs();
+            const bool wasChoking = lungs.choking();
+            lungs.update(engine.air(), avatar.mode == Avatar::Mode::Drive, 1.0f / 30.0f);
+            if ((frame % 30 == 0 && (lungs.sporesHere() > 0.001f || lungs.load() > 0.0f)) ||
+                (lungs.choking() && !wasChoking)) {
+                std::printf("frame %4d | breath: spores here %.2f  load %.2f  health %.2f%s%s\n", frame,
+                            lungs.sporesHere(), lungs.load(), lungs.health(),
+                            lungs.coughs() != coughsBefore ? "  cough" : "", lungs.choking() ? "  CHOKED" : "");
+            }
+            if (lungs.comeRound()) std::printf("frame %4d | breath: came round\n", frame);
+        }
         if (o.trace) {
             const FrameStats& t = engine.stats();
             std::printf("trace %d | moves %u pending %u stored %zu | gpu %.2f ms\n", frame, t.windowMoves,
@@ -1490,6 +1514,9 @@ int runHeadless(const Options& o) {
         std::printf("Crystals: crust %llu, spikes %llu voxels; sand %llu, mud %llu voxels\n",
                     static_cast<unsigned long long>(n[16]), static_cast<unsigned long long>(spikes),
                     static_cast<unsigned long long>(n[23]), static_cast<unsigned long long>(n[24]));
+        std::printf("Spore fungus: cocoon shell %llu, flesh %llu, puffballs %llu voxels\n",
+                    static_cast<unsigned long long>(n[25]), static_cast<unsigned long long>(n[26]),
+                    static_cast<unsigned long long>(n[27]));
     }
     if (ecology.enabled) {
         std::printf("%s\n", ecology.describe().c_str());
@@ -1736,6 +1763,10 @@ int runWindowed(const Options& o) {
     // collision box around the player has arrived.
     Avatar avatar;
     avatar.startWalking(cam);
+    // Spores in the lungs; choking puts the player back where they started.
+    Lungs lungs;
+    const FlyCamera spawnCam = cam;
+    bool breathText = false;
     Creatures creatures;
     placeModels(creatures, *engine, o, cam);
     Ecology ecology(engine->voxelSize());
@@ -1861,7 +1892,7 @@ int runWindowed(const Options& o) {
         {
             const float vs = engine->voxelSize();
             const Nearby& near = engine->nearby();
-            const float k = map.open || loadingPhase ? 0.0f : 1.0f;
+            const float k = map.open || loadingPhase || lungs.choking() ? 0.0f : 1.0f;
             const float fwd = k * float(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S]);
             const float side = k * float(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]);
             if (flyPressed && avatar.mode != Avatar::Mode::Drive) {
@@ -1964,6 +1995,35 @@ int runWindowed(const Options& o) {
         gpu->waitFence(fence, "frame in flight");
         engine->collectStats(slot);
 
+        // Breathing: the air at the head, read back a frame or two ago.
+        {
+            const float vs = engine->voxelSize();
+            if (!loadingPhase) lungs.update(engine->air(), avatar.mode == Avatar::Mode::Drive, float(dt));
+            if (lungs.comeRound()) {
+                cam = spawnCam;
+                if (avatar.mode == Avatar::Mode::Drive) avatar.exitVehicle(engine->nearby(), vs);
+                avatar.startWalking(cam);
+                tools.clearCharges();
+                worldMessage = "YOU CAME ROUND WHERE YOU STARTED";
+                worldMessageUntil = now + freq * 4;
+            }
+            engine->setBreath(lungs.view());
+            const float head[3] = {cam.x / vs, cam.y / vs, cam.z / vs};
+            engine->setAirProbe(head);
+            // Without the stats overlay, the warning (or the message) alone.
+            if (!showStats) {
+                std::string line = lungs.warning();
+                if (line.empty() && now < worldMessageUntil) line = worldMessage;
+                if (!line.empty()) {
+                    engine->setOverlayText({line});
+                    breathText = true;
+                } else if (breathText) {
+                    engine->setOverlayText({});
+                    breathText = false;
+                }
+            }
+        }
+
         if (saveRequested || loadRequested) {
             // Both wait for the GPU; loading rebuilds the window around the saved player.
             std::string error;
@@ -2038,8 +2098,15 @@ int runWindowed(const Options& o) {
         const float time = float(double(now - start) / double(freq));
         engine->setSpots(lampDimmed(avatar.spots(cam, engine->voxelSize(), fx.lamp, float(dt), false), avatar, fx.lamp,
                                     ecology.lampLevel()));
-        engine->recordFrame(cmd, slot, toCameraState(cam, engine->voxelSize(), render.width, render.height, fx), time,
-                            ticks);
+        {
+            // A cough shakes the view a little.
+            FlyCamera view = cam;
+            const float c = lungs.view().cough;
+            view.pitch += c * 0.035f * std::sin(time * 37.0f);
+            view.yaw += c * 0.015f * std::sin(time * 23.0f + 1.0f);
+            engine->recordFrame(cmd, slot, toCameraState(view, engine->voxelSize(), render.width, render.height, fx),
+                                time, ticks);
+        }
 
         if (loadingPhase) {
             // Until the light has settled (or a few seconds have gone), the
@@ -2173,6 +2240,9 @@ int runWindowed(const Options& o) {
                 if (map.open) {
                     std::snprintf(l6, sizeof(l6), "SONAR MAP   MOUSE TURN  WHEEL ZOOM  [ ] CUT %.0f M ABOVE YOU   Q PULSE  N CLOSE   %zu CHUNKS MAPPED AWAY",
                                   map.cutAbove * engine->voxelSize(), s.mappedChunks);
+                } else if (lungs.warning()[0] != '\0') {
+                    std::snprintf(l6, sizeof(l6), "%s   LUNGS %.0f%%  HEALTH %.0f%%", lungs.warning(), lungs.load() * 100.0f,
+                                  lungs.health() * 100.0f);
                 } else if (now < worldMessageUntil) {
                     std::snprintf(l6, sizeof(l6), "%s", worldMessage.c_str());
                 } else {

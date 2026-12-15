@@ -30,7 +30,7 @@ void main() {
                 uint m = imageLoad(materialImg, pV(c * 4 + ivec3(x, y, z))).r;
                 if (isHot(m)) lava++;
                 if (m == MAT_BEACON) beacon++;
-                if (isCrystal(m)) crystal++;
+                crystal += int(glowCount(m));
                 if (m == MAT_AIR) air++;
             }
         }
