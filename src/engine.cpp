@@ -77,6 +77,18 @@ const char* kShaderFiles[] = {
     "sand.comp.spv",
 };
 constexpr VkDeviceSize kNearbyWords = VkDeviceSize(Nearby::kSize[0]) * Nearby::kSize[1] * Nearby::kSize[2] / 4;
+// The nearby buffer (binding 26, host-visible) holds, in words: the moss
+// ring the plants pass writes for the cave creatures (ECO_RING_* in
+// common.glsl: a header of 4, then ECO_RING_SIZE entries of 4), then the
+// player's box for each frame slot, then the creatures' boxes for each slot.
+constexpr uint32_t kEcoRingSize = 256;  // ECO_RING_SIZE
+constexpr VkDeviceSize kEcoRingWords = 4 + kEcoRingSize * 4;
+constexpr VkDeviceSize kCreatureBoxWords =
+    VkDeviceSize(Engine::kCreatureBox[0]) * Engine::kCreatureBox[1] * Engine::kCreatureBox[2] / 4;
+constexpr VkDeviceSize kPlayerBoxBase = kEcoRingWords;
+constexpr VkDeviceSize kCreatureBoxBase = kPlayerBoxBase + kNearbyWords * Engine::kFramesInFlight;
+constexpr VkDeviceSize kNearbyBufferWords =
+    kCreatureBoxBase + kCreatureBoxWords * Engine::kCreatureBoxes * Engine::kFramesInFlight;
 
 // Streaming (shaders/chunk_io.comp): a chunk is one 32^3 coarse cell; its
 // materials and liquid amounts travel as 2 x 8192 words, then its sonar map
@@ -168,9 +180,11 @@ constexpr VkDeviceSize kProbeQueryPathsOffset = kProbeQueriesOffset + kAudioQuer
 constexpr VkDeviceSize kProbeEmittersOffset = kProbeQueryPathsOffset + kAudioQueries * 16;
 constexpr VkDeviceSize kProbeBouncesOffset = kProbeEmittersOffset + kAudioMaxEmitters * 48;
 constexpr VkDeviceSize kProbeBytes = kProbeBouncesOffset + kAudioRays * kAudioBounces * 32;
-// Then the air the player breathes: the gas cell (rgba8) and spore cell
+// Then the beacon list (count, then a vec4 each) for the cave creatures,
+// then the air the player breathes: the gas cell (rgba8) and spore cell
 // (rgba8, r current) at the air probe.
-constexpr uint32_t kReadbackAir = kReadbackAudio + uint32_t(kProbeBytes);
+constexpr uint32_t kReadbackBeacons = kReadbackAudio + uint32_t(kProbeBytes);
+constexpr uint32_t kReadbackAir = kReadbackBeacons + 16 + kMaxBeacons * 16;
 constexpr uint32_t kReadbackBytes = kReadbackAir + 8;
 
 uint32_t groups(uint32_t n, uint32_t size) { return (n + size - 1) / size; }
@@ -339,7 +353,8 @@ void Engine::createResources() {
     readback_ = gpu_.createBuffer(kReadbackBytes * kFramesInFlight, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     modelGpu_.create(gpu_);
     windowUbo_ = gpu_.createBuffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
-    nearbyBuffer_ = gpu_.createBuffer(kNearbyWords * kFramesInFlight * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    nearbyBuffer_ = gpu_.createBuffer(kNearbyBufferWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    std::memset(nearbyBuffer_.mapped, 0, size_t(kNearbyBufferWords * 4));
     dirty_ = gpu_.createBuffer(VkDeviceSize(gasTileCount_) * sizeof(uint32_t),
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     chunkIo_ = gpu_.createBuffer(slotAreaBase(kFramesInFlight) * sizeof(uint32_t),
@@ -1400,8 +1415,11 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
         pendingEdits_.erase(pendingEdits_.begin(), pendingEdits_.begin() + ptrdiff_t(n));
         vkCmdUpdateBuffer(cmd, edits_.buffer, kCpuEditsOffset, upload.size() * sizeof(GpuEdit), upload.data());
         editsThisFrame_ = uint32_t(n);
-        // New space changes the light near the camera.
-        lightWindowFrames_ = std::max(lightWindowFrames_, 90);
+        // New space changes the light near the camera (scraping moss off,
+        // a grazer's bite, opens none: no need to wake the light).
+        if (std::any_of(upload.begin(), upload.end(), [](const GpuEdit& g) { return g.info[0] != uint32_t(EditRequest::Scrub); })) {
+            lightWindowFrames_ = std::max(lightWindowFrames_, 90);
+        }
     }
     {
         uint32_t info[4] = {uint32_t(std::min<size_t>(charges_.size(), kMaxCharges)), crosshair_ ? 1u : 0u, 0u, 0u};
@@ -1515,9 +1533,24 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
             near.camPos[i] = float(lo - origin_[i]);
             near.camFwd[i] = float(Nearby::kSize[i]);
         }
-        near.misc[1] = uint32_t(kNearbyWords * slot);
+        near.misc[1] = uint32_t(kPlayerBoxBase + kNearbyWords * slot);
         dispatch(cmd, NearbyCopy, near, groups(uint32_t(Nearby::kSize[0] / 4), 4), groups(uint32_t(Nearby::kSize[1]), 4),
                  groups(uint32_t(Nearby::kSize[2]), 4));
+        // And the smaller boxes round the cave creatures (each its own
+        // stretch of the buffer, so no barrier between them).
+        creatureOrigins_[slot].clear();
+        for (size_t b = 0; b < creatureCentres_.size() && b < size_t(kCreatureBoxes); ++b) {
+            std::array<int, 3> lo{};
+            for (int i = 0; i < 3; ++i) {
+                lo[size_t(i)] = int(std::floor(creatureCentres_[b][size_t(i)])) - kCreatureBox[i] / 2;
+                near.camPos[i] = float(lo[size_t(i)] - origin_[i]);
+                near.camFwd[i] = float(kCreatureBox[i]);
+            }
+            near.misc[1] = uint32_t(kCreatureBoxBase + kCreatureBoxWords * (slot * kCreatureBoxes + b));
+            dispatch(cmd, NearbyCopy, near, groups(uint32_t(kCreatureBox[0] / 4), 4), groups(uint32_t(kCreatureBox[1]), 4),
+                     groups(uint32_t(kCreatureBox[2]), 4));
+            creatureOrigins_[slot].push_back(lo);
+        }
         computeBarrier(cmd);
         nearbyRecorded_[slot] = true;
     }
@@ -1660,6 +1693,46 @@ void Engine::recordFrame(VkCommandBuffer cmd, uint32_t slot, const CameraState& 
     computeBarrier(cmd);
     VkBufferCopy pickCopy{kPickOffset, VkDeviceSize(slot) * kReadbackBytes + kReadbackPick, 32};
     vkCmdCopyBuffer(cmd, edits_.buffer, readback_.buffer, 1, &pickCopy);
+    // The beacons near the camera, for the cave creatures (window voxels).
+    VkBufferCopy beaconCopy{kBeaconsOffset, VkDeviceSize(slot) * kReadbackBytes + kReadbackBeacons, 16 + kMaxBeacons * 16};
+    vkCmdCopyBuffer(cmd, edits_.buffer, readback_.buffer, 1, &beaconCopy);
+    for (int i = 0; i < 3; ++i) beaconOrigin_[slot][i] = origin_[i];
+    beaconsRecorded_[slot] = true;
+}
+
+// The moss ring and the beacon list, for the cave creatures (src/ecology.h).
+void Engine::readEcology(uint32_t slot) {
+    const auto* ring = static_cast<const volatile uint32_t*>(nearbyBuffer_.mapped);
+    const uint32_t written = ring[0];
+    ecoFeed_.written = written;
+    ecoFeed_.mossVisits = ring[1];
+    ecoFeed_.fresh.clear();
+    // The GPU may still be writing the newest entries (another frame is in
+    // flight): an entry whose check word does not match is skipped.
+    uint32_t from = ecoRead_;
+    if (written - from > kEcoRingSize) from = written - kEcoRingSize;
+    for (uint32_t seq = from; seq != written; ++seq) {
+        const volatile uint32_t* e = ring + 4 + (seq % kEcoRingSize) * 4;
+        const uint32_t x = e[0], y = e[1], z = e[2], check = e[3];
+        if (check != ((x * 73856093u) ^ (y * 19349663u) ^ (z * 83492791u) ^ (seq * 2654435761u))) continue;
+        ecoFeed_.fresh.push_back({{int(x), int(y), int(z)}});
+    }
+    ecoRead_ = written;
+    if (beaconsRecorded_[slot]) {
+        beaconsRecorded_[slot] = false;
+        const uint8_t* back = static_cast<const uint8_t*>(readback_.mapped) + slot * kReadbackBytes + kReadbackBeacons;
+        uint32_t count = 0;
+        std::memcpy(&count, back, 4);
+        count = std::min(count, kMaxBeacons);
+        ecoFeed_.beacons.clear();
+        for (uint32_t b = 0; b < count; ++b) {
+            float v[4];
+            std::memcpy(v, back + 16 + b * 16, 16);
+            ecoFeed_.beacons.push_back({v[0] + float(beaconOrigin_[slot][0]), v[1] + float(beaconOrigin_[slot][1]),
+                                        v[2] + float(beaconOrigin_[slot][2])});
+        }
+    }
+    ecoFeed_.valid = true;
 }
 
 void Engine::collectStats(uint32_t slot) {
@@ -1668,11 +1741,24 @@ void Engine::collectStats(uint32_t slot) {
     updateStreamStats();
     if (nearbyRecorded_[slot]) {
         nearbyRecorded_[slot] = false;
-        const auto* bytes = static_cast<const uint8_t*>(nearbyBuffer_.mapped) + kNearbyWords * 4 * slot;
+        const auto* base = static_cast<const uint8_t*>(nearbyBuffer_.mapped);
+        const auto* bytes = base + (kPlayerBoxBase + kNearbyWords * slot) * 4;
         nearby_.cells.assign(bytes, bytes + kNearbyWords * 4);
         for (int i = 0; i < 3; ++i) nearby_.origin[i] = nearbyOrigin_[slot][i];
         nearby_.valid = true;
+        creatureBoxes_.resize(creatureOrigins_[slot].size());
+        for (size_t b = 0; b < creatureBoxes_.size(); ++b) {
+            Nearby& box = creatureBoxes_[b];
+            const auto* cb = base + (kCreatureBoxBase + kCreatureBoxWords * (slot * kCreatureBoxes + b)) * 4;
+            box.cells.assign(cb, cb + kCreatureBoxWords * 4);
+            for (int i = 0; i < 3; ++i) {
+                box.origin[i] = creatureOrigins_[slot][b][size_t(i)];
+                box.size[i] = kCreatureBox[i];
+            }
+            box.valid = true;
+        }
     }
+    readEcology(slot);
     if (probeRecorded_[slot]) readAudio(slot);
     stats_.simTicks = ticks;
     stats_.lightStepsLeft = lightStepsLeft_;

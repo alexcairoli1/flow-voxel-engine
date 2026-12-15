@@ -31,6 +31,7 @@ add_executable(fve
     src/voxel_model.cpp
     src/model_gpu.cpp
     src/creatures.cpp
+    src/ecology.cpp
     src/loading_screen.cpp
     src/editor/edit_model.cpp
     src/editor/editor.cpp

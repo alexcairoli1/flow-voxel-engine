@@ -10,6 +10,7 @@ const char* Tools::toolName() const {
     case Tool::Charge: return "CHARGES";
     case Tool::Beacon: return "BEACON";
     case Tool::BigCharge: return "BIG CHARGE";
+    case Tool::Scraper: return "SCRAPER";
     }
     return "";
 }
@@ -41,6 +42,16 @@ void Tools::placeBeacon(Engine& engine, const float position[3], uint32_t direct
     engine.queueEdit(e);
     soundEvents_.push_back({SoundEvent::ChargePlaced, {position[0], position[1], position[2]}});
     ++beaconsPlaced_;
+}
+
+void Tools::scrapeAt(Engine& engine, const float position[3]) {
+    EditRequest e;
+    e.kind = EditRequest::Scrub;
+    for (int i = 0; i < 3; ++i) e.centre[i] = position[i] / voxelSize_;
+    e.radius = tuning_.scrapeRadius / voxelSize_;
+    e.direction = 1;  // spores
+    engine.queueEdit(e);
+    soundEvents_.push_back({SoundEvent::Scrape, {position[0], position[1], position[2]}});
 }
 
 std::vector<std::array<float, 3>> Tools::litCharges() const {
@@ -102,6 +113,19 @@ void Tools::update(Engine& engine, double now, float dt, bool held, bool pressed
             float centre[3];
             surface(big ? -1.6f : -1.2f, centre);  // resting on the surface
             placeCharge(centre, big);
+        } else if (tool_ == Tool::Scraper && (pressed || (held && now >= nextSwing_)) &&
+                   distance <= tuning_.scrapeReach) {
+            // Brush strokes across the face: each a little off the last.
+            float centre[3];
+            surface(0.2f, centre);
+            const float jitter = tuning_.scrapeRadius * 0.5f;
+            const double phase = now * 9.0;
+            for (int i = 0; i < 3; ++i) {
+                const float tangent = 1.0f - std::abs(pick.normal[i]);
+                centre[i] += tangent * jitter * float(std::sin(phase + i * 2.1));
+            }
+            scrapeAt(engine, centre);
+            nextSwing_ = now + tuning_.scrapeInterval;
         } else if (tool_ == Tool::Beacon && pressed && distance <= tuning_.beaconReach) {
             // The post stands on the face the crosshair is on, growing out of
             // it: up from a floor, down from a ceiling, sideways from a wall.

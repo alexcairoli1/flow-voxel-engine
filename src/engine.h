@@ -161,19 +161,45 @@ struct MapViewState {
 
 // The voxels around the player or the vehicle, read back every frame (a frame
 // or two late) for collision and movement on the CPU.
+// The same kind of box, smaller, is read back round the cave creatures
+// (Engine::setCreatureBoxes), so they can walk where the player is not.
 struct Nearby {
-    static constexpr int kSize[3] = {48, 40, 48};  // voxels
+    static constexpr int kSize[3] = {48, 40, 48};  // voxels (the player's box)
     bool valid = false;
     int origin[3] = {};  // world voxel of the box's first voxel
-    std::vector<uint8_t> cells;  // x fastest: bits 0-3 material, 16 some water, 32 deep water
+    int size[3] = {kSize[0], kSize[1], kSize[2]};
+    std::vector<uint8_t> cells;  // x fastest: bits 0-5 material, 64 some water, 128 deep water
     // Out of the box reads as rock.
     uint8_t at(int x, int y, int z) const {
         x -= origin[0];
         y -= origin[1];
         z -= origin[2];
-        if (!valid || x < 0 || y < 0 || z < 0 || x >= kSize[0] || y >= kSize[1] || z >= kSize[2]) return 1;
-        return cells[(size_t(z) * kSize[1] + size_t(y)) * kSize[0] + size_t(x)];
+        if (!valid || x < 0 || y < 0 || z < 0 || x >= size[0] || y >= size[1] || z >= size[2]) return 1;
+        return cells[(size_t(z) * size_t(size[1]) + size_t(y)) * size_t(size[0]) + size_t(x)];
     }
+    // True if world voxel p lies inside the box, margin voxels clear of its sides.
+    bool holds(const float p[3], float margin) const {
+        if (!valid) return false;
+        for (int k = 0; k < 3; ++k) {
+            const float v = p[k] - float(origin[k]);
+            if (v < margin || v > float(size[k]) - margin) return false;
+        }
+        return true;
+    }
+};
+
+// What the plants pass tells the cave creatures (shaders/plants.comp):
+// floor moss it looked at lately, and how much moss there is.
+struct MossSample {
+    int voxel[3];  // world voxel of a moss voxel with open air above it
+};
+struct EcologyFeed {
+    bool valid = false;
+    uint32_t written = 0;     // floor moss samples written so far (ever)
+    uint32_t mossVisits = 0;  // moss voxels the growth ticks looked at (ever)
+    std::vector<MossSample> fresh;  // samples written since the last read
+    // Beacons near the camera this frame, world voxels (from the beacon list).
+    std::vector<std::array<float, 3>> beacons;
 };
 
 // The drill vehicle, for drawing: where it stands and how its drill turns.
@@ -190,7 +216,7 @@ struct VehicleView {
 // A change to the terrain, carried out on the GPU at the start of the next
 // flow tick. Positions and sizes are in voxels.
 struct EditRequest {
-    enum Kind : uint32_t { Dig = 0, Blast = 1, Bore = 3, Beacon = 4 };  // matches EDIT_* in common.glsl
+    enum Kind : uint32_t { Dig = 0, Blast = 1, Bore = 3, Beacon = 4, Scrub = 5 };  // matches EDIT_* in common.glsl
     Kind kind = Dig;
     float centre[3] = {};
     float radius = 1.0f;
@@ -399,6 +425,15 @@ public:
         for (int i = 0; i < 3; ++i) nearbyCentre_[i] = worldVoxel[i];
     }
     const Nearby& nearby() const { return nearby_; }
+    // Boxes of voxels round the cave creatures (at most kCreatureBoxes, each
+    // kCreatureBox voxels, centred on world voxels), read back like nearby().
+    static constexpr int kCreatureBoxes = 16;
+    static constexpr int kCreatureBox[3] = {32, 24, 32};
+    void setCreatureBoxes(const std::vector<std::array<float, 3>>& centres) { creatureCentres_ = centres; }
+    const std::vector<Nearby>& creatureBoxes() const { return creatureBoxes_; }
+    // Moss the plants pass found and the beacons near the camera, as of the
+    // frame last collected.
+    const EcologyFeed& ecologyFeed() const { return ecoFeed_; }
     void setVehicle(const VehicleView& v) { vehicle_ = v; }
     // Voxel models: addModel uploads one (palette and voxels) and returns its
     // id, or -1 with a message when there is no room (16 models, 4 MB of
@@ -455,7 +490,7 @@ private:
         PassCount
     };
 
-    static constexpr uint32_t kOverlayLines = 6;
+    static constexpr uint32_t kOverlayLines = 7;
     static constexpr uint32_t kOverlayLineLength = 96;
 
     struct PushConstants {
@@ -482,6 +517,7 @@ private:
                         bool lastTick);
     void recordAudioProbe(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera, uint32_t slot);
     void readAudio(uint32_t slot);
+    void readEcology(uint32_t slot);
     void recordLight(VkCommandBuffer cmd, PushConstants& pc, const CameraState& camera);
     PushConstants basePush(float timeSeconds) const;
 
@@ -577,6 +613,13 @@ private:
     int nearbyOrigin_[kFramesInFlight][3] = {};
     bool nearbyRecorded_[kFramesInFlight]{};
     Nearby nearby_;
+    std::vector<std::array<float, 3>> creatureCentres_;
+    std::vector<std::array<int, 3>> creatureOrigins_[kFramesInFlight];
+    std::vector<Nearby> creatureBoxes_;
+    EcologyFeed ecoFeed_;
+    uint32_t ecoRead_ = 0;  // moss samples already handed out
+    int beaconOrigin_[kFramesInFlight][3] = {};
+    bool beaconsRecorded_[kFramesInFlight]{};
     VehicleView vehicle_;
     // Voxel models (binding 30, shaders/models.glsl).
     ModelGpu modelGpu_;
